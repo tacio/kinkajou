@@ -1,0 +1,556 @@
+--- a/lib/kinkajou/core/ctx.ultra
++++ b/lib/kinkajou/core/ctx.ultra
+@@ -11,6 +11,8 @@
+   pool: i64
+   # Registered frames by name.
+   frames: map
++  # Business rules, see core/rule; 0 without any.
++  rules: vec
+   # About the last query: scans started again with wider types, row groups seen,
+   # and row groups read.
+   restarts: i64
+--- a/lib/kinkajou/core/pool.ultra
++++ b/lib/kinkajou/core/pool.ultra
+@@ -32,7 +32,7 @@
+   next: i64
+ end
+ 
+-enum Er { None, Quote, Overflow, Globe }
++enum Er { None, Quote, Overflow, Globe, Rule }
+ 
+ struct Worker
+   id: i64
+--- a/lib/kinkajou/core/rule.ultra
++++ b/lib/kinkajou/core/rule.ultra
+@@ -0,0 +1,113 @@
++# core/rule: business rules, compiled from pure Ultra functions.
++#
++# A rule is known by its kernel, which runs it over a batch. The kernel refuses
++# inputs and results outside the ranges that the function declares. The same
++# kernel is what engine/rule_check sweeps, so what was checked is what runs.
++
++use ../base/mem
++use ../base/num
++use ./ctx
++
++struct Rule
++  name: bytes
++  # A sentence, for a function that only says what always has to hold.
++  claim: bytes
++  # Parameters: names, type codes, ranges, and the words of a choice or 0.
++  names: Vec<bytes>
++  tys: vec
++  lo: vec
++  hi: vec
++  words: vec
++  # The result.
++  ty: i64
++  rlo: i64
++  rhi: i64
++  # io (a, b, e, d, n) -> i64: d = rule(a, b, e). A lane that is out of range
++  # becomes OVF, and then the answer is 1.
++  kernel: i64
++end
++
++io rule_add (c: Ctx, name: bytes, claim: bytes, kernel, ty, rlo, rhi) -> Rule effects(read, write, alloc)
++  r = alloc Rule
++  r.name = name
++  r.claim = claim
++  r.kernel = kernel
++  r.ty = ty
++  r.rlo = rlo
++  r.rhi = rhi
++  r.names = vec_new(3)
++  r.tys = vec_new(3)
++  r.lo = vec_new(3)
++  r.hi = vec_new(3)
++  r.words = vec_new(3)
++  if c.rules == 0; c.rules = vec_new(8); end
++  vec_push(c.rules, r)
++  r
++
++io rule_param (r: Rule, name: bytes, ty, lo, hi, words) effects(read, write, alloc)
++  vec_push(r.names, name)
++  vec_push(r.tys, ty)
++  vec_push(r.lo, lo)
++  vec_push(r.hi, hi)
++  vec_push(r.words, words)
++  0
++
++# The rule called `name`, or 0.
++io rule_find (c: Ctx, name: bytes) -> Rule effects(read)
++  rs = c.rules
++  if rs == 0; return 0; end
++  for i in 0..rs.len
++    r: Rule = rs[i]
++    if r.claim == 0 && str_eq(r.name, name); return r; end
++  end
++  0
++
++# A value of parameter k the way people write it.
++io rule_put (b: bytes, r: Rule, k, v) effects(read, write, alloc, trap)
++  ws: Vec<bytes> = r.words[k]
++  if ws != 0
++    if v >= 0 && v < ws.len; bytes_push(b, ws[v]); else bytes_push(b, "a word that it does not know"); end
++    return 0
++  end
++  num_put(b, v, r.tys[k] >> 8)
++  0
++
++# Inputs with their names.
++io rule_case (r: Rule, args: vec) -> bytes effects(read, write, alloc, trap)
++  b = bytes_new(64)
++  for k in 0..args.len
++    if k > 0; bytes_push(b, ", "); end
++    bytes_push(b, r.names[k])
++    bytes_push(b, " = ")
++    rule_put(b, r, k, args[k])
++  end
++  b
++
++# What is wrong with a lane that the kernel refused. `args` are its inputs.
++io rule_blame (r: Rule, args: vec) -> bytes effects(read, write, alloc, trap)
++  b = fmt "{r.name:s}({(rule_case(r, args)):s})"
++  for k in 0..args.len
++    if args[k] < r.lo[k] || args[k] > r.hi[k]
++      bytes_push(b, ": ")
++      bytes_push(b, r.names[k])
++      bytes_push(b, " has to be ")
++      ws: Vec<bytes> = r.words[k]
++      if ws != 0
++        for j in 0..ws.len
++          if j > 0; push_z(b, if j == ws.len - 1 then " or " else ", " end); end
++          bytes_push(b, ws[j])
++        end
++      else
++        rule_put(b, r, k, r.lo[k])
++        bytes_push(b, " to ")
++        rule_put(b, r, k, r.hi[k])
++      end
++      bytes_push(b, ", the range the rule was checked for")
++      return b
++    end
++  end
++  bytes_push(b, ": the result is not within ")
++  num_put(b, r.rlo, r.ty >> 8)
++  bytes_push(b, " to ")
++  num_put(b, r.rhi, r.ty >> 8)
++  b
+--- a/lib/kinkajou/engine/program.ultra
++++ b/lib/kinkajou/engine/program.ultra
+@@ -263,6 +263,17 @@
+   end
+   i.dst
+ 
++# A business rule. Its arguments sit in a, b and c, as far as it has them.
++io cg_rule (st: Stage, e: Expr) -> Slot effects(read, write, alloc, trap)
++  regs = vec_new(3)
++  for k in 0..e.args.len
++    a = cg(st, e.args[k])
++    vec_push(regs, cg_scale(st, a, e.rule.tys[k] >> 8, e))
++  end
++  i = emit(st, Op.Rule, regs[0], if regs.len > 1 then regs[1] else regs[0] end, 0, e)
++  i.c = if regs.len > 2 then regs[2] else -1 end
++  slot_new(e.name, i.dst, e.ty, e.scale, 0)
++
+ io cg (st: Stage, e: Expr) -> Slot effects(read, write, alloc, trap)
+   if e.kind == Ex.Lit
+     s = slot_new(e.name, new_const(st, e.val), e.ty, e.scale, 0)
+@@ -271,6 +282,7 @@
+   end
+   if e.kind == Ex.Col; return env_find(st.env, e.name); end
+   op = e.op
++  if op == Op.Rule; return cg_rule(st, e); end
+   a = cg(st, e.args[0])
+   lazy = op == Op.If || op == Op.Coalesce || op == Op.And || op == Op.Or
+   st.lazy = st.lazy + lazy
+--- a/lib/kinkajou/engine/rule_check.ultra
++++ b/lib/kinkajou/engine/rule_check.ultra
+@@ -0,0 +1,102 @@
++# engine/rule_check: run a rule over every input it allows.
++#
++# Workers claim chunks in order and stop at the first refusal they meet, so the
++# smallest one in counting order is found whatever the thread count.
++
++use ../base/cell
++use ../core/pool
++use ../core/rule
++
++const CHUNK = 65536
++
++struct Sweep
++  rule: Rule
++  total: i64
++  # The least input that any worker found to be refused; a slot for each.
++  bad: vec
++  stop: i64
++end
++
++# How many inputs a rule has, or -1 when that is beyond 2^62.
++io rule_inputs (r: Rule) -> i64 effects(read, trap)
++  t = 1
++  for k in 0..r.lo.len
++    n = r.hi[k] - r.lo[k] + 1
++    if t > MAXV / n; return -1; end
++    t = t * n
++  end
++  t
++
++# Input number x as its arguments; the last parameter counts fastest.
++io rule_input (r: Rule, x) -> vec effects(read, write, alloc, trap)
++  out = vec_new(3)
++  for k in 0..r.lo.len; vec_push(out, 0); end
++  k = r.lo.len - 1
++  while k >= 0
++    n = r.hi[k] - r.lo[k] + 1
++    out[k] = r.lo[k] + x % n
++    x = x / n
++    k -= 1
++  end
++  out
++
++io job_sweep (w: Worker, s: Sweep) effects(read, write, alloc, io, state, trap)
++  r = s.rule
++  np = r.lo.len
++  l0 = buf_alloc(BATCH * 8)
++  l1 = buf_alloc(BATCH * 8)
++  l2 = buf_alloc(BATCH * 8)
++  d = buf_alloc(BATCH * 8)
++  while atomic_load_i64(s, offsetof(Sweep, stop)) == 0
++    at = claim(w) * CHUNK
++    if at >= s.total; break; end
++    end_ = min(at + CHUNK, s.total)
++    v = rule_input(r, at)
++    x0 = v[0]
++    x1 = if np > 1 then v[1] else 0 end
++    x2 = if np > 2 then v[2] else 0 end
++    h1 = if np > 1 then r.hi[1] else 0 end
++    h2 = if np > 2 then r.hi[2] else 0 end
++    o1 = if np > 1 then r.lo[1] else 0 end
++    o2 = if np > 2 then r.lo[2] else 0 end
++    while at < end_
++      n = min(BATCH, end_ - at)
++      for i in 0..n
++        ptr_write_i64(l0, i << 3, x0)
++        ptr_write_i64(l1, i << 3, x1)
++        ptr_write_i64(l2, i << 3, x2)
++        x2 += 1
++        if x2 > h2
++          x2 = o2
++          x1 += 1
++          if x1 > h1
++            x1 = o1
++            x0 += 1
++          end
++        end
++      end
++      if fn_call(r.kernel, l0, l1, l2, d, n)
++        i = 0
++        while ptr_read_i64(d, i << 3) != OVF; i += 1; end
++        s.bad[w.id] = at + i
++        atomic_store_i64(s, offsetof(Sweep, stop), 1)
++        return 0
++      end
++      at += n
++    end
++  end
++  0
++
++# The first input that the rule refuses, or -1 when it accepts all of them.
++io rule_sweep (p: Pool, r: Rule, total) -> i64 effects(read, write, alloc, io, state, trap)
++  s = alloc Sweep
++  s.rule = r
++  s.total = total
++  s.bad = vec_new(p.nw)
++  for i in 0..p.nw; vec_push(s.bad, -1); end
++  par_run(p, fn_ref(job_sweep), s, total <= CHUNK)
++  best = -1
++  for i in 0..s.bad.len
++    if s.bad[i] >= 0 && (best < 0 || s.bad[i] < best); best = s.bad[i]; end
++  end
++  best
+--- a/lib/kinkajou/engine/run.ultra
++++ b/lib/kinkajou/engine/run.ultra
+@@ -112,6 +112,7 @@
+       return fail(c, fmt "number out of range in `{t:s}`")
+     end
+     if w.err == Er.Globe; return globe_error(c, w.err_ex); end
++    if w.err == Er.Rule; return fail(c, w.err_ex); end
+   end
+   1
+ 
+--- a/lib/kinkajou/engine/stage.ultra
++++ b/lib/kinkajou/engine/stage.ultra
+@@ -3,6 +3,7 @@
+ use ../base/cell
+ use ../base/mem
+ use ../core/pool
++use ../core/rule
+ use ../query/ast
+ use ./geo_kernels
+ use ./kernels
+@@ -49,6 +50,19 @@
+   if w.sink == 0; fn_call(st.open, w, st); end
+   0
+ 
++# A rule refused a value: say which one.
++io refused (w: Worker, i: Ins, a, b, e, d) effects(read, write, alloc, trap)
++  if w.err != 0; return 0; end
++  at = 0
++  while ptr_read_i64(d, at << 3) != OVF; at += 1; end
++  args = vec_new(3)
++  vec_push(args, ptr_read_i64(a, at << 3))
++  if i.ex.args.len > 1; vec_push(args, ptr_read_i64(b, at << 3)); end
++  if i.ex.args.len > 2; vec_push(args, ptr_read_i64(e, at << 3)); end
++  w.err_ex = rule_blame(i.ex.rule, args)
++  w.err = Er.Rule
++  0
++
+ io overflowed (w: Worker, i: Ins) effects(read, write)
+   if w.err == 0
+     w.err = Er.Overflow
+@@ -84,7 +98,7 @@
+     a = regs[i.a]
+     b = regs[i.b]
+     d = regs[i.dst]
+-    e = if (op == Op.If || op == Op.Slice || op == Op.Near) && i.c >= 0 then regs[i.c] else 0 end
++    e = if (op == Op.If || op == Op.Slice || op == Op.Near || op == Op.Rule) && i.c >= 0 then regs[i.c] else 0 end
+     if v.poison && op != Op.Coalesce
+       mem_set(v.mark, 0, n << 3)
+       a = k_lift(a, v.a, v.mark, n)
+@@ -156,6 +170,9 @@
+         k_if(a, b, e, d, n)
+         out = nf[i.b] | nf[i.c]
+       Op.Len => k_len(a, d, n)
++      Op.Rule =>
++        bad = fn_call(i.ex.rule.kernel, a, b, e, d, n)
++        out = 1
+       Op.Lower => k_case(w, a, d, n, 'A')
+       Op.Upper => k_case(w, a, d, n, 'a')
+       Op.Trim => k_trim(w, a, d, n)
+@@ -172,7 +189,7 @@
+     if bad || v.poison
+       if v.poison == 0 || op == Op.Coalesce; mem_set(v.mark, 0, n << 3); end
+       if k_settle(d, v.mark, n, bad == 1, op == Op.And || op == Op.Or)
+-        if i.lazy; v.poison = 1; else overflowed(w, i); end
++        if i.lazy; v.poison = 1; elif op == Op.Rule; refused(w, i, a, b, e, d); else overflowed(w, i); end
+       end
+     end
+     nf[i.dst] = out
+--- a/lib/kinkajou/lib.ultra
++++ b/lib/kinkajou/lib.ultra
+@@ -25,9 +25,11 @@
+ use ./core/ctx
+ use ./core/frame
+ use ./core/pool
++use ./core/rule
+ use ./query/ast
+ use ./query/explain
+ use ./query/parse
++use ./engine/rule_check
+ use ./engine/run
+ use ./format/open
+ use ./format/out
+@@ -132,3 +134,44 @@
+   o = out_new(c, -1)
+   write_json(fr, o)
+   o.b
++
++# ---- business rules (prototype) -------------------------------------------
++
++# Make a rule known to queries by its name; see core/rule. A `claim` instead makes
++# it a promise that kj_check tests.
++io kj_rule (c: Ctx, name: bytes, claim: bytes, kernel, ty, scale, rlo, rhi) -> i64 effects(read, write, alloc)
++  rule_add(c, name, claim, kernel, ty_code(ty, scale), rlo, rhi)
++
++io kj_rule_param (r: Rule, name: bytes, ty, scale, lo, hi, words) effects(read, write, alloc)
++  rule_param(r, name, ty_code(ty, scale), lo, hi, words)
++
++# Run every rule and every promise over all inputs they allow, and report on it.
++# Returns 1 when all hold. Inputs beyond `most` are too many to try.
++io kj_check (c: Ctx, b: bytes, most) -> i64 effects(read, write, alloc, io, state, trap)
++  ok = 1
++  rs = c.rules
++  for i in 0..rs.len
++    r: Rule = rs[i]
++    what = if r.claim != 0 then r.claim else fmt "{r.name:s}() stays within its range" end
++    total = rule_inputs(r)
++    if total < 0 || total > most
++      bytes_push(b, fmt "TOO BIG  {what:s}: more inputs than can be tried\n")
++      ok = 0
++      continue
++    end
++    t0 = clock_ns
++    x = rule_sweep(c.pool, r, total)
++    ms = (clock_ns - t0) / 1000000
++    if x < 0
++      bytes_push(b, fmt "holds    {what:s}: all {total} inputs, {ms} ms\n")
++    else
++      t = if r.claim != 0 then rule_case(r, rule_input(r, x)) else rule_blame(r, rule_input(r, x)) end
++      bytes_push(b, fmt "BROKEN   {what:s}\n         first at {t:s}\n")
++      ok = 0
++    end
++  end
++  ok
++
++# The frame as CSV on standard output.
++io kj_print (c: Ctx, fr: Frame) -> i64 effects(read, write, alloc, io, state, trap)
++  write_as(c, fr, out_new(c, 1), Of.Csv, 0)
+--- a/lib/kinkajou/query/ast.ultra
++++ b/lib/kinkajou/query/ast.ultra
+@@ -4,6 +4,7 @@
+ use ../base/mem
+ use ../base/num
+ use ../core/frame
++use ../core/rule
+ use ../core/source
+ 
+ # ---- expressions ----------------------------------------------------------
+@@ -24,7 +25,9 @@
+   Within, GeoContains, Meets, Dist, DistM, Near,
+   # Only the stage compiler emits these: conversions, typed comparisons, control.
+   Up, Down, FromF, FArith, FNeg, DateTime, TimeDate, Part,
+-  CmpInt, CmpStr, CmpFlt, Parse, Concat, Filter, Probe
++  CmpInt, CmpStr, CmpFlt, Parse, Concat, Filter, Probe,
++  # A business rule; Expr.rule says which.
++  Rule
+ }
+ 
+ enum Ag { Count, Sum, Mean, Min, Max, First, Last, Nunique, Median }
+@@ -40,6 +43,9 @@
+   # A number literal as a float, before rounding to a decimal.
+   fval: i64
+   crs: bytes
++  rule: Rule
++  # How it was written, when that is not how it runs.
++  orig: Expr
+ end
+ 
+ io ex_new (kind, op) -> Expr effects(write, alloc)
+@@ -207,6 +213,7 @@
+   ""
+ 
+ io ex_put (b: bytes, e: Expr, nested) effects(read, write, alloc, trap)
++  if e.orig != 0; return ex_put(b, e.orig, nested); end
+   if e.kind == Ex.Col
+     bytes_push(b, e.name)
+     return 0
+@@ -243,7 +250,7 @@
+     ex_put(b, e.args[0], 1)
+     return 0
+   end
+-  push_z(b, if e.kind == Ex.Agg then ag_text(e.op) else op_text(e.op) end)
++  if e.rule != 0; bytes_push(b, e.rule.name); else push_z(b, if e.kind == Ex.Agg then ag_text(e.op) else op_text(e.op) end); end
+   bytes_push_u8(b, '(')
+   for i in 0..e.args.len
+     if i > 0; bytes_push(b, ", "); end
+--- a/lib/kinkajou/query/optimize.ultra
++++ b/lib/kinkajou/query/optimize.ultra
+@@ -82,7 +82,7 @@
+     op = e.op
+     if op <= Op.Mod && e.ty != Ty.Str && e.ty != Ty.Float || op == Op.ToDec || op == Op.If || op == Op.Coalesce; return 1; end
+     if op >= Op.Round && op <= Op.ToInt && e.args[0].ty == Ty.Float; return 1; end
+-    if op == Op.ToTime || op == Op.ToUtc || op == Op.AreaM || op == Op.LengthM || op == Op.DistM || op == Op.Near; return 1; end
++    if op == Op.Rule || op == Op.ToTime || op == Op.ToUtc || op == Op.AreaM || op == Op.LengthM || op == Op.DistM || op == Op.Near; return 1; end
+   end
+   for i in 0..e.args.len
+     if can_fail(e.args[i]); return 1; end
+--- a/lib/kinkajou/query/parse.ultra
++++ b/lib/kinkajou/query/parse.ultra
+@@ -10,6 +10,7 @@
+ use ../base/num
+ use ../base/view
+ use ../core/ctx
++use ../core/rule
+ use ./ast
+ 
+ # ---- lexer ----------------------------------------------------------------
+@@ -262,6 +263,51 @@
+   end
+   expect(l, Tk.RParen, fmt "')'")
+ 
++io ex_int (l: Lex, v) -> Expr effects(write, alloc)
++  e = ex_new(Ex.Lit, 0)
++  e.ty = Ty.Int
++  e.val = v
++  e.fval = i2f(v)
++  e
++
++io ex_if (cond: Expr, yes: Expr, no: Expr) -> Expr effects(read, write, alloc)
++  e = ex_op(Op.If, cond, yes)
++  vec_push(e.args, no)
++  e
++
++# Text as the number that a rule knows it by. Null stays null, and a word that is
++# not in the list becomes a number that the rule refuses.
++io word_number (l: Lex, x: Expr, words: Vec<bytes>) -> Expr effects(read, write, alloc)
++  e = ex_int(l, words.len)
++  j = words.len - 1
++  while j >= 0
++    t = ex_new(Ex.Lit, 0)
++    t.ty = Ty.Str
++    t.name = words[j]
++    t.val = sv_new(arena_new(16), bytes_ptr(t.name), t.name.len)
++    e = ex_if(ex_op(Op.Eq, x, t), ex_int(l, j), e)
++    j -= 1
++  end
++  none = ex_new(Ex.Lit, 0)
++  none.val = NUL
++  e = ex_if(ex_op(Op.IsNull, x, 0), none, e)
++  e.orig = x
++  e
++
++io parse_rule (l: Lex, r: Rule) -> Expr effects(read, write, alloc, trap)
++  e = ex_new(Ex.Op, Op.Rule)
++  e.rule = r
++  parse_args(l, e)
++  if failed(l.c); return e; end
++  if e.args.len != r.tys.len
++    fail(l.c, fmt "{r.name:s}() takes {r.tys.len} arguments")
++    return e
++  end
++  for k in 0..e.args.len
++    if r.words[k] != 0; e.args[k] = word_number(l, e.args[k], r.words[k]); end
++  end
++  e
++
+ io parse_call (l: Lex, p, n) -> Expr effects(read, write, alloc, trap)
+   name = str_dup(p, n)
+   ag = ag_lookup(p, n)
+@@ -278,6 +324,8 @@
+     end
+     return e
+   end
++  r = rule_find(l.c, name)
++  if r != 0; return parse_rule(l, r); end
+   f = fn_lookup(p, n)
+   if f < 0
+     fail(l.c, fmt "unknown function {name:s}()")
+--- a/lib/kinkajou/query/types.ultra
++++ b/lib/kinkajou/query/types.ultra
+@@ -290,6 +290,7 @@
+     if ex_type(c, e.args[i], cols) == 0; return 0; end
+   end
+   if e.kind == Ex.Agg; return ag_type(c, e); end
++  if e.op == Op.Rule; return type_rule(c, e); end
+   a = e.args[0]
+   b = if e.args.len > 1 then e.args[1] else a end
+   e.scale = 0
+@@ -345,6 +346,17 @@
+   end
+   1
+ 
++# Arguments have to be exact, and are never rounded to fit.
++io type_rule (c: Ctx, e: Expr) -> i64 effects(read, write, alloc, trap)
++  r = e.rule
++  for k in 0..e.args.len
++    a = e.args[k]
++    scale = r.tys[k] >> 8
++    ok = is_exact(a) && a.scale <= scale
++    if want(c, e, ok, fmt "{r.names[k]:s} has to be {ty_name(r.tys[k] & 255, scale):s}, not {ex_ty_name(a):s},") == 0; return 0; end
++  end
++  set_ty(e, r.ty & 255, r.ty >> 8)
++
+ io ag_type (c: Ctx, e: Expr) -> i64 effects(read, write, alloc, trap)
+   e.crs = 0
+   if e.op == Ag.Count || e.op == Ag.Nunique; return set_ty(e, Ty.Int, 0); end
