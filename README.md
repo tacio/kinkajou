@@ -338,3 +338,10 @@ an hour after the commit that kinkajou is pinned to. Later ones do not work on L
 [toolchain/README.md](toolchain/README.md).
 
 What writing kinkajou taught us about the language, good and bad, is in [docs/ultra-notes.md](docs/ultra-notes.md).
+
+## License
+
+Copyright 2026 Tacio Medeiros. Licensed under the [Apache License 2.0](LICENSE).
+
+The compiler is not part of this repository: `toolchain/build.sh` downloads it. The patches next to that script change
+UltraLang, which is Copyright 2026 Leo Ostera and has its own license, MIT.

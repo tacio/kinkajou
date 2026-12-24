@@ -45,7 +45,7 @@ about it is in [docs/ultra-notes.md](docs/ultra-notes.md).
 
 ### 0.4 Public
 
-- [ ] A license, and the files that contributors expect; see [below](#open-to-others).
+- [ ] The files that contributors expect; see [below](#open-to-others).
 - [ ] CI: `make -j test` for every change, the full fuzz and format checks every night.
 - [ ] A release with checksums, which anyone can rebuild to the same bytes. The build already repeats exactly, from any
       folder, as long as the compiler is given relative paths; `make` does that.
@@ -121,7 +121,7 @@ The ones in the README are ours: one machine, one data set. To add, with raw res
 
 The source is on GitHub. Before we invite anyone:
 
-- [ ] A license; Apache 2.0 is the proposal.
+- [x] A license: [Apache 2.0](LICENSE).
 - [ ] `CONTRIBUTING`: how to build and test, and what a change needs. `SECURITY`: today, do not feed it hostile files.
       A changelog, and templates for issues.
 - [ ] A short written proposal for every change to the query language, since those are promises that last.
