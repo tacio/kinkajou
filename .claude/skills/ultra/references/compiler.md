@@ -47,7 +47,7 @@ We are on `8227b69`, and moved there on 2026-12-24. To move again, change `COMMI
 if the release changed. First try the commit in a scratch folder:
 
 1. Does it bootstrap? Build stages 1 to 3 without our patches and compare 2 and 3. On 2026-12-24 everything from `1fb31ad`
-   to `cfbc9f8` crashed in stage 3 on Linux x86-64.
+   to `17bf75b` crashed in stage 3 on Linux x86-64.
 2. What has changed? `facts.py --build "path/to/s1 build --native" --lib path/to/lib` runs the facts against it and
    prints those that no longer hold.
 3. What can go? Main has a native `f64`, `fn_ref` and `call_ind`, so most of our patches; `toolchain/README.md` says what is

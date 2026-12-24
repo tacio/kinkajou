@@ -41,7 +41,7 @@ targets as the arithmetic above, and `tests/lang/fn_refs.ultra` tests it.
 
 ## Why this commit
 
-`8227b69` is the last one that works for us. Every later commit we tried, up to `cfbc9f8` of 2026-12-24 14:33, crashes on
+`8227b69` is the last one that works for us. Every later commit we tried, up to `17bf75b` of 2026-12-24 14:48, crashes on
 Linux x86-64 while it compiles itself; the first is the one right after, `1fb31ad`. Upstream changes by the hour, so try again
 from time to time.
 

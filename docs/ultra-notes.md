@@ -30,7 +30,7 @@ compiler, see [Keeping this up to date](#keeping-this-up-to-date).
 ## A bug: main does not bootstrap on Linux x86-64
 
 Since `1fb31ad`, "perf(compiler): add innermost loop bounds-check versioning and pointer hoisting". Its parent `8227b69`
-works. None of the later ones we tried does, up to `cfbc9f8` of 14:33.
+works. None of the later ones we tried does, up to `17bf75b` of 14:48.
 
 ```bash
 ./seed build --native examples/ultrac --lib-dir lib -o s1    # the v0.83.0 seed
@@ -40,7 +40,8 @@ works. None of the later ones we tried does, up to `cfbc9f8` of 14:33.
 
 So stage 1 generates wrong code for the compiler itself. At `404e9f2` it dies in a loop that reads
 `mov (%rsi,%rax,8),%rax` with `rsi = 0x12f598` and `rax = 0x7fffeb519a70`: the index register looks like a pointer. More
-stack does not help. Its CI has a Linux x86-64 job, so this may be known by now.
+stack does not help. Ultra's own CI is red in the step that includes the bootstrap, on Linux and macOS, so this is
+probably known.
 
 ## Mistakes that pass in silence
 
