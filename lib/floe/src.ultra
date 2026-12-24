@@ -1,0 +1,78 @@
+# floe/src: a file being read, whatever its format.
+
+enum Fk { Csv, Parquet, Arrow, GeoJson }
+
+struct Src
+  kind: i64
+  path: bytes
+  names: Vec<bytes>
+  # Column types as codes, see ty_code, and coordinate systems of geometries.
+  tys: vec
+  crs: Vec<bytes>
+  # `tys` may start out as a guess; set once every row has been looked at.
+  known: i64
+  size: i64
+  # A file is read through `fd`, standard input from memory.
+  fd: i64
+  mem: bytes
+  csv: Csv
+  # Columnar files: rows per group, how to read each column, and the metadata.
+  rows: vec
+  fields: Vec<Field>
+  pq: Pq
+  ar: Ar
+  _pad0: [i64; 16]
+  # Raised when a value did not fit its column's type: read again, wider.
+  dirty: i64
+  _pad1: [i64; 15]
+end
+
+io src_new (path: bytes) -> Src
+  s = alloc Src
+  s.path = path
+  s.names = vec_new(32)
+  s.tys = vec_new(32)
+  s
+
+io src_dirty (s: Src) -> i64
+  atomic_load_i64(s, offsetof(Src, dirty))
+
+io src_open (c: Ctx, w: Worker, nd: Node) -> i64
+  s = src_new(nd.path)
+  nd.src = s
+  s.fd = -1
+  if str_eq(s.path, "-")
+    s.mem = io_read_all(0)
+    s.size = s.mem.len
+  else
+    s.size = path_stat(s.path)
+    if s.size == -2; return fail(c, fmt "{s.path:s} is a directory"); end
+    s.fd = fd_open(s.path, 0)
+    if s.fd < 0; return fail(c, fmt "cannot open {s.path:s}"); end
+  end
+  # The first bytes tell the formats apart, whatever the file is called.
+  h = buf_alloc(16)
+  src_pread(s, h, min(s.size, 8), 0)
+  x = ptr_read_i64(h, 0)
+  if (x & 0xFFFFFFFF) == 0x31524150 || (x & 0xFFFFFFFF) == 0x45524150; return pq_open(c, w, s); end
+  if x == 0x31574F525241 && s.size > 8; return ar_open(c, w, s, 1); end
+  # A stream has no magic number, only the marker before the schema.
+  if (x & 0xFFFFFFFF) == 0xFFFFFFFF && x >> 32 > 0; return ar_open(c, w, s, 0); end
+  # GeoJSON is read whole; nothing else that floe reads starts with a brace.
+  j = js_new(h, min(s.size, 8))
+  brace = js_peek(j) == '{'
+  if brace && s.fd >= 0
+    s.mem = file_read(s.path)
+    if s.mem == 0; return fail(c, fmt "cannot read {s.path:s}"); end
+  end
+  if s.fd >= 0; io_close(s.fd); end
+  if brace
+    if gj_sniff(bytes_ptr(s.mem), s.mem.len)
+      nd.src = 0
+      nd.frame = gj_open(c, w, s)
+      return nd.frame != 0
+    end
+    if str_eq(s.path, "-") == 0; s.mem = 0; end
+  end
+  csv_open(c, w, s)
+  failed(c) == 0

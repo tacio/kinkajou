@@ -1,0 +1,862 @@
+# floe/arrow: the Arrow IPC reader, for files and streams alike.
+#
+# Both consist of messages: a schema, dictionaries, and batches of rows. A stream
+# has them one after the other, a file has an index of them at its end. Only the
+# headers are read at first, noting where the bodies are; the buffers of a column
+# follow when its turn comes.
+
+# ---- flatbuffers ----------------------------------------------------------
+
+# The message being read. Addresses outside lo..hi set `bad` and read as zero.
+struct Fb
+  lo: i64
+  hi: i64
+  bad: i64
+  zero: i64
+  # length of the vector or string just read
+  n: i64
+end
+
+io fb_new (p, n) -> Fb
+  b = alloc Fb
+  b.lo = p
+  b.hi = p + n
+  b.zero = buf_alloc(16)
+  b
+
+io fb_ok (b: Fb, p, n) -> i64
+  if p >= b.lo && n >= 0 && n <= b.hi - p; return p; end
+  b.bad = 1
+  b.zero
+
+io fb_u32 (b: Fb, p) -> i64
+  rd_u32(fb_ok(b, p, 4), 0)
+
+io fb_u16 (b: Fb, p) -> i64
+  p = fb_ok(b, p, 2)
+  ptr_read_u8(p, 0) | (ptr_read_u8(p, 1) << 8)
+
+# Address of field i of the table at t, or 0 when it has its default.
+io fb_at (b: Fb, t, i) -> i64
+  if t == 0; return 0; end
+  v = t - ptr_read_i32(fb_ok(b, t, 4), 0)
+  if 4 + 2 * i >= fb_u16(b, v); return 0; end
+  off = fb_u16(b, v + 4 + 2 * i)
+  if off == 0 then 0 else t + off end
+
+io fb_i64 (b: Fb, t, i) -> i64
+  p = fb_at(b, t, i)
+  if p == 0 then 0 else ptr_read_i64(fb_ok(b, p, 8), 0) end
+
+io fb_i32 (b: Fb, t, i, def) -> i64
+  p = fb_at(b, t, i)
+  if p == 0 then def else ptr_read_i32(fb_ok(b, p, 4), 0) end
+
+io fb_i16 (b: Fb, t, i, def) -> i64
+  p = fb_at(b, t, i)
+  if p == 0 then def else fb_u16(b, p) end
+
+io fb_i8 (b: Fb, t, i, def) -> i64
+  p = fb_at(b, t, i)
+  if p == 0 then def else ptr_read_u8(fb_ok(b, p, 1), 0) end
+
+io fb_ref (b: Fb, p) -> i64
+  if p == 0; return 0; end
+  p + fb_u32(b, p)
+
+io fb_table (b: Fb, t, i) -> i64
+  fb_ref(b, fb_at(b, t, i))
+
+# First element of a vector whose elements take `size` bytes; its length in b.n.
+io fb_vec (b: Fb, t, i, size) -> i64
+  p = fb_table(b, t, i)
+  b.n = 0
+  if p == 0; return 0; end
+  n = fb_u32(b, p)
+  if n * size > b.hi - p - 4
+    b.bad = 1
+    return 0
+  end
+  b.n = n
+  p + 4
+
+io fb_str (b: Fb, t, i) -> bytes
+  p = fb_vec(b, t, i, 1)
+  if p == 0; return fmt ""; end
+  str_dup(p, b.n)
+
+# ---- schema ---------------------------------------------------------------
+
+# How the values of a field are laid out.
+enum Lay { Null, Bits, Fixed, Text, Text64, View, Struct, List, FixedList, Other, Runs, Point }
+
+struct ArField
+  name: bytes
+  lay: i64
+  # bytes per value of Fixed, elements per value of FixedList
+  width: i64
+  signed: i64
+  up: ArField
+  kids: Vec<ArField>
+  # dictionary of the values, or -1; then `lay` describes the indices and `fld`
+  # the values
+  dict: i64
+  val: ArField
+  fld: Field
+  # column number, or -1
+  col: i64
+end
+
+# A record or dictionary batch: its table, and its body in the file.
+struct ArBatch
+  fb: Fb
+  t: i64
+  body: i64
+  size: i64
+  id: i64
+  delta: i64
+  # number of dictionary messages before it
+  seen: i64
+  cells: i64
+  n: i64
+end
+
+struct Ar
+  top: Vec<ArField>
+  leaves: Vec<ArField>
+  batches: Vec<ArBatch>
+  dicts: Vec<ArBatch>
+  keep: Arena
+  skipped: bytes
+  head: i64
+  # Where walking the fields of a batch has got to.
+  node: i64
+  buf: i64
+  vars: i64
+  # Dictionaries put together from several messages.
+  joined: i64
+end
+
+io ar_unit (u) -> i64
+  u * 3
+
+# Set up the layout and conversion of a type; 0 when it is not supported.
+io ar_type (b: Fb, x: ArField, ty, t) -> i64
+  f = alloc Field
+  x.fld = f
+  f.width = 8
+  x.signed = 1
+  x.lay = Lay.Fixed
+  match ty
+    1 =>
+      x.lay = Lay.Null
+      f.cv = Cv.Null
+    2 =>
+      k = fb_i32(b, t, 0, 0)
+      x.width = k >> 3
+      x.signed = fb_i8(b, t, 1, 0)
+      f.cv = if k == 64 && x.signed == 0 then Cv.U64 else Cv.Int end
+      if k < 64; f.width = 4; end
+    3 =>
+      k = fb_i16(b, t, 0, 0)
+      x.width = 2 << k
+      f.cv = if k == 0 then Cv.F16 elif k == 1 then Cv.F32 else Cv.F64 end
+    4 | 5 =>
+      x.lay = Lay.Text
+      f.cv = Cv.Text
+    19 | 20 =>
+      x.lay = Lay.Text64
+      f.cv = Cv.Text
+    23 | 24 =>
+      x.lay = Lay.View
+      f.cv = Cv.Text
+    6 =>
+      x.lay = Lay.Bits
+      f.cv = Cv.Bool
+    7 =>
+      k = fb_i32(b, t, 2, 128)
+      x.width = k >> 3
+      f.scale = fb_i32(b, t, 1, 0)
+      f.cv = if k <= 64 then Cv.Dec else Cv.DecLe end
+      f.width = if k == 32 then 4 else 8 end
+      if f.scale < 0; return 0; end
+    8 =>
+      k = fb_i16(b, t, 0, 1)
+      x.width = 4 << k
+      f.cv = if k == 0 then Cv.Date else Cv.DateMs end
+    9 =>
+      x.width = fb_i32(b, t, 1, 32) >> 3
+      f.cv = Cv.Clock
+      f.scale = ar_unit(fb_i16(b, t, 0, 1))
+    10 =>
+      x.width = 8
+      f.cv = Cv.Stamp
+      f.scale = ar_unit(fb_i16(b, t, 0, 0))
+      fb_vec(b, t, 1, 1)
+      f.utc = b.n > 0
+    18 =>
+      # A length of time, as seconds.
+      x.width = 8
+      f.cv = Cv.Dec
+      f.scale = ar_unit(fb_i16(b, t, 0, 1))
+    15 =>
+      x.width = fb_i32(b, t, 0, 0)
+      f.cv = Cv.Text
+      f.width = x.width
+    13 => x.lay = Lay.Struct
+    12 | 17 =>
+      x.lay = Lay.List
+      return 0
+    16 =>
+      x.lay = Lay.FixedList
+      x.width = fb_i32(b, t, 0, 0)
+      return 0
+    21 =>
+      x.lay = Lay.List
+      return 0
+    22 =>
+      x.lay = Lay.Runs
+      return 0
+    _ =>
+      # Unions and list views do not follow the usual pattern of buffers.
+      x.lay = Lay.Other
+      return 0
+  end
+  if f.scale < 0 || f.scale > 76 || x.lay == Lay.Fixed && (x.width <= 0 || x.width > 1 << 24); b.bad = 1; end
+  1
+
+# Extension types arrive as metadata of the field.
+io ar_meta (b: Fb, t, i, key: bytes) -> bytes
+  p = fb_vec(b, t, i, 4)
+  n = b.n
+  for k in 0..n
+    kv = fb_ref(b, p + (k << 2))
+    q = fb_vec(b, kv, 0, 1)
+    if str_eq(q, b.n, bytes_ptr(key), key.len); return fb_str(b, kv, 1); end
+  end
+  0
+
+io ar_field (c: Ctx, s: Src, ar: Ar, b: Fb, t, up: ArField, prefix: bytes, gone, depth) -> ArField
+  x = alloc ArField
+  x.up = up
+  x.col = -1
+  x.dict = -1
+  x.kids = vec_new(2)
+  x.name = fb_str(b, t, 0)
+  if depth > 32; b.bad = 1; end
+  if b.bad; return x; end
+  name = if prefix.len > 0 then fmt "{prefix:s}.{x.name:s}" else x.name end
+  known = ar_type(b, x, fb_i8(b, t, 2, 0), fb_table(b, t, 3))
+  f = x.fld
+  ext = ar_meta(b, t, 6, fmt "ARROW:extension:name")
+  crs: bytes = 0
+  if ext != 0
+    info = ar_meta(b, t, 6, fmt "ARROW:extension:metadata")
+    if str_eq(ext, "geoarrow.wkb") || str_eq(ext, "ogc.wkb"); f.cv = Cv.Geom
+    elif str_eq(ext, "geoarrow.wkt"); f.cv = Cv.Wkt
+    elif str_eq(ext, "arrow.uuid") && x.width == 16; f.cv = Cv.Uuid
+    elif str_eq(ext, "geoarrow.point") && x.lay == Lay.Struct
+      x.lay = Lay.Point
+      f.cv = Cv.Geom
+    end
+    if (f.cv == Cv.Geom || f.cv == Cv.Wkt) && info != 0
+      v = json_get(bytes_ptr(info), info.len, "crs")
+      if v != 0
+        crs = bytes_new(64)
+        json_text(crs, v)
+        if str_eq(crs, "null") || crs.len == 0; crs = 0; end
+      end
+    end
+  end
+  d = fb_table(b, t, 4)
+  if d != 0
+    # The type so far is that of the dictionary; the column holds indices.
+    x.dict = fb_i64(b, d, 0)
+    v = alloc ArField
+    v.kids = vec_new(1)
+    v.lay = x.lay
+    v.width = x.width
+    v.signed = x.signed
+    v.fld = f
+    v.dict = -1
+    x.val = v
+    known = known && x.lay != Lay.Struct
+    x.lay = Lay.Fixed
+    x.width = 4
+    x.signed = 1
+    k = fb_table(b, d, 1)
+    if k != 0
+      x.width = fb_i32(b, k, 0, 0) >> 3
+      x.signed = fb_i8(b, k, 1, 0)
+    end
+  end
+  p = fb_vec(b, t, 5, 4)
+  n = if x.dict >= 0 then 0 else b.n end
+  if known == 0 && gone == 0
+    if ar.skipped.len > 0; bytes_push(ar.skipped, ", "); end
+    bytes_push(ar.skipped, name)
+    gone = 1
+  end
+  # Nothing below a point becomes a column.
+  hide = gone || x.lay == Lay.Point
+  for i in 0..n; vec_push(x.kids, ar_field(c, s, ar, b, fb_ref(b, p + (i << 2)), x, name, hide, depth + 1)); end
+  if x.lay == Lay.Point
+    ok = x.kids.len >= 2
+    for i in 0..x.kids.len; ok = ok && x.kids[i].lay == Lay.Fixed && x.kids[i].fld.cv == Cv.F64; end
+    if ok == 0; b.bad = 1; end
+  end
+  if gone || x.lay == Lay.Struct; return x; end
+  k = 1
+  base = name
+  while src_field(s, name) >= 0
+    k += 1
+    name = fmt "{base:s}_{k}"
+  end
+  x.col = s.names.len
+  vec_push(s.names, name)
+  vec_push(s.fields, f)
+  vec_push(s.tys, field_ty(f))
+  vec_push(s.crs, crs)
+  vec_push(ar.leaves, x)
+  x
+
+# ---- messages -------------------------------------------------------------
+
+# Can a body of this size hold n rows? Every row takes at least a bit, except in
+# columns that are nothing but null.
+io ar_rows_ok (top: Vec<ArField>, n, size) -> i64
+  if n < 0 || n > MAX_GROUP; return 0; end
+  if n <= 8 * max_unpacked(size); return 1; end
+  for i in 0..top.len
+    if top[i].lay != Lay.Null; return 0; end
+  end
+  1
+
+io ar_bad (c: Ctx, s: Src) -> i64
+  fail(c, fmt "{s.path:s}: the Arrow metadata is damaged")
+
+# The functions from here to ar_open return 0 when the metadata is damaged.
+
+io ar_schema_in (c: Ctx, s: Src, ar: Ar, b: Fb, t) -> i64
+  if fb_i16(b, t, 0, 0) != 0; return fail(c, fmt "{s.path:s} is big-endian, which is not supported"); end
+  v = fb_vec(b, t, 1, 4)
+  n = b.n
+  for i in 0..n; vec_push(ar.top, ar_field(c, s, ar, b, fb_ref(b, v + (i << 2)), 0, fmt "", 0, 0)); end
+  b.bad == 0
+
+# Take in the message at `at`. Returns where the next one starts, or -1 if this
+# marks the end of the stream.
+io ar_message_in (c: Ctx, s: Src, ar: Ar, at) -> i64
+  h = ar.head
+  if at < 0 || s.size - at < 8; return 0; end
+  if src_pread(s, h, 8, at) == 0; return 0; end
+  n = ptr_read_i32(h, 0)
+  at += 4
+  if n == -1
+    n = ptr_read_i32(h, 4)
+    at += 4
+  end
+  if n == 0; return -1; end
+  if n < 0 || n > s.size - at; return 0; end
+  p = buf_alloc(n + PAD)
+  if src_pread(s, p, n, at) == 0; return 0; end
+  at += n
+  b = fb_new(p, n)
+  m = p + fb_u32(b, p)
+  kind = fb_i8(b, m, 1, 0)
+  t = fb_table(b, m, 2)
+  size = fb_i64(b, m, 3)
+  if b.bad || size < 0 || size > s.size - at || kind == 0; return 0; end
+  if kind == 1
+    if ar_schema_in(c, s, ar, b, t) == 0; return 0; end
+  elif kind == 2 || kind == 3
+    x = alloc ArBatch
+    x.fb = b
+    x.t = t
+    x.body = at
+    x.size = size
+    x.seen = ar.dicts.len
+    if kind == 2
+      x.id = fb_i64(b, t, 0)
+      x.t = fb_table(b, t, 1)
+      x.delta = fb_i8(b, t, 2, 0)
+      vec_push(ar.dicts, x)
+    else
+      n = fb_i64(b, t, 0)
+      if ar_rows_ok(ar.top, n, size) == 0; return 0; end
+      vec_push(ar.batches, x)
+      vec_push(s.rows, n)
+    end
+  end
+  if b.bad then 0 else at + size end
+
+io ar_stream (c: Ctx, s: Src, ar: Ar) -> i64
+  at = 0
+  # The marker at the end is optional.
+  while s.size - at >= 8
+    at = ar_message_in(c, s, ar, at)
+    if at == 0; return 0; end
+    if at < 0; break; end
+  end
+  1
+
+# Only the footer says where things are: what comes first in the file need not
+# be a stream.
+io ar_file (c: Ctx, s: Src, ar: Ar) -> i64
+  h = ar.head
+  ends = s.size >= 18 && src_pread(s, h, 10, s.size - 10)
+  if ends; ends = ptr_read_i32(h, 4) == 0x4F525241 && ptr_read_u8(h, 8) == 'W' && ptr_read_u8(h, 9) == '1'; end
+  if ends == 0; return fail(c, fmt "{s.path:s} ends early: an Arrow file has its index at the end"); end
+  n = rd_u32(h, 0)
+  if n > s.size - 18; return 0; end
+  p = buf_alloc(n + PAD)
+  if src_pread(s, p, n, s.size - 10 - n) == 0; return 0; end
+  b = fb_new(p, n)
+  t = p + fb_u32(b, p)
+  if ar_schema_in(c, s, ar, b, fb_table(b, t, 1)) == 0; return 0; end
+  # Dictionaries first, then batches; 24 bytes for each, starting with the place.
+  for i in 2..4
+    v = fb_vec(b, t, i, 24)
+    k = b.n
+    for j in 0..k
+      if ar_message_in(c, s, ar, ptr_read_i64(v, j * 24)) <= 0; return 0; end
+    end
+  end
+  b.bad == 0
+
+io ar_open (c: Ctx, w: Worker, s: Src, file) -> i64
+  s.kind = Fk.Arrow
+  s.known = 1
+  s.rows = vec_new(16)
+  s.fields = vec_new(16)
+  s.crs = vec_new(16)
+  ar = alloc Ar
+  ar.top = vec_new(16)
+  ar.leaves = vec_new(16)
+  ar.batches = vec_new(16)
+  ar.dicts = vec_new(4)
+  ar.keep = arena_new(65536)
+  ar.head = buf_alloc(16)
+  ar.skipped = bytes_new(16)
+  s.ar = ar
+  if (if file then ar_file(c, s, ar) else ar_stream(c, s, ar) end) == 0
+    if failed(c); return 0; end
+    return ar_bad(c, s)
+  end
+  if ar.skipped.len > 0; bytes_push(c.note, fmt "lists, maps and unions are not supported; left out {ar.skipped:s}\n"); end
+  if s.names.len == 0; return fail(c, fmt "{s.path:s} has no columns that floe can read"); end
+  1
+
+# ---- buffers --------------------------------------------------------------
+
+# Step ar past field x and everything below it, following the layout of the
+# batch. Stops at `goal` and returns 1 when it gets there.
+io ar_walk (ar: Ar, a: ArBatch, vars, x: ArField, goal: ArField) -> i64
+  if x == goal; return 1; end
+  ar.node = ar.node + 1
+  own = match x.lay
+    Lay.Null | Lay.Runs => 0
+    Lay.Struct | Lay.FixedList | Lay.Point => 1
+    Lay.Bits | Lay.Fixed | Lay.List => 2
+    Lay.Text | Lay.Text64 => 3
+    Lay.View =>
+      k = ptr_read_i64(fb_ok(a.fb, vars + (ar.vars << 3), 8), 0)
+      ar.vars = ar.vars + 1
+      2 + k
+    _ =>
+      a.fb.bad = 1
+      0
+  end
+  ar.buf = ar.buf + own
+  for i in 0..x.kids.len
+    if ar_walk(ar, a, vars, x.kids[i], goal); return 1; end
+  end
+  0
+
+# Buffer number i of a batch, read and decompressed into memory that lasts for
+# the wave. Its length is left in w.got; missing buffers come back as 0.
+io ar_buffer (w: Worker, s: Src, a: ArBatch, bufs, nb, i) -> i64
+  w.got = 0
+  if i < 0 || i >= nb
+    w.fault = Fault.Corrupt
+    return 0
+  end
+  off = ptr_read_i64(bufs, i << 4)
+  n = ptr_read_i64(bufs, (i << 4) + 8)
+  if n == 0; return 0; end
+  if off < 0 || n < 0 || off > a.size || n > a.size - off
+    w.fault = Fault.Corrupt
+    return 0
+  end
+  p = arena_alloc(w.wave, n + PAD)
+  if src_pread(s, p, n, a.body + off) == 0
+    w.fault = Fault.Read
+    return 0
+  end
+  w.got = n
+  z = fb_table(a.fb, a.t, 3)
+  if z == 0; return p; end
+  if n < 8
+    w.fault = Fault.Corrupt
+    return 0
+  end
+  u = ptr_read_i64(p, 0)
+  if u == -1
+    w.got = n - 8
+    return p + 8
+  end
+  if u < 0 || u > max_unpacked(n)
+    w.fault = Fault.Corrupt
+    return 0
+  end
+  q = arena_alloc(w.wave, u + PAD)
+  if decode(w.codec, if fb_i8(a.fb, z, 0, 0) == 0 then Cz.Lz4Frame else Cz.Zstd end, p + 8, n - 8, q, u) != u
+    w.fault = Fault.Corrupt
+    return 0
+  end
+  w.got = u
+  q
+
+# Fetch what field x of batch a needs: ch.maps gets the null maps of the field
+# and of the structs around it, ch.data, ch.offs and ch.vars the values.
+io ar_fetch (w: Worker, s: Src, a: ArBatch, ch: Chunk, x: ArField)
+  # Workers walk at the same time, so each needs its own position.
+  ar = alloc Ar
+  b = alloc Fb
+  b.lo = a.fb.lo
+  b.hi = a.fb.hi
+  b.zero = a.fb.zero
+  a2 = alloc ArBatch
+  a2.fb = b
+  a2.t = a.t
+  a2.body = a.body
+  a2.size = a.size
+  a = a2
+  nodes = fb_vec(b, a.t, 1, 16)
+  nn = b.n
+  bufs = fb_vec(b, a.t, 2, 16)
+  nb = b.n
+  vars = fb_vec(b, a.t, 4, 8)
+  ch.maps = vec_new(4)
+  ch.vars = vec_new(4)
+  ch.data = 0
+  ch.offs = 0
+  ch.got = 0
+  # From the field outwards: its place, then that of each struct around it.
+  y = x
+  while y != 0
+    ar.node = 0
+    ar.buf = 0
+    ar.vars = 0
+    found = 0
+    if ch.top != 0
+      for i in 0..ch.top.len
+        if ar_walk(ar, a, vars, ch.top[i], y)
+          found = 1
+          break
+        end
+      end
+    else
+      found = 1
+    end
+    if found == 0 || b.bad || ar.node >= nn
+      w.fault = Fault.Corrupt
+      return 0
+    end
+    missing = ptr_read_i64(nodes, (ar.node << 4) + 8)
+    if ptr_read_i64(nodes, ar.node << 4) < ch.n
+      w.fault = Fault.Corrupt
+      return 0
+    end
+    if missing != 0 && y.lay != Lay.Null
+      p = ar_buffer(w, s, a, bufs, nb, ar.buf)
+      if w.fault; return 0; end
+      if p != 0
+        if w.got < (ch.n + 7) >> 3
+          w.fault = Fault.Corrupt
+          return 0
+        end
+        vec_push(ch.maps, p)
+      end
+    end
+    if y == x && ch.n > 0
+      n = ch.n
+      want = 0
+      match x.lay
+        Lay.Null => 0
+        Lay.Text | Lay.Text64 =>
+          ch.offs = ar_buffer(w, s, a, bufs, nb, ar.buf + 1)
+          want = (n + 1) << (if x.lay == Lay.Text then 2 else 3 end)
+          if w.got < want; w.fault = Fault.Corrupt; end
+          if w.fault; return 0; end
+          ch.data = ar_buffer(w, s, a, bufs, nb, ar.buf + 2)
+          ch.got = w.got
+        Lay.Point =>
+          # One node and two buffers for each coordinate.
+          for i in 0..2
+            vec_push(ch.vars, ar_buffer(w, s, a, bufs, nb, ar.buf + 2 + 2 * i))
+            if w.got < n << 3; w.fault = Fault.Corrupt; end
+          end
+        _ =>
+          ch.data = ar_buffer(w, s, a, bufs, nb, ar.buf + 1)
+          want = if x.lay == Lay.Bits then (n + 7) >> 3 elif x.lay == Lay.View then n << 4 else n * x.width end
+          if w.got < want; w.fault = Fault.Corrupt; end
+          if x.lay == Lay.View && w.fault == 0
+            k = ptr_read_i64(fb_ok(b, vars + (ar.vars << 3), 8), 0)
+            if k < 0 || k > nb; w.fault = Fault.Corrupt; end
+            for i in 0..k
+              if w.fault; break; end
+              vec_push(ch.vars, ar_buffer(w, s, a, bufs, nb, ar.buf + 2 + i))
+              vec_push(ch.vars, w.got)
+            end
+          end
+      end
+      if w.fault || b.bad
+        w.fault = max(w.fault, 1)
+        return 0
+      end
+    end
+    y = y.up
+  end
+  0
+
+const AR_ROWS = 65536
+
+io ar_chunk (w: Worker, ch: Chunk)
+  s = ch.src
+  a = s.ar.batches[ch.group]
+  ch.top = s.ar.top
+  ar_fetch(w, s, a, ch, s.ar.leaves[ch.f])
+  if w.fault; return 0; end
+  lo = 0
+  while lo < ch.n
+    pt = alloc Part
+    pt.ch = ch
+    pt.first = lo
+    pt.n = min(AR_ROWS, ch.n - lo)
+    vec_push(ch.parts, pt)
+    lo += AR_ROWS
+  end
+  0
+
+# Mark the rows lo..lo+n of field x that are there in w.lev and count them. The
+# number is n when nothing is missing, and w.lev is not filled in then.
+io ar_valid (w: Worker, ch: Chunk, x: ArField, lo, n) -> i64
+  maps = ch.maps
+  # A column of type null has no buffers, not even to say so.
+  some = x.lay != Lay.Null
+  if maps.len == 0 && some; return n; end
+  if n * 8 > w.lev_cap
+    w.lev_cap = n * 10
+    w.lev = buf_alloc(w.lev_cap + PAD)
+  end
+  lev = w.lev
+  m = 0
+  for i in 0..n
+    v = some
+    for k in 0..maps.len; v &= ptr_read_u8(maps[k], (lo + i) >> 3) >> ((lo + i) & 7); end
+    ptr_write_i64(lev, i << 3, v)
+    m += v
+  end
+  m
+
+io ar_part (w: Worker, ch: Chunk, pt: Part)
+  x = ch.src.ar.leaves[ch.f]
+  d = ch.out + (pt.first << 3)
+  m = ar_values(w, ch, x, pt.first, pt.n, d)
+  if w.fault; return 0; end
+  if x.dict >= 0
+    nd = ch.ndict
+    dict = ch.dict
+    for i in 0..m
+      v = ptr_read_i64(d, i << 3)
+      if ule(nd, v)
+        w.fault = Fault.Corrupt
+        return 0
+      end
+      ptr_write_i64(d, i << 3, ptr_read_i64(dict, v << 3))
+    end
+    if ch.dnull; ch.nulls = 1; end
+  else
+    convert(w, x.fld, d, m, ch.ty, w.wave)
+  end
+  if m < pt.n || x.lay == Lay.Null
+    ch.nulls = 1
+    if m < pt.n; spread(d, w.lev, m, pt.n); end
+  end
+  0
+
+# Lay down the values of rows lo..lo+n that are not null, one after the other.
+# Returns how many there are.
+io ar_values (w: Worker, ch: Chunk, x: ArField, lo, n, d) -> i64
+  m = ar_valid(w, ch, x, lo, n)
+  all = m == n
+  lev = w.lev
+  p = ch.data
+  k = 0
+  a = w.wave
+  match x.lay
+    Lay.Null => 0
+    Lay.Bits =>
+      for i in 0..n
+        ptr_write_i64(d, k << 3, (ptr_read_u8(p, (lo + i) >> 3) >> ((lo + i) & 7)) & 1)
+        k += all || ptr_read_i64(lev, i << 3)
+      end
+    Lay.Text | Lay.Text64 =>
+      big = x.lay == Lay.Text64
+      o = ch.offs
+      for i in 0..n
+        if big
+          b = ptr_read_i64(o, (lo + i) << 3)
+          e = ptr_read_i64(o, ((lo + i) << 3) + 8)
+        else
+          b = ptr_read_i32(o, (lo + i) << 2)
+          e = ptr_read_i32(o, ((lo + i) << 2) + 4)
+        end
+        if all == 0
+          if ptr_read_i64(lev, i << 3) == 0; continue; end
+        end
+        if b < 0 || e < b || e > ch.got
+          w.fault = Fault.Corrupt
+          return 0
+        end
+        ptr_write_i64(d, k << 3, if e - b < 0xFFFF then ((p + b) << 16) | (e - b) else sv_new(a, p + b, e - b) end)
+        k += 1
+      end
+    Lay.View =>
+      vars = ch.vars
+      for i in 0..n
+        if all == 0
+          if ptr_read_i64(lev, i << 3) == 0; continue; end
+        end
+        q = p + ((lo + i) << 4)
+        z = ptr_read_i32(q, 0)
+        if z >= 0 && z <= 12
+          v = ((q + 4) << 16) | z
+        else
+          b = ptr_read_i32(q, 8)
+          e = ptr_read_i32(q, 12)
+          if z < 0 || b < 0 || e < 0 || 2 * b >= vars.len
+            w.fault = Fault.Corrupt
+            return 0
+          end
+          if e + z > vars[2 * b + 1]
+            w.fault = Fault.Corrupt
+            return 0
+          end
+          v = sv_new(a, vars[2 * b] + e, z)
+        end
+        ptr_write_i64(d, k << 3, v)
+        k += 1
+      end
+    Lay.Point =>
+      for i in 0..n
+        if all == 0
+          if ptr_read_i64(lev, i << 3) == 0; continue; end
+        end
+        ptr_write_i64(d, k << 3, geo_point(a, ptr_read_i64(ch.vars[0], (lo + i) << 3), ptr_read_i64(ch.vars[1], (lo + i) << 3)))
+        k += 1
+      end
+    _ =>
+      z = x.width
+      cv = x.fld.cv
+      p += lo * z
+      if x.dict < 0 && (cv == Cv.DecLe || cv == Cv.Text || cv == Cv.Uuid || cv == Cv.Geom || cv == Cv.Wkt)
+        for i in 0..n
+          ptr_write_i64(d, k << 3, sv_new(a, p + i * z, z))
+          k += all || ptr_read_i64(lev, i << 3)
+        end
+      elif z == 8 && all
+        mem_copy(d, p, n << 3)
+      elif z == 8 || z == 4
+        for i in 0..n
+          v = if z == 8 then ptr_read_i64(p, i << 3) else ptr_read_i32(p, i << 2) end
+          ptr_write_i64(d, k << 3, if x.signed || z == 8 then v else v & 0xFFFFFFFF end)
+          k += all || ptr_read_i64(lev, i << 3)
+        end
+      else
+        for i in 0..n
+          v = ptr_read_u8(p, i * z)
+          if z == 2; v |= ptr_read_u8(p, i * z + 1) << 8; end
+          if x.signed; v = (v << (64 - 8 * z)) >> (64 - 8 * z); end
+          ptr_write_i64(d, k << 3, v)
+          k += all || ptr_read_i64(lev, i << 3)
+        end
+      end
+  end
+  m
+
+# ---- dictionaries ---------------------------------------------------------
+
+# Decode dictionary message k, on the main thread, for as long as the file lives.
+io ar_dict (w: Worker, s: Src, x: ArField, a: ArBatch)
+  if a.cells != 0; return 0; end
+  wave = w.wave
+  w.wave = s.ar.keep
+  ch = alloc Chunk
+  ch.src = s
+  ch.f = x.col
+  ch.n = fb_i64(a.fb, a.t, 0)
+  # Its body has the one column, so there is nothing to walk past.
+  ch.top = 0
+  if ule(ch.n, 8 * max_unpacked(a.size)) == 0 || ch.n > MAX_GROUP; w.fault = Fault.Corrupt; end
+  if w.fault == 0; ar_fetch(w, s, a, ch, x.val); end
+  if w.fault == 0
+    a.n = ch.n
+    a.cells = buf_alloc(ch.n * 8 + PAD)
+    m = ar_values(w, ch, x.val, 0, ch.n, a.cells)
+    if w.fault == 0
+      convert(w, x.val.fld, a.cells, m, s.tys[x.col] & 255, w.wave)
+      if m < ch.n; spread(a.cells, w.lev, m, ch.n); end
+      a.delta = a.delta | ((m < ch.n) << 1)
+    end
+  end
+  w.wave = wave
+  0
+
+# Find the dictionary that batch g uses for a chunk: the last one before it, plus
+# what was added since. A file may also keep them further on.
+io ar_dicts (w: Worker, ch: Chunk)
+  s = ch.src
+  x = s.ar.leaves[ch.f]
+  if x.dict < 0; return 0; end
+  ds = s.ar.dicts
+  seen = s.ar.batches[ch.group].seen
+  first = -1
+  for i in 0..ds.len
+    if ds[i].id != x.dict || (ds[i].delta & 1); continue; end
+    if i < seen || first < 0; first = i; end
+  end
+  ch.ndict = 0
+  ch.dnull = 0
+  if first < 0; return 0; end
+  total = 0
+  more = 0
+  for i in first..ds.len
+    if ds[i].id != x.dict; continue; end
+    if i > first && ((ds[i].delta & 1) == 0 || i >= seen && first < seen); continue; end
+    ar_dict(w, s, x, ds[i])
+    if w.fault; return 0; end
+    total += ds[i].n
+    more += 1
+    ch.dict = ds[i].cells
+    if ds[i].delta & 2; ch.dnull = 1; end
+  end
+  ch.ndict = total
+  if more == 1; return 0; end
+  key = fmt "{first}/{total}"
+  if s.ar.joined == 0; s.ar.joined = map_new; end
+  joined: map = s.ar.joined
+  ch.dict = map_get_i64(joined, key, 0)
+  if ch.dict != 0; return 0; end
+  q = buf_alloc(total * 8 + PAD)
+  at = 0
+  for i in first..ds.len
+    if ds[i].id != x.dict; continue; end
+    if i > first && ((ds[i].delta & 1) == 0 || i >= seen && first < seen); continue; end
+    mem_copy(q + at, ds[i].cells, ds[i].n << 3)
+    at += ds[i].n << 3
+  end
+  map_set_i64(joined, key, q)
+  ch.dict = q
+  0

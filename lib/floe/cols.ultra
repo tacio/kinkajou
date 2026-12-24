@@ -1,0 +1,312 @@
+# floe/cols: reading columnar files.
+#
+# A file is a list of groups (row groups in Parquet, record batches in Arrow) of
+# column chunks. Groups are read in waves, a few at a time, each in three steps
+# that all workers share:
+#
+#   1  fetch each chunk, find its parts, and decode its dictionary
+#   2  decode each part into the wave's cell buffers, one buffer per column
+#   3  run the query over the rows, straight from those buffers
+#
+# Buffers are used again for the next wave, so memory depends on the size of the
+# groups and not on that of the file.
+
+const WAVE_ROWS = 1048576
+const WAVE_CELLS = 16777216
+# Rows a group may claim to have; more can only be a damaged file.
+const MAX_GROUP = 1 << 30
+
+struct Chunk
+  src: Src
+  group: i64
+  f: i64
+  fld: Field
+  # type of the cells to make, and where they go
+  ty: i64
+  out: i64
+  # rows before this group in the wave, and in this group
+  at: i64
+  n: i64
+  buf: i64
+  cap: i64
+  parts: Vec<Part>
+  dict: i64
+  ndict: i64
+  dcap: i64
+  nulls: i64
+  # Arrow: null maps, values, offsets, further buffers, size of the text; the
+  # fields to walk through, and whether the dictionary has a null
+  maps: vec
+  data: i64
+  offs: i64
+  vars: vec
+  got: i64
+  top: Vec<ArField>
+  dnull: i64
+end
+
+# A stretch of consecutive rows of a chunk that can be decoded on its own.
+struct Part
+  ch: Chunk
+  first: i64
+  n: i64
+  # Parquet: the page
+  v2: i64
+  p: i64
+  clen: i64
+  ulen: i64
+  enc: i64
+  deflen: i64
+  packed: i64
+end
+
+struct Wave
+  n: i64
+  base: i64
+  step: i64
+  chunks: Vec<Chunk>
+  nc: i64
+  parts: Vec<Part>
+  # per column read: its buffer, whether it holds nulls, its register
+  cells: vec
+  nulls: vec
+  regs: vec
+  cap: i64
+end
+
+io src_pread (s: Src, d, n, off) -> i64
+  if s.mem != 0
+    if off < 0 || off + n > s.mem.len; return 0; end
+    mem_copy(d, bytes_ptr(s.mem) + off, n)
+    return 1
+  end
+  while n > 0
+    k = io_pread(s.fd, d, n, off)
+    if k <= 0; return 0; end
+    d += k
+    n -= k
+    off += k
+  end
+  1
+
+# Note a problem with column f; the first one is reported when the wave is done.
+io col_fault (w: Worker, f, what)
+  if w.fault == 0 || w.fault_f < 0
+    w.fault = what
+    w.fault_f = f
+  end
+  0
+
+# After converting values of column f: pass on what `convert` noticed.
+io col_notes (w: Worker, s: Src, f)
+  if w.wide
+    need = w.need
+    need[f] = Ty.Str
+    w.wide = 0
+    atomic_store_i64(s, offsetof(Src, dirty), 1)
+  end
+  if w.lossy_now
+    lossy = w.lossy
+    lossy[f] = 1
+    w.lossy_now = 0
+  end
+  if w.fault && w.fault_f < 0; w.fault_f = f; end
+  0
+
+io job_chunk (w: Worker, wv: Wave)
+  arena_rewind(w.wave)
+  if w.need.len == 0 && wv.nc > 0; csv_reset_need(w, wv.chunks[0].src.names.len); end
+  while 1
+    i = claim(w)
+    if i >= wv.nc; break; end
+    ch = wv.chunks[i]
+    vec_clear(ch.parts)
+    if ch.src.kind == Fk.Parquet; pq_chunk(w, ch); else ar_chunk(w, ch); end
+    col_notes(w, ch.src, ch.f)
+  end
+  0
+
+io job_part (w: Worker, wv: Wave)
+  while 1
+    i = claim(w)
+    if i >= wv.parts.len; break; end
+    pt = wv.parts[i]
+    ch = pt.ch
+    if ch.src.kind == Fk.Parquet; pq_part(w, ch, pt); else ar_part(w, ch, pt); end
+    col_notes(w, ch.src, ch.f)
+  end
+  0
+
+io job_rows (w: Worker, st: Stage)
+  wv = st.wave
+  stage_enter(w, st)
+  if st.sink == Sk.Group && w.tab == 0; table_open(w, st.grp, 2 * BATCH); end
+  if st.sink == Sk.Top && w.top == 0; w.top = top_new(st); end
+  regs = w.regs
+  nf = w.nf
+  nc = wv.regs.len
+  # The registers of the source point into the wave for now.
+  own = vec_new(nc + 1)
+  for j in 0..nc; vec_push(own, regs[wv.regs[j]]); end
+  while have_enough(st) == 0
+    t = claim(w)
+    lo = t * wv.step
+    if lo >= wv.n; break; end
+    hi = min(lo + wv.step, wv.n)
+    w.morsel = wv.base + t
+    w.seq = 0
+    while lo < hi
+      n = min(BATCH, hi - lo)
+      arena_reset(w.tmp)
+      for j in 0..nc
+        r = wv.regs[j]
+        regs[r] = wv.cells[j] + (lo << 3)
+        nf[r] = wv.nulls[j]
+      end
+      stage_run(w, st, 0, n)
+      lo += n
+    end
+  end
+  for j in 0..nc; regs[wv.regs[j]] = own[j]; end
+  0
+
+# Give the wave a chunk to read: column j of the scan, column f of the source.
+io wave_chunk (wv: Wave, s: Src, g, j, f, ty)
+  if wv.nc == wv.chunks.len
+    ch = alloc Chunk
+    ch.parts = vec_new(16)
+    vec_push(wv.chunks, ch)
+  end
+  ch = wv.chunks[wv.nc]
+  wv.nc = wv.nc + 1
+  ch.src = s
+  ch.group = g
+  ch.f = f
+  ch.fld = s.fields[f]
+  ch.ty = ty
+  ch.at = wv.n
+  ch.n = s.rows[g]
+  ch.ndict = 0
+  ch.nulls = 0
+  # Filled in once the size of the wave is known.
+  ch.out = j
+  0
+
+# Stream the source through the stage. The caller has reset the workers.
+io cols_run (c: Ctx, p: Pool, st: Stage, tests: Vec<Expr>)
+  sc = st.scan
+  s = sc.src
+  wv = alloc Wave
+  wv.chunks = vec_new(16)
+  wv.parts = vec_new(64)
+  wv.cells = vec_new(8)
+  wv.nulls = vec_new(8)
+  wv.regs = vec_new(8)
+  wv.step = min(p.morsel, 16384)
+  cols = vec_new(8)
+  for f in 0..sc.nf
+    if ptr_read_i64(sc.act, f << 3) >= 0
+      vec_push(cols, f)
+      vec_push(wv.cells, 0)
+      vec_push(wv.nulls, 0)
+      vec_push(wv.regs, ptr_read_i64(sc.reg, f << 3))
+    end
+  end
+  st.wave = wv
+  most = min(WAVE_ROWS, max(65536, WAVE_CELLS / max(1, cols.len)))
+  if p.cutoff == 0; most = 1; end
+  # `head n` with nothing before it that drops rows only needs that many.
+  stop = 1 << 62
+  if st.limit > 0
+    keeps = 1
+    for i in 0..st.prog.len; keeps &= st.prog[i].op != Op.Filter && st.prog[i].op != Op.Probe; end
+    if keeps; stop = st.limit; end
+  end
+  stats: vec = c.stats
+  ran = 0
+  g = 0
+  while (g < s.rows.len || ran == 0) && have_enough(st) == 0 && src_dirty(s) == 0
+    wv.n = 0
+    wv.nc = 0
+    while g < s.rows.len
+      k = s.rows[g]
+      if wv.n > 0 && wv.n + k > most || wv.n >= stop; break; end
+      stats[1] += 1
+      if k > 0 && group_matches(c, s, g, tests)
+        stats[2] += 1
+        for j in 0..cols.len; wave_chunk(wv, s, g, j, cols[j], ptr_read_i64(sc.act, cols[j] << 3)); end
+        wv.n = wv.n + k
+      end
+      g += 1
+    end
+    ran = 1
+    wave_run(c, p, st, wv, stop)
+    if failed(c); return 0; end
+    stop -= wv.n
+    wv.base = wv.base + (wv.n + wv.step - 1) / wv.step
+  end
+  0
+
+io wave_run (c: Ctx, p: Pool, st: Stage, wv: Wave, stop)
+  if wv.n > wv.cap
+    wv.cap = wv.n + wv.n / 4
+    for j in 0..wv.cells.len; vec_set(wv.cells, j, buf_alloc(wv.cap * 8 + PAD)); end
+  end
+  solo = wv.n * max(1, wv.cells.len) < p.cutoff
+  if wv.nc > 0
+    for i in 0..wv.nc
+      ch = wv.chunks[i]
+      ch.out = wv.cells[ch.out] + (ch.at << 3)
+    end
+    for i in 0..p.nw
+      p.workers[i].fault = 0
+      p.workers[i].fault_f = -1
+    end
+    if wv.chunks[0].src.kind == Fk.Arrow
+      if p.workers[0].need.len == 0; csv_reset_need(p.workers[0], wv.chunks[0].src.names.len); end
+      for i in 0..wv.nc
+        ar_dicts(p.workers[0], wv.chunks[i])
+        col_notes(p.workers[0], wv.chunks[i].src, wv.chunks[i].f)
+      end
+    end
+    par_run(p, Jb.Chunk, wv, solo)
+    if cols_faults(c, p, wv.chunks[0].src); return 0; end
+    vec_clear(wv.parts)
+    for i in 0..wv.nc
+      ch = wv.chunks[i]
+      for k in 0..ch.parts.len
+        if ch.at + ch.parts[k].first < stop; vec_push(wv.parts, ch.parts[k]); end
+      end
+    end
+    par_run(p, Jb.Part, wv, solo)
+    if cols_faults(c, p, wv.chunks[0].src); return 0; end
+    if src_dirty(wv.chunks[0].src); return 0; end
+    nc = wv.cells.len
+    for j in 0..nc
+      any = 0
+      for i in 0..wv.nc / nc; any |= wv.chunks[i * nc + j].nulls; end
+      vec_set(wv.nulls, j, any)
+    end
+  end
+  wv.n = min(wv.n, stop)
+  par_run(p, Jb.Rows, st, solo)
+  0
+
+io cols_faults (c: Ctx, p: Pool, s: Src) -> i64
+  for i in 0..p.nw
+    w = p.workers[i]
+    if w.fault == 0; continue; end
+    z = match w.fault
+      Fault.Range => "a decimal that is out of range"
+      Fault.Wkb => "a geometry that is not valid WKB"
+      Fault.Codec => "an unsupported kind of compression"
+      Fault.Encoding => "an unsupported encoding"
+      Fault.Read => "a part that cannot be read"
+      _ => "corrupt data"
+    end
+    b = fmt "{s.path:s}: column `{s.names[w.fault_f]:s}` has "
+    push_z(b, z)
+    fail(c, b)
+    return 1
+  end
+  0

@@ -1,0 +1,906 @@
+# floe/plan: schema binding, the optimizer, and `explain`.
+
+# ---- type checking --------------------------------------------------------
+
+io cols_find (cols: Vec<Col>, name: bytes) -> Col
+  for i in 0..cols.len
+    if str_eq(cols[i].name, name); return cols[i]; end
+  end
+  0
+
+io col_new (name: bytes, ty, scale) -> Col
+  k = alloc Col
+  k.name = name
+  k.ty = ty
+  k.scale = scale
+  k
+
+io no_column (c: Ctx, cols: Vec<Col>, name: bytes) -> i64
+  b = fmt "unknown column `{name:s}` (have:"
+  for i in 0..min(cols.len, 24)
+    if i > 0; bytes_push_u8(b, ','); end
+    bytes_push_u8(b, ' ')
+    bytes_push(b, cols[i].name)
+  end
+  if cols.len > 24; bytes_push(b, ", ..."); end
+  bytes_push_u8(b, ')')
+  fail(c, b)
+
+# A number of any kind; null goes with everything.
+io is_num (e: Expr) -> i64
+  is_exact(e) || e.ty == Ty.Float
+
+io is_exact (e: Expr) -> i64
+  e.ty == Ty.Int || e.ty == Ty.Dec || e.ty == Ty.Nil
+
+io is_stamp (e: Expr) -> i64
+  e.ty == Ty.Time || e.ty == Ty.Utc
+
+io set_ty (e: Expr, ty, scale) -> i64
+  e.ty = ty
+  e.scale = scale
+  1
+
+io set_num (e: Expr, scale) -> i64
+  set_ty(e, if scale > 0 then Ty.Dec else Ty.Int end, scale)
+
+io ex_ty_name (e: Expr) -> bytes
+  ty_name(e.ty, e.scale)
+
+io want (c: Ctx, e: Expr, ok, what: bytes) -> i64
+  if ok; return 1; end
+  t = ex_text(e)
+  c.type_err = 1
+  fail(c, fmt "{what:s} in `{t:s}`")
+
+# Give `e` the common type of a and b, for coalesce() and if().
+io ex_unify (c: Ctx, e: Expr, a: Expr, b: Expr) -> i64
+  e.crs = if a.crs != 0 then a.crs else b.crs end
+  if a.ty == Ty.Nil; return set_ty(e, b.ty, b.scale); end
+  if b.ty == Ty.Nil; return set_ty(e, a.ty, a.scale); end
+  if a.ty == b.ty; return set_ty(e, a.ty, max(a.scale, b.scale)); end
+  if is_exact(a) && is_exact(b); return set_num(e, max(a.scale, b.scale)); end
+  if is_num(a) && is_num(b); return set_ty(e, Ty.Float, 0); end
+  if a.ty == Ty.Date && is_stamp(b); return set_ty(e, b.ty, b.scale); end
+  if b.ty == Ty.Date && is_stamp(a); return set_ty(e, a.ty, a.scale); end
+  want(c, e, 0, fmt "cannot mix {ex_ty_name(a):s} and {ex_ty_name(b):s}")
+
+io digits_arg (c: Ctx, e: Expr, i) -> i64
+  if e.args.len <= i; return 0; end
+  a = e.args[i]
+  if a.kind == Ex.Lit && a.ty == Ty.Int && a.val >= 0 && a.val <= MAX_SCALE; return a.val; end
+  want(c, e, 0, fmt "the number of digits must be a literal from 0 to 9")
+
+# ---- literals of other types ----------------------------------------------
+
+io lit_new (ty, scale, val, name: bytes) -> Expr
+  x = ex_new(Ex.Lit, 0)
+  x.ty = ty
+  x.scale = scale
+  x.val = val
+  x.name = name
+  x
+
+# Decimals in the seconds of a timestamp.
+io frac_digits (s: bytes) -> i64
+  i = 19
+  if s.len <= i || s[i] != '.'; return 0; end
+  while i + 1 < s.len && ule(s[i + 1] - '0', 9); i += 1; end
+  min(MAX_SCALE, i - 19)
+
+# The text literal `a` read as a date, time or geometry; 0 if it is not one.
+io lit_as (c: Ctx, a: Expr, ty, scale) -> Expr
+  s = a.name
+  p = bytes_ptr(s)
+  if ty == Ty.Geom
+    w: Worker = c.pool.workers[0]
+    v = geo_from_text(w.keep, w.gin, w.wkb, p, s.len)
+  elif ty == Ty.Date && s.len <= 10
+    scale = 0
+    v = date_parse(p, s.len)
+  else
+    # A date column may be compared with a point in time.
+    if ty == Ty.Date; ty = Ty.Time; end
+    scale = max(scale, frac_digits(s))
+    v = time_parse(p, s.len, scale)
+  end
+  if v == NUL; return 0; end
+  lit_new(ty, scale, v, s)
+
+# Text next to a date, a time or a geometry stands for one: if argument i is a
+# text literal and argument j has such a type, convert i.
+io fold_text (c: Ctx, e: Expr, i, j) -> i64
+  a = e.args[i]
+  b = e.args[j]
+  if a.kind != Ex.Lit || a.ty != Ty.Str || b.ty < Ty.Date; return 1; end
+  x = lit_as(c, a, b.ty, b.scale)
+  if x == 0; return fail(c, fmt "\"{a.name:s}\" is not a {ty_name(b.ty, 0):s} in `{ex_text(e):s}`"); end
+  e.args[i] = x
+  1
+
+# Turn e into the literal x.
+io fold_into (e: Expr, x: Expr) -> i64
+  e.kind = Ex.Lit
+  e.name = x.name
+  e.val = x.val
+  e.fval = x.fval
+  e.args = vec_new(1)
+  set_ty(e, x.ty, x.scale)
+
+# ---- typing expressions ---------------------------------------------------
+
+# Dates and times: a difference is a number of days or seconds, and such a
+# number can be added or taken away.
+io type_time (c: Ctx, e: Expr, op, a: Expr, b: Expr) -> i64
+  if op == Op.Sub && a.ty >= Ty.Date && b.ty >= Ty.Date
+    if a.ty == Ty.Date && b.ty == Ty.Date; return set_num(e, 0); end
+    ok = a.ty == b.ty || a.ty == Ty.Date || b.ty == Ty.Date
+    if want(c, e, ok, fmt "cannot take {ex_ty_name(b):s} from {ex_ty_name(a):s}") == 0; return 0; end
+    return set_num(e, max(a.scale, b.scale))
+  end
+  t = if a.ty >= Ty.Date then a else b end
+  d = if a.ty >= Ty.Date then b else a end
+  ok = is_exact(d) && (op == Op.Add || op == Op.Sub && t == a)
+  if want(c, e, ok, fmt "cannot calculate with {ex_ty_name(a):s} and {ex_ty_name(b):s}") == 0; return 0; end
+  if t.ty == Ty.Date
+    if want(c, e, d.ty != Ty.Dec, fmt "only whole days can be added to a date") == 0; return 0; end
+    return set_ty(e, Ty.Date, 0)
+  end
+  set_ty(e, t.ty, max(t.scale, d.scale))
+
+io type_arith (c: Ctx, e: Expr, op, a: Expr, b: Expr) -> i64
+  if op == Op.Add && a.ty == Ty.Str && b.ty == Ty.Str; return set_ty(e, Ty.Str, 0); end
+  if op <= Op.Sub
+    if fold_text(c, e, 0, 1) == 0 || fold_text(c, e, 1, 0) == 0; return 0; end
+    a = e.args[0]
+    b = e.args[1]
+  end
+  if op <= Op.Mod && (a.ty >= Ty.Date || b.ty >= Ty.Date) && a.ty != Ty.Geom && b.ty != Ty.Geom; return type_time(c, e, op, a, b); end
+  if op == Op.Add && (a.ty == Ty.Str || b.ty == Ty.Str); return want(c, e, 0, fmt "+ joins text only with text; convert with str()"); end
+  if want(c, e, is_num(a) && is_num(b), fmt "expected numbers, got {ex_ty_name(a):s} and {ex_ty_name(b):s}") == 0; return 0; end
+  flt = a.ty == Ty.Float || op <= Op.Mod && b.ty == Ty.Float
+  match op
+    Op.Round => return set_num(e, if flt then digits_arg(c, e, 1) else min(a.scale, digits_arg(c, e, 1)) end)
+    Op.Floor | Op.Ceil => return set_num(e, 0)
+    Op.Sqrt => return set_ty(e, Ty.Float, 0)
+    _ => 0
+  end
+  if flt; return set_ty(e, Ty.Float, 0); end
+  match op
+    Op.Mul => return set_num(e, min(MAX_SCALE, a.scale + b.scale))
+    Op.Div => return set_ty(e, Ty.Dec, max(DIV_SCALE, a.scale))
+    Op.Neg | Op.Abs => return set_num(e, a.scale)
+    _ => return set_num(e, max(a.scale, b.scale))
+  end
+  0
+
+io type_cmp (c: Ctx, e: Expr, op) -> i64
+  if fold_text(c, e, 0, 1) == 0 || fold_text(c, e, 1, 0) == 0; return 0; end
+  a = e.args[0]
+  b = e.args[1]
+  set_ty(e, Ty.Bool, 0)
+  if a.kind == Ex.Lit && a.ty == Ty.Nil || b.kind == Ex.Lit && b.ty == Ty.Nil
+    return want(c, e, 0, fmt "comparing with null is never true; use `is null`")
+  end
+  if a.ty == Ty.Geom && b.ty == Ty.Geom; return want(c, e, op <= Op.Ne, fmt "geometries have no order"); end
+  ok = is_num(a) && is_num(b) || a.ty == b.ty || a.ty == Ty.Nil || b.ty == Ty.Nil
+  ok = ok || a.ty == Ty.Date && is_stamp(b) || b.ty == Ty.Date && is_stamp(a)
+  want(c, e, ok, fmt "cannot compare {ex_ty_name(a):s} with {ex_ty_name(b):s}")
+
+# Casts between text, numbers and times.
+io type_cast (c: Ctx, e: Expr, op, a: Expr) -> i64
+  if op == Op.ToStr; return set_ty(e, Ty.Str, 0); end
+  if want(c, e, a.ty != Ty.Geom, fmt "cannot convert a geometry") == 0; return 0; end
+  match op
+    Op.ToInt => return set_num(e, 0)
+    Op.ToDec => return set_num(e, digits_arg(c, e, 1))
+    Op.ToFloat => return set_ty(e, Ty.Float, 0)
+    _ => 0
+  end
+  if want(c, e, a.ty != Ty.Bool && a.ty != Ty.Float, fmt "cannot convert {ex_ty_name(a):s} to a time") == 0; return 0; end
+  ty = if op == Op.ToDate then Ty.Date elif op == Op.ToTime then Ty.Time else Ty.Utc end
+  if a.kind == Ex.Lit && a.ty == Ty.Str && (op != Op.ToDate || a.name.len == 10)
+    x = lit_as(c, a, ty, digits_arg(c, e, 1))
+    if x == 0; return fail(c, fmt "\"{a.name:s}\" is not a {ty_name(ty, 0):s} in `{ex_text(e):s}`"); end
+    return fold_into(e, x)
+  end
+  if op == Op.ToDate; return want(c, set_ty_of(e, ty, 0), a.ty != Ty.Dec, fmt "a date is a whole number of days"); end
+  # Text may carry fractions of a second; keep microseconds unless told otherwise.
+  s = if e.args.len > 1 then digits_arg(c, e, 1) elif a.ty == Ty.Str then 6 else a.scale end
+  set_ty(e, ty, s)
+
+io set_ty_of (e: Expr, ty, scale) -> Expr
+  set_ty(e, ty, scale)
+  e
+
+io type_geo (c: Ctx, e: Expr, op, a: Expr, b: Expr) -> i64
+  if op == Op.ToGeom
+    if a.kind == Ex.Lit && a.ty == Ty.Str
+      x = lit_as(c, a, Ty.Geom, 0)
+      if x == 0; return fail(c, fmt "\"{a.name:s}\" is not a geometry in `{ex_text(e):s}`"); end
+      return fold_into(e, x)
+    end
+    e.crs = a.crs
+    ok = a.ty == Ty.Str || a.ty == Ty.Geom || a.ty == Ty.Nil
+    set_ty(e, Ty.Geom, 0)
+    return want(c, e, ok, fmt "expected WKT or WKB, got {ex_ty_name(a):s}")
+  end
+  if op == Op.Point
+    set_ty(e, Ty.Geom, 0)
+    return want(c, e, is_num(a) && is_num(b), fmt "expected two numbers")
+  end
+  two = op >= Op.Within
+  for i in 0..1 + two
+    x = e.args[i]
+    if x.kind == Ex.Lit && x.ty == Ty.Str
+      y = lit_as(c, x, Ty.Geom, 0)
+      if y == 0; return fail(c, fmt "\"{x.name:s}\" is not a geometry in `{ex_text(e):s}`"); end
+      e.args[i] = y
+    end
+    x = e.args[i]
+    if want(c, e, x.ty == Ty.Geom || x.ty == Ty.Nil, fmt "expected a geometry, got {ex_ty_name(x):s}") == 0; return 0; end
+  end
+  if two
+    if crs_differ(a.crs, b.crs); return fail(c, crs_clash(e, a.crs, b.crs)); end
+    if op == Op.Near || op == Op.DistM
+      if on_earth(c, e, a.crs) == 0 || on_earth(c, e, b.crs) == 0; return 0; end
+    end
+    if op == Op.Near
+      if want(c, e, is_num(e.args[2]), fmt "expected a distance in metres") == 0; return 0; end
+    end
+    return set_ty(e, if op == Op.Dist || op == Op.DistM then Ty.Float else Ty.Bool end, 0)
+  end
+  if op == Op.AreaM || op == Op.LengthM || op == Op.Geohash
+    if on_earth(c, e, a.crs) == 0; return 0; end
+  end
+  match op
+    Op.Centroid =>
+      e.crs = a.crs
+      return set_ty(e, Ty.Geom, 0)
+    Op.GeoType => return set_ty(e, Ty.Str, 0)
+    Op.NPoints => return set_ty(e, Ty.Int, 0)
+    Op.Geohash =>
+      set_ty(e, Ty.Str, 0)
+      return want(c, e, b.ty == Ty.Int, fmt "the length of a geohash must be a whole number")
+    _ => return set_ty(e, Ty.Float, 0)
+  end
+  0
+
+# Metres can only be measured between longitudes and latitudes. An unknown system
+# is given the benefit of the doubt; the coordinates themselves are checked later.
+io on_earth (c: Ctx, e: Expr, crs: bytes) -> i64
+  id = crs_id(crs)
+  if id == 0; return 1; end
+  if crs_lonlat(id); return 1; end
+  fail(c, fmt "{globe_text(e):s}; these are in {id:s}")
+
+io globe_text (e: Expr) -> bytes
+  fmt "`{ex_text(e):s}` needs longitudes and latitudes in degrees, as in point(lon, lat); for other coordinates use area, length or distance"
+
+io crs_clash (e: Expr, a: bytes, b: bytes) -> bytes
+  fmt "the geometries in `{ex_text(e):s}` have different coordinate systems, {crs_name(a):s} and {crs_name(b):s}"
+
+# Annotate `e` and its children with types, given the columns in scope.
+io ex_type (c: Ctx, e: Expr, cols: Vec<Col>) -> i64
+  if e.kind == Ex.Lit; return 1; end
+  if e.kind == Ex.Col
+    k = cols_find(cols, e.name)
+    if k == 0; return no_column(c, cols, e.name); end
+    e.crs = k.crs
+    return set_ty(e, k.ty, k.scale)
+  end
+  for i in 0..e.args.len
+    if ex_type(c, e.args[i], cols) == 0; return 0; end
+  end
+  if e.kind == Ex.Agg; return ag_type(c, e); end
+  a = e.args[0]
+  b = if e.args.len > 1 then e.args[1] else a end
+  e.scale = 0
+  op = e.op
+  # contains() asks about text or about shapes, whichever it is given.
+  if op == Op.Contains && (a.ty == Ty.Geom || b.ty == Ty.Geom)
+    op = Op.GeoContains
+    e.op = op
+  end
+  if op <= Op.Mod || op == Op.Neg || op == Op.Abs || op == Op.Sqrt || op >= Op.Round && op <= Op.Ceil; return type_arith(c, e, op, a, b); end
+  if op <= Op.Ge; return type_cmp(c, e, op); end
+  if op <= Op.Not
+    e.ty = Ty.Bool
+    ok = (a.ty == Ty.Bool || a.ty == Ty.Nil) && (b.ty == Ty.Bool || b.ty == Ty.Nil)
+    return want(c, e, ok, fmt "expected conditions")
+  end
+  if op >= Op.ToGeom; return type_geo(c, e, op, a, b); end
+  match op
+    Op.IsNull => return set_ty(e, Ty.Bool, 0)
+    Op.ToInt | Op.ToDec | Op.ToStr | Op.ToFloat | Op.ToDate | Op.ToTime | Op.ToUtc => return type_cast(c, e, op, a)
+    Op.If =>
+      if want(c, e, a.ty == Ty.Bool || a.ty == Ty.Nil, fmt "if() needs a condition first") == 0; return 0; end
+      if fold_text(c, e, 1, 2) == 0 || fold_text(c, e, 2, 1) == 0; return 0; end
+      return ex_unify(c, e, e.args[1], e.args[2])
+    Op.Coalesce =>
+      # Folded to pairs, so each step only ever sees two arguments.
+      while e.args.len > 2
+        last = vec_pop(e.args)
+        prev = vec_pop(e.args)
+        p2 = ex_op(Op.Coalesce, prev, last)
+        vec_push(e.args, p2)
+        if fold_text(c, p2, 0, 1) == 0 || fold_text(c, p2, 1, 0) == 0; return 0; end
+        if ex_unify(c, p2, p2.args[0], p2.args[1]) == 0; return 0; end
+      end
+      if fold_text(c, e, 0, 1) == 0 || fold_text(c, e, 1, 0) == 0; return 0; end
+      return ex_unify(c, e, e.args[0], e.args[1])
+    Op.Year | Op.Month | Op.Day | Op.Hour =>
+      e.ty = Ty.Int
+      if op == Op.Hour && a.ty == Ty.Date; return want(c, e, 0, fmt "a date has no hour"); end
+      if a.ty == Ty.Date || is_stamp(a); return 1; end
+    _ => e.ty = Ty.Str
+  end
+  if want(c, e, a.ty == Ty.Str || a.ty == Ty.Nil, fmt "expected text, got {ex_ty_name(a):s}") == 0; return 0; end
+  if op == Op.Contains || op == Op.Starts || op == Op.Ends
+    e.ty = Ty.Bool
+    return want(c, e, b.ty == Ty.Str, fmt "expected text to look for")
+  end
+  if op == Op.Len; e.ty = Ty.Int; end
+  if op == Op.Slice
+    for i in 1..e.args.len
+      if want(c, e, e.args[i].ty == Ty.Int, fmt "slice() positions must be whole numbers") == 0; return 0; end
+    end
+  end
+  1
+
+io ag_type (c: Ctx, e: Expr) -> i64
+  e.crs = 0
+  if e.op == Ag.Count || e.op == Ag.Nunique; return set_ty(e, Ty.Int, 0); end
+  a = e.args[0]
+  if e.op >= Ag.Min && e.op <= Ag.Last
+    e.crs = a.crs
+    set_ty(e, a.ty, a.scale)
+    return want(c, e, a.ty != Ty.Geom || e.op >= Ag.First, fmt "geometries have no order")
+  end
+  ok = is_num(a) || a.ty == Ty.Bool
+  if want(c, e, ok, fmt "expected numbers, got {ex_ty_name(a):s}") == 0; return 0; end
+  if a.ty == Ty.Float; return set_ty(e, Ty.Float, 0); end
+  if e.op == Ag.Sum; return set_num(e, a.scale); end
+  set_ty(e, Ty.Dec, max(DIV_SCALE, a.scale))
+
+# ---- binding --------------------------------------------------------------
+
+io has_name (cols: Vec<Col>, name: bytes) -> i64
+  cols_find(cols, name) != 0
+
+io put_col (c: Ctx, out: Vec<Col>, name: bytes, ty, scale, crs: bytes)
+  if has_name(out, name); return fail(c, fmt "duplicate column `{name:s}`"); end
+  k = col_new(name, ty, scale)
+  k.crs = crs
+  vec_push(out, k)
+  1
+
+# Open the sources a plan reads, so their schemas are known before binding.
+io plan_open (c: Ctx, w: Worker, pl: Plan) -> i64
+  for i in 0..pl.nodes.len
+    nd = pl.nodes[i]
+    if nd.kind == Pk.Scan && nd.src == 0 && nd.frame == 0
+      if nd.path[0] == '@'
+        frames: map = c.frames
+        nd.frame = map_get_i64(frames, str_dup(bytes_ptr(nd.path) + 1, nd.path.len - 1), 0)
+        if nd.frame == 0; return fail(c, fmt "no frame is registered as {nd.path:s}"); end
+      else
+        if src_open(c, w, nd) == 0; return 0; end
+      end
+    end
+    if nd.kind == Pk.Join
+      if plan_open(c, w, nd.right) == 0; return 0; end
+    end
+  end
+  1
+
+io plan_out (pl: Plan) -> Vec<Col>
+  pl.nodes[pl.nodes.len - 1].out
+
+# Compute every node's output schema, resolving names and checking types.
+io plan_bind (c: Ctx, pl: Plan) -> i64
+  cols: Vec<Col> = vec_new(8)
+  for i in 0..pl.nodes.len
+    nd = pl.nodes[i]
+    out: Vec<Col> = vec_new(8)
+    match nd.kind
+      Pk.Scan =>
+        if nd.frame != 0
+          fc = nd.frame.cols
+          for j in 0..fc.len
+            if nd.need == 0 || map_has(nd.need, fc[j].name); vec_push(out, fc[j]); end
+          end
+        else
+          s = nd.src
+          for j in 0..s.names.len
+            if nd.need == 0 || map_has(nd.need, s.names[j])
+              code = s.tys[j]
+              k = col_new(s.names[j], code & 255, code >> 8)
+              if s.crs != 0; k.crs = s.crs[j]; end
+              vec_push(out, k)
+            end
+          end
+        end
+      Pk.Filter =>
+        if ex_type(c, nd.pred, cols) == 0; return 0; end
+        if want(c, nd.pred, nd.pred.ty == Ty.Bool || nd.pred.ty == Ty.Nil, fmt "filter needs a condition, got {ty_name(nd.pred.ty, nd.pred.scale):s}") == 0; return 0; end
+        out = cols
+      Pk.With =>
+        for j in 0..cols.len; vec_push(out, cols[j]); end
+        for j in 0..nd.items.len
+          it = nd.items[j]
+          # Later items see earlier ones, so `with a = .., b = a + 1` works.
+          if ex_type(c, it.ex, out) == 0; return 0; end
+          k = col_new(it.name, it.ex.ty, it.ex.scale)
+          k.crs = it.ex.crs
+          at = -1
+          for m in 0..out.len
+            if str_eq(out[m].name, it.name); at = m; end
+          end
+          if at < 0; vec_push(out, k); else vec_set(out, at, k); end
+        end
+      Pk.Select =>
+        for j in 0..nd.items.len
+          it = nd.items[j]
+          if ex_type(c, it.ex, cols) == 0; return 0; end
+          if put_col(c, out, it.name, it.ex.ty, it.ex.scale, it.ex.crs) == 0; return 0; end
+        end
+      Pk.Drop =>
+        # Becomes a select of everything else.
+        gone = map_new
+        for j in 0..nd.items.len
+          if has_name(cols, nd.items[j].name) == 0; return no_column(c, cols, nd.items[j].name); end
+          map_set_i64(gone, nd.items[j].name, 1)
+        end
+        nd.kind = Pk.Select
+        nd.items = vec_new(cols.len)
+        for j in 0..cols.len
+          if map_has(gone, cols[j].name) == 0
+            vec_push(nd.items, item_new(cols[j].name, ex_col(cols[j].name)))
+            vec_push(out, cols[j])
+          end
+        end
+      Pk.Rename =>
+        ren: Vec<Item> = nd.items
+        nd.kind = Pk.Select
+        nd.items = vec_new(cols.len)
+        for j in 0..ren.len
+          if has_name(cols, ren[j].ex.name) == 0; return no_column(c, cols, ren[j].ex.name); end
+        end
+        for j in 0..cols.len
+          nm = cols[j].name
+          for m in 0..ren.len
+            if str_eq(ren[m].ex.name, cols[j].name); nm = ren[m].name; end
+          end
+          vec_push(nd.items, item_new(nm, ex_col(cols[j].name)))
+          if put_col(c, out, nm, cols[j].ty, cols[j].scale, cols[j].crs) == 0; return 0; end
+        end
+      Pk.Group =>
+        if nd.n
+          for j in 0..cols.len; vec_push(nd.keys, item_new(cols[j].name, ex_col(cols[j].name))); end
+          nd.n = 0
+        end
+        for j in 0..nd.keys.len
+          k = cols_find(cols, nd.keys[j].name)
+          if k == 0; return no_column(c, cols, nd.keys[j].name); end
+          if put_col(c, out, k.name, k.ty, k.scale, k.crs) == 0; return 0; end
+        end
+        for j in 0..nd.items.len
+          it = nd.items[j]
+          if ex_type(c, it.ex, cols) == 0; return 0; end
+          if put_col(c, out, it.name, it.ex.ty, it.ex.scale, it.ex.crs) == 0; return 0; end
+        end
+      Pk.Join =>
+        if plan_bind(c, nd.right) == 0; return 0; end
+        if bind_join(c, nd, cols, out) == 0; return 0; end
+      _ =>
+        if nd.kind == Pk.Sort
+          for j in 0..nd.items.len
+            k = cols_find(cols, nd.items[j].name)
+            if k == 0; return no_column(c, cols, nd.items[j].name); end
+            if k.ty == Ty.Geom; return fail(c, fmt "cannot sort by `{k.name:s}`: geometries have no order"); end
+          end
+        end
+        out = cols
+    end
+    if nd.need != 0 && nd.kind != Pk.Scan; out = live_cols(out, nd.need); end
+    nd.out = out
+    cols = out
+  end
+  1
+
+io live_cols (cols: Vec<Col>, need: map) -> Vec<Col>
+  out: Vec<Col> = vec_new(cols.len + 1)
+  for i in 0..cols.len
+    if map_has(need, cols[i].name); vec_push(out, cols[i]); end
+  end
+  out
+
+# Left columns, then the right side's non-key columns; clashes get `_right`.
+io bind_join (c: Ctx, nd: Node, cols: Vec<Col>, out: Vec<Col>) -> i64
+  rc = plan_out(nd.right)
+  # The hidden left operand of a spatial join ends here.
+  for j in 0..cols.len
+    if cols[j].name[0] != '#' || nd.geo == 0; vec_push(out, cols[j]); end
+  end
+  if nd.geo != 0
+    if bind_geo(c, nd, cols, rc) == 0; return 0; end
+  end
+  for j in 0..nd.keys.len
+    if nd.geo != 0; break; end
+    lk = cols_find(cols, nd.keys[j].name)
+    if lk == 0; return no_column(c, cols, nd.keys[j].name); end
+    rk = cols_find(rc, nd.keys[j].ex.name)
+    if rk == 0; return no_column(c, rc, nd.keys[j].ex.name); end
+    num = (lk.ty == Ty.Int || lk.ty == Ty.Dec || lk.ty == Ty.Float) && (rk.ty == Ty.Int || rk.ty == Ty.Dec || rk.ty == Ty.Float)
+    if num == 0 && lk.ty != rk.ty && lk.ty != Ty.Nil && rk.ty != Ty.Nil
+      c.type_err = 1
+      return fail(c, fmt "join key types differ: `{lk.name:s}` is {ty_name(lk.ty, lk.scale):s}, `{rk.name:s}` is {ty_name(rk.ty, rk.scale):s}")
+    end
+  end
+  if nd.how >= Jk.Semi; return 1; end
+  for j in 0..rc.len
+    if join_is_key(nd, rc[j].name) == 0
+      if put_col(c, out, join_name(cols, rc[j].name), rc[j].ty, rc[j].scale, rc[j].crs) == 0; return 0; end
+    end
+  end
+  1
+
+# Check the predicate of a spatial join: its first argument against the left
+# columns, its second against the right ones.
+io bind_geo (c: Ctx, nd: Node, cols: Vec<Col>, rc: Vec<Col>) -> i64
+  a = cols_find(cols, nd.keys[0].name)
+  if a == 0; return no_column(c, cols, nd.keys[0].name); end
+  b = cols_find(rc, nd.keys[0].ex.name)
+  if b == 0; return no_column(c, rc, nd.keys[0].ex.name); end
+  t = ex_text(nd.geo)
+  for i in 0..2
+    k = if i == 0 then a else b end
+    if k.ty != Ty.Geom && k.ty != Ty.Nil
+      c.type_err = 1
+      return fail(c, fmt "expected a geometry, got {ty_name(k.ty, k.scale):s} in `{t:s}`; geom() reads WKT, point(x, y) makes a point")
+    end
+  end
+  if crs_differ(a.crs, b.crs); return fail(c, crs_clash(nd.geo, a.crs, b.crs)); end
+  if nd.geo.op != Op.Near; return 1; end
+  on_earth(c, nd.geo, a.crs) && on_earth(c, nd.geo, b.crs)
+
+# Is `name` a right column that the left key makes redundant?
+io join_is_key (nd: Node, name: bytes) -> i64
+  if nd.geo != 0; return 0; end
+  for j in 0..nd.keys.len
+    if str_eq(nd.keys[j].ex.name, name); return 1; end
+  end
+  0
+
+io key_uses (nd: Node, name: bytes) -> i64
+  for j in 0..nd.keys.len
+    if str_eq(nd.keys[j].ex.name, name); return 1; end
+  end
+  0
+
+io join_name (left: Vec<Col>, name: bytes) -> bytes
+  if has_name(left, name); return fmt "{name:s}_right"; end
+  name
+
+# ---- optimizer ------------------------------------------------------------
+
+io ex_refs (e: Expr, m: map)
+  if e.kind == Ex.Col; map_set_i64(m, e.name, 1); end
+  for i in 0..e.args.len; ex_refs(e.args[i], m); end
+  0
+
+# Do all names in `m` appear in / avoid the given lists?
+io refs_in_cols (m: map, cols: Vec<Col>) -> i64
+  for i in 0..map_len(m)
+    if cols_find(cols, str_dup(map_key_ptr(m, i), map_key_len(m, i))) == 0; return 0; end
+  end
+  1
+
+io refs_hit_items (m: map, items: Vec<Item>) -> i64
+  for i in 0..items.len
+    if map_has(m, items[i].name); return 1; end
+  end
+  0
+
+io refs_all_keys (m: map, keys: Vec<Item>) -> i64
+  hits = 0
+  for i in 0..keys.len; hits += map_has(m, keys[i].name); end
+  hits == map_len(m)
+
+# May a filter reading columns `m` run before node `nd` instead of after it?
+# `before` is the schema entering nd. Limits are the barrier that matters:
+# `head 10 | filter p` and `filter p | head 10` are different queries.
+io can_swap (m: map, nd: Node, before: Vec<Col>) -> i64
+  match nd.kind
+    Pk.Sort => return 1
+    Pk.With => return refs_hit_items(m, nd.items) == 0
+    Pk.Select =>
+      for i in 0..nd.items.len
+        it = nd.items[i]
+        same = it.ex.kind == Ex.Col && str_eq(it.ex.name, it.name)
+        if same == 0 && map_has(m, it.name); return 0; end
+      end
+      return 1
+    # A global aggregate yields one row even for empty input, so never cross it.
+    Pk.Group => return nd.keys.len > 0 && refs_all_keys(m, nd.keys)
+    Pk.Join => return refs_in_cols(m, before)
+    _ => return 0
+  end
+  0
+
+# `a and b` becomes two filters; the second still only sees rows that pass the
+# first, just as `and` would not look at b otherwise.
+io split_and (e: Expr, cols: Vec<Col>, out: Vec<Node>)
+  if e.kind == Ex.Op && e.op == Op.And
+    split_and(e.args[0], cols, out)
+    split_and(e.args[1], cols, out)
+  else
+    nd = node_new(Pk.Filter)
+    nd.pred = e
+    nd.out = cols
+    vec_push(out, nd)
+  end
+  0
+
+# Could evaluating `e` overflow? Such a filter must not be moved ahead of
+# anything that removes rows, or it could fail on rows it was never meant to see.
+io can_fail (e: Expr) -> i64
+  if e.kind == Ex.Op
+    op = e.op
+    if op <= Op.Mod && e.ty != Ty.Str && e.ty != Ty.Float || op == Op.ToDec || op == Op.If || op == Op.Coalesce; return 1; end
+    if op >= Op.Round && op <= Op.ToInt && e.args[0].ty == Ty.Float; return 1; end
+    if op == Op.ToTime || op == Op.ToUtc || op == Op.AreaM || op == Op.LengthM || op == Op.DistM || op == Op.Near; return 1; end
+  end
+  for i in 0..e.args.len
+    if can_fail(e.args[i]); return 1; end
+  end
+  0
+
+# Move filters as close to the source as their meaning allows.
+io push_filters (pl: Plan)
+  flat: Vec<Node> = vec_new(8)
+  for i in 0..pl.nodes.len
+    if pl.nodes[i].kind == Pk.Filter; split_and(pl.nodes[i].pred, pl.nodes[i].out, flat); else vec_push(flat, pl.nodes[i]); end
+  end
+  ns = flat
+  for i in 1..ns.len
+    if ns[i].kind == Pk.Filter
+      m = map_new
+      ex_refs(ns[i].pred, m)
+      risky = can_fail(ns[i].pred)
+      # Filters commute, so look past them, but only move to gain ground.
+      k = i
+      best = i
+      while k > 1
+        if risky && (ns[k - 1].kind == Pk.Filter || ns[k - 1].kind == Pk.Join); break; end
+        if ns[k - 1].kind != Pk.Filter
+          if can_swap(m, ns[k - 1], ns[k - 2].out) == 0; break; end
+          best = k - 1
+        end
+        k -= 1
+      end
+      # What stopped it may be an inner join whose right side owns the columns.
+      up = ns[k - 1]
+      if up.kind == Pk.Join && up.how == Jk.Inner && map_len(m) > 0 && risky == 0
+        rc = plan_out(up.right)
+        if refs_in_cols(m, rc) && right_only(m, up, ns[k - 2].out)
+          ns[i].out = rc
+          vec_push(up.right.nodes, ns[i])
+          for j in i..ns.len - 1; vec_set(ns, j, ns[j + 1]); end
+          vec_pop(ns)
+          pl.nodes = ns
+          return push_filters(pl)
+        end
+      end
+      if best < i
+        f = ns[i]
+        j = i
+        while j > best
+          vec_set(ns, j, ns[j - 1])
+          j -= 1
+        end
+        f.out = ns[best - 1].out
+        vec_set(ns, best, f)
+      end
+    end
+  end
+  pl.nodes = ns
+  for i in 0..ns.len
+    if ns[i].kind == Pk.Join; push_filters(ns[i].right); end
+  end
+  0
+
+io right_only (m: map, nd: Node, left: Vec<Col>) -> i64
+  for i in 0..map_len(m)
+    nm = str_dup(map_key_ptr(m, i), map_key_len(m, i))
+    if has_name(left, nm) || join_is_key(nd, nm); return 0; end
+  end
+  1
+
+io need_items (items: Vec<Item>, need: map) -> Vec<Item>
+  out: Vec<Item> = vec_new(items.len + 1)
+  for i in 0..items.len
+    if map_has(need, items[i].name); vec_push(out, items[i]); end
+  end
+  out
+
+io map_copy (m: map) -> map
+  r = map_new
+  for i in 0..map_len(m); map_set_i64(r, map_key_ptr(m, i), map_key_len(m, i), 1); end
+  r
+
+io need_cols (cols: Vec<Col>) -> map
+  m = map_new
+  for i in 0..cols.len; map_set_i64(m, cols[i].name, 1); end
+  m
+
+# Walk backwards, keeping only the columns something downstream reads. Each node
+# remembers the names live after it; what is left at the scan is all the CSV
+# reader has to decode.
+io prune (pl: Plan, need: map)
+  i = pl.nodes.len - 1
+  while i >= 0
+    nd = pl.nodes[i]
+    nd.need = map_copy(need)
+    match nd.kind
+      Pk.Scan => 0
+      Pk.Filter => ex_refs(nd.pred, need)
+      Pk.Sort =>
+        for j in 0..nd.items.len; map_set_i64(need, nd.items[j].name, 1); end
+      Pk.With =>
+        keep: Vec<Item> = vec_new(nd.items.len + 1)
+        # Backwards, because later items may read earlier ones.
+        j = nd.items.len - 1
+        while j >= 0
+          it = nd.items[j]
+          if map_has(need, it.name)
+            map_del(need, it.name)
+            ex_refs(it.ex, need)
+            vec_push(keep, it)
+          end
+          j -= 1
+        end
+        nd.items = vec_new(keep.len + 1)
+        while keep.len > 0; vec_push(nd.items, vec_pop(keep)); end
+      Pk.Select =>
+        nd.items = need_items(nd.items, need)
+        need = map_new
+        for j in 0..nd.items.len; ex_refs(nd.items[j].ex, need); end
+      Pk.Group =>
+        nd.items = need_items(nd.items, need)
+        need = map_new
+        for j in 0..nd.items.len; ex_refs(nd.items[j].ex, need); end
+        for j in 0..nd.keys.len; map_set_i64(need, nd.keys[j].name, 1); end
+      Pk.Join =>
+        left = pl.nodes[i - 1].out
+        rc = plan_out(nd.right)
+        rn = map_new
+        for j in 0..rc.len
+          if key_uses(nd, rc[j].name) || nd.how < Jk.Semi && map_has(need, join_name(left, rc[j].name))
+            map_set_i64(rn, rc[j].name, 1)
+          end
+        end
+        # A clash is only renamed while the left column is there to clash with.
+        for j in 0..rc.len
+          if map_has(rn, rc[j].name) && join_is_key(nd, rc[j].name) == 0 && has_name(left, rc[j].name)
+            map_set_i64(need, rc[j].name, 1)
+          end
+        end
+        ln = map_new
+        for j in 0..left.len
+          if map_has(need, left[j].name); map_set_i64(ln, left[j].name, 1); end
+        end
+        for j in 0..nd.keys.len; map_set_i64(ln, nd.keys[j].name, 1); end
+        need = ln
+        prune(nd.right, rn)
+      _ => 0
+    end
+    i -= 1
+  end
+  # A `with` whose every column went unused does nothing.
+  ns: Vec<Node> = vec_new(pl.nodes.len)
+  for i in 0..pl.nodes.len
+    if pl.nodes[i].kind != Pk.With || pl.nodes[i].items.len > 0; vec_push(ns, pl.nodes[i]); end
+  end
+  pl.nodes = ns
+  0
+
+io plan_optimize (c: Ctx, pl: Plan) -> i64
+  pl.order = plan_out(pl)
+  want_cols = need_cols(pl.order)
+  push_filters(pl)
+  if plan_rebind(c, pl) == 0; return 0; end
+  prune(pl, want_cols)
+  plan_bind(c, pl)
+
+# ---- explain --------------------------------------------------------------
+
+io put_items (b: bytes, items: Vec<Item>)
+  for i in 0..items.len
+    it = items[i]
+    if i > 0; bytes_push(b, ", "); end
+    if it.ex.kind != Ex.Col || str_eq(it.ex.name, it.name) == 0
+      bytes_push(b, it.name)
+      bytes_push(b, " = ")
+    end
+    ex_put(b, it.ex, 0)
+  end
+  0
+
+io put_schema (b: bytes, cols: Vec<Col>)
+  for i in 0..cols.len
+    if i > 0; bytes_push(b, ", "); end
+    bytes_push(b, cols[i].name)
+    bytes_push_u8(b, ' ')
+    ty_put(b, cols[i].ty, cols[i].scale)
+  end
+  0
+
+io plan_explain (b: bytes, pl: Plan, depth)
+  for i in 0..pl.nodes.len
+    nd = pl.nodes[i]
+    for j in 0..depth; bytes_push(b, "  "); end
+    match nd.kind
+      Pk.Scan =>
+        total = if nd.frame != 0 then nd.frame.cols.len else nd.src.names.len end
+        bytes_push(b, fmt "scan {nd.path:s}  [{nd.out.len} of {total} columns: ")
+        put_schema(b, nd.out)
+        bytes_push_u8(b, ']')
+      Pk.Filter =>
+        bytes_push(b, "filter ")
+        ex_put(b, nd.pred, 0)
+      Pk.With =>
+        bytes_push(b, "with ")
+        put_items(b, nd.items)
+      Pk.Select =>
+        bytes_push(b, "select ")
+        put_items(b, nd.items)
+      Pk.Group =>
+        push_z(b, if nd.keys.len > 0 then "group " else "agg " end)
+        put_items(b, nd.keys)
+        if nd.keys.len > 0 && nd.items.len > 0; bytes_push(b, " agg "); end
+        put_items(b, nd.items)
+      Pk.Sort =>
+        if topk_of(pl, i) > 0; bytes_push(b, fmt "top {topk_of(pl, i)} by "); else bytes_push(b, "sort "); end
+        for j in 0..nd.items.len
+          if j > 0; bytes_push(b, ", "); end
+          bytes_push(b, nd.items[j].name)
+          if nd.items[j].desc; bytes_push(b, " desc"); end
+        end
+      Pk.Join =>
+        k = match nd.how
+          Jk.Inner => "inner"
+          Jk.Left => "left"
+          Jk.Semi => "semi"
+          _ => "anti"
+        end
+        bytes_push(b, "join ")
+        push_z(b, k)
+        bytes_push(b, " on ")
+        if nd.geo != 0; ex_put(b, nd.geo, 0); end
+        for j in 0..nd.keys.len
+          if nd.geo != 0; break; end
+          if j > 0; bytes_push(b, ", "); end
+          bytes_push(b, nd.keys[j].name)
+          if str_eq(nd.keys[j].name, nd.keys[j].ex.name) == 0
+            bytes_push(b, " == ")
+            bytes_push(b, nd.keys[j].ex.name)
+          end
+        end
+        bytes_push_u8(b, '\n')
+        plan_explain(b, nd.right, depth + 2)
+        continue
+      Pk.Head => bytes_push(b, fmt "head {nd.n}")
+      _ => bytes_push(b, fmt "tail {nd.n}")
+    end
+    bytes_push_u8(b, '\n')
+  end
+  0
+
+# `sort | head k` keeps k rows per worker instead of sorting everything.
+io topk_of (pl: Plan, i) -> i64
+  if i + 1 >= pl.nodes.len; return 0; end
+  nx = pl.nodes[i + 1]
+  if pl.nodes[i].kind == Pk.Sort && nx.kind == Pk.Head && nx.n > 0 && nx.n <= 65536; return nx.n; end
+  0

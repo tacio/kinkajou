@@ -1,0 +1,254 @@
+# floe/join: hash join. The right side is built once into a chained table; the
+# left side streams through it, so a large fact table is never materialized.
+
+struct JoinT
+  # Set for a spatial join, which has no hash table.
+  geo: SpatialT
+  how: i64
+  nk: i64
+  n: i64
+  mask: i64
+  heads: i64
+  next: i64
+  hash: i64
+  lkeys: vec
+  rkeys: vec
+  tys: vec
+  lsrc: vec
+  ldst: vec
+  rsrc: vec
+  rdst: vec
+  live: vec
+  rh: i64
+  rl: i64
+  rr: i64
+  parts: i64
+end
+
+io job_join_hash (w: Worker, j: JoinT)
+  while 1
+    lo = claim(w) * 16384
+    if lo >= j.n; break; end
+    n = min(16384, j.n - lo)
+    h = j.hash + (lo << 3)
+    k_fill(h, SEED, n)
+    for c in 0..j.nk
+      k = j.rkeys[c] + (lo << 3)
+      hash_col(k, h, n, j.tys[c])
+      # Null keys never match; mark their rows so the build skips them.
+      for i in 0..n
+        if ptr_read_i64(k, i << 3) == NUL; ptr_write_i64(j.next, (lo + i) << 3, -1); end
+      end
+    end
+  end
+  0
+
+# Each task links the rows that fall in its own range of slots. Going backwards
+# leaves every chain in row order.
+io job_join_build (w: Worker, j: JoinT)
+  size = j.mask + 1
+  while 1
+    q = claim(w)
+    if q >= j.parts; break; end
+    lo = size * q / j.parts
+    hi = size * (q + 1) / j.parts
+    i = j.n - 1
+    while i >= 0
+      s = ptr_read_i64(j.hash, i << 3) & j.mask
+      if s >= lo && s < hi && ptr_read_i64(j.next, i << 3) != -1
+        ptr_write_i64(j.next, i << 3, ptr_read_i64(j.heads, s << 3))
+        ptr_write_i64(j.heads, s << 3, i + 1)
+      end
+      i -= 1
+    end
+  end
+  0
+
+io join_build (p: Pool, j: JoinT)
+  size = 1024
+  while size < j.n * 2; size = size * 2; end
+  j.mask = size - 1
+  j.heads = buf_alloc(size * 8)
+  j.next = buf_alloc(j.n * 8 + 8)
+  j.hash = buf_alloc(j.n * 8 + 8)
+  solo = j.n < p.cutoff
+  par_run(p, Jb.JoinHash, j, solo)
+  j.parts = if solo then 1 else p.nw end
+  par_run(p, Jb.JoinBuild, j, solo)
+  0
+
+# Compile a join node: run the right side, build its table, emit the probe.
+io join_add (st: Stage, nd: Node) -> i64
+  c = st.c
+  p: Pool = c.pool
+  if nd.rframe == 0
+    nd.rframe = exec_plan(c, nd.right)
+    if failed(c); return 0; end
+  end
+  fr = nd.rframe
+  j = alloc JoinT
+  j.how = nd.how
+  j.nk = nd.keys.len
+  j.n = fr.n
+  j.lkeys = vec_new(4)
+  j.rkeys = vec_new(4)
+  j.tys = vec_new(4)
+  if nd.geo != 0; geo_keys(c, st, nd, j); end
+  for i in 0..nd.keys.len
+    if nd.geo != 0; break; end
+    l = env_find(st.env, nd.keys[i].name)
+    r = cols_find(fr.cols, nd.keys[i].ex.name)
+    data = r.data
+    lk = l.reg
+    if (l.ty == Ty.Float) != (r.ty == Ty.Float)
+      # A float matches a number of the same value.
+      lk = cg_as(st, l, Ty.Float, 0, 0)
+      if r.ty != Ty.Float && r.ty != Ty.Nil
+        data = buf_alloc(fr.n * 8 + 8)
+        k_to_f(c.p10, r.data, data, fr.n, r.scale)
+      end
+    elif l.scale != r.scale
+      lk = cg_cmp_scale(st, l, r.scale)
+      if l.scale > r.scale && r.ty != Ty.Nil
+        data = buf_alloc(fr.n * 8 + 8)
+        k_up(r.data, data, fr.n, l.scale - r.scale, 1)
+      end
+    end
+    vec_push(j.lkeys, lk)
+    vec_push(j.rkeys, data)
+    vec_push(j.tys, if is_view(l.ty) || is_view(r.ty) then Ty.Str else Ty.Int end)
+  end
+  if nd.geo == 0; join_build(p, j); end
+  if failed(c); return 0; end
+  ins = emit(st, Op.Probe, 0, 0, 0, 0)
+  ins.join = j
+  j.rh = new_reg(st)
+  j.rl = new_reg(st)
+  if nd.how >= Jk.Semi
+    st.env = env_keep(st.env, nd.out)
+    j.live = cg_live(st.env)
+    return 1
+  end
+  j.rr = new_reg(st)
+  j.lsrc = vec_new(8)
+  j.ldst = vec_new(8)
+  j.rsrc = vec_new(8)
+  j.rdst = vec_new(8)
+  env: Vec<Slot> = vec_new(8)
+  for i in 0..nd.out.len
+    k = nd.out[i]
+    s = env_find(st.env, k.name)
+    d = new_reg(st)
+    if s != 0
+      vec_push(j.lsrc, s.reg)
+      vec_push(j.ldst, d)
+      vec_push(env, slot_new(k.name, d, s.ty, s.scale, s.vol))
+    else
+      r = cols_find(fr.cols, k.name)
+      if r == 0; r = cols_find(fr.cols, str_dup(bytes_ptr(k.name), k.name.len - 6)); end
+      vec_push(j.rsrc, r.data)
+      vec_push(j.rdst, d)
+      vec_push(env, slot_new(k.name, d, r.ty, r.scale, 0))
+    end
+  end
+  st.env = env
+  1
+
+io geo_keys (c: Ctx, st: Stage, nd: Node, j: JoinT)
+  s = alloc SpatialT
+  s.op = nd.geo.op
+  s.ex = nd.geo
+  if s.op == Op.Near; s.dist = nd.geo.args[2].fval; end
+  s.n = nd.rframe.n
+  s.cells = cols_find(nd.rframe.cols, nd.keys[0].ex.name).data
+  spatial_build(c.pool, s)
+  if s.bad; return globe_error(c, nd.geo); end
+  vec_push(j.lkeys, env_find(st.env, nd.keys[0].name).reg)
+  j.geo = s
+  0
+
+io join_same (j: JoinT, regs: vec, i, r) -> i64
+  for c in 0..j.nk
+    x = ptr_read_i64(regs[j.lkeys[c]], i << 3)
+    y = ptr_read_i64(j.rkeys[c], r << 3)
+    if x != y
+      if j.tys[c] != Ty.Str; return 0; end
+      if sv_eq(x, y) == 0; return 0; end
+    end
+  end
+  1
+
+# Gather m matched pairs into fresh registers and run the rest of the program.
+io join_flush (w: Worker, st: Stage, pc, j: JoinT, m)
+  regs = w.regs
+  nf = w.nf
+  l = regs[j.rl]
+  r = regs[j.rr]
+  for c in 0..j.lsrc.len
+    k_gather(regs[j.lsrc[c]], l, regs[j.ldst[c]], m)
+    nf[j.ldst[c]] = nf[j.lsrc[c]]
+  end
+  for c in 0..j.rsrc.len
+    s = j.rsrc[c]
+    d = regs[j.rdst[c]]
+    for i in 0..m
+      at = ptr_read_i64(r, i << 3)
+      ptr_write_i64(d, i << 3, if at < 0 then NUL else ptr_read_i64(s, at << 3) end)
+    end
+    nf[j.rdst[c]] = 1
+  end
+  stage_run(w, st, pc + 1, m)
+
+io join_probe (w: Worker, st: Stage, pc, n)
+  j = st.prog[pc].join
+  regs = w.regs
+  h = regs[j.rh]
+  l = regs[j.rl]
+  k_fill(h, SEED, n)
+  for c in 0..j.nk; hash_col(regs[j.lkeys[c]], h, n, j.tys[c]); end
+  m = 0
+  if j.how >= Jk.Semi
+    for i in 0..n
+      x = ptr_read_i64(h, i << 3)
+      e = ptr_read_i64(j.heads, (x & j.mask) << 3)
+      while e > 0
+        if ptr_read_i64(j.hash, (e - 1) << 3) == x && join_same(j, regs, i, e - 1); break; end
+        e = ptr_read_i64(j.next, (e - 1) << 3)
+      end
+      ptr_write_i64(l, m << 3, i)
+      m += (e > 0) == (j.how == Jk.Semi)
+    end
+    if m == 0; return 0; end
+    for c in 0..j.live.len; k_gather(regs[j.live[c]], l, regs[j.live[c]], m); end
+    return stage_run(w, st, pc + 1, m)
+  end
+  r = regs[j.rr]
+  for i in 0..n
+    x = ptr_read_i64(h, i << 3)
+    e = ptr_read_i64(j.heads, (x & j.mask) << 3)
+    hit = 0
+    while e > 0
+      if ptr_read_i64(j.hash, (e - 1) << 3) == x && join_same(j, regs, i, e - 1)
+        hit = 1
+        ptr_write_i64(l, m << 3, i)
+        ptr_write_i64(r, m << 3, e - 1)
+        m += 1
+        if m == BATCH
+          join_flush(w, st, pc, j, m)
+          m = 0
+        end
+      end
+      e = ptr_read_i64(j.next, (e - 1) << 3)
+    end
+    if hit == 0 && j.how == Jk.Left
+      ptr_write_i64(l, m << 3, i)
+      ptr_write_i64(r, m << 3, -1)
+      m += 1
+      if m == BATCH
+        join_flush(w, st, pc, j, m)
+        m = 0
+      end
+    end
+  end
+  if m > 0; join_flush(w, st, pc, j, m); end
+  0

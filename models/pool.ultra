@@ -1,0 +1,77 @@
+# The worker pool's hand-off (lib/floe/pool.ultra, pipe_reset in exec.ultra) as
+# a transition system: two sleeping workers, A and B, plus the coordinator.
+#
+#   ultra check models/pool.ultra
+#
+# explores every interleaving of three back-to-back pipelines. This checks the
+# protocol's design; it is not a proof about the compiled code.
+
+# phase: 0 idle, 1 parallel job running, 2 coordinator gathering results.
+# a / b: is the worker running?  *_seen: last epoch it reacted to.
+# *_out: which pipeline its sink state belongs to, 0 when cleared.
+state Pool
+reg phase 0..2 0
+reg run 0..3 0
+reg epoch 0..3 0
+reg done 0..2 0
+reg a 0..1 0
+reg a_seen 0..3 0
+reg a_out 0..3 0
+reg b 0..1 0
+reg b_seen 0..3 0
+reg b_out 0..3 0
+
+# Nobody touches shared state while the coordinator does.
+inv quiet_outside_jobs expr phase == 1 || (a == 0 && b == 0)
+# Every worker runs every job, and none can fall an epoch behind.
+inv nobody_left_behind expr phase == 1 || (a_seen == epoch && b_seen == epoch)
+# What gets gathered was produced by this pipeline. Without the reset in
+# RUN_SOLO this fails: the fuzzer found that bug before this model existed.
+inv gathers_own_results expr phase != 2 || ((a_out == 0 || a_out == run) && (b_out == 0 || b_out == run))
+
+tx RUN_PARALLEL ()
+  guard phase == 0 && run < 3
+  run += 1
+  a_out = 0
+  b_out = 0
+  done = 0
+  epoch += 1
+  phase = 1
+
+tx RUN_SOLO ()
+  guard phase == 0 && run < 3
+  run += 1
+  a_out = 0
+  b_out = 0
+  phase = 2
+
+tx A_WAKE ()
+  guard a == 0 && a_seen < epoch
+  a_seen += 1
+  a = 1
+
+tx A_FINISH ()
+  guard a == 1
+  a_out = run
+  a = 0
+  done += 1
+
+tx B_WAKE ()
+  guard b == 0 && b_seen < epoch
+  b_seen += 1
+  b = 1
+
+tx B_FINISH ()
+  guard b == 1
+  b_out = run
+  b = 0
+  done += 1
+
+tx ALL_DONE ()
+  guard phase == 1 && done == 2
+  phase = 2
+
+tx GATHERED ()
+  guard phase == 2
+  phase = 0
+end

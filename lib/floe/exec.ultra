@@ -1,0 +1,495 @@
+# floe/exec: run a plan.
+#
+# The plan is cut at its breakers (group, sort, tail, ...). Each stage streams
+# a source through its program into one sink; the sink's frame feeds the next.
+
+enum Jb { Pipe, Concat, SortRun, SortMerge, Gather, GroupMerge, Nunique, Median, GroupEmit, JoinHash, JoinBuild, TreeSlice, GeoPrep, Chunk, Part, Rows, Encode, Infer, Split }
+
+io job_run (w: Worker, job, arg)
+  match job
+    Jb.Pipe => job_pipe(w, arg)
+    Jb.Concat => job_concat(w, arg)
+    Jb.SortRun => job_sort_run(w, arg)
+    Jb.SortMerge => job_sort_merge(w, arg)
+    Jb.Gather => job_gather(w, arg)
+    Jb.GroupMerge => job_group_merge(w, arg)
+    Jb.Nunique => job_nunique(w, arg)
+    Jb.Median => job_median(w, arg)
+    Jb.GroupEmit => job_group_emit(w, arg)
+    Jb.JoinHash => job_join_hash(w, arg)
+    Jb.JoinBuild => job_join_build(w, arg)
+    Jb.TreeSlice => job_tree_slice(w, arg)
+    Jb.GeoPrep => job_geo_prep(w, arg)
+    Jb.Infer => job_infer(w, arg)
+    Jb.Chunk => job_chunk(w, arg)
+    Jb.Part => job_part(w, arg)
+    Jb.Rows => job_rows(w, arg)
+    Jb.Encode => job_encode(w, arg)
+    _ => job_split(w, arg)
+  end
+  0
+
+# ---- type inference -------------------------------------------------------
+
+io job_infer (w: Worker, s: Csv)
+  csv_reset_need(w, s.src.names.len)
+  w.err = 0
+  while csv_next(w, s); csv_infer(w, s, 0, w.be - w.bp); end
+  0
+
+# Look at every row of every file that was only sampled. Returns 0 if there
+# was nothing left to learn.
+io plan_learn (c: Ctx, pl: Plan) -> i64
+  p = c.pool
+  more = 0
+  for i in 0..pl.nodes.len
+    nd = pl.nodes[i]
+    if nd.kind == Pk.Join; more |= plan_learn(c, nd.right); end
+    s = nd.src
+    if nd.kind != Pk.Scan || s == 0 || s.known; continue; end
+    if csv_start(c, s.csv) == 0; return 0; end
+    par_run(p, Jb.Infer, s.csv, 0)
+    tys = s.tys
+    for f in 0..s.names.len
+      for t in 0..p.nw; tys[f] = ty_join(tys[f], p.workers[t].need[f]); end
+    end
+    s.known = 1
+    more = 1
+  end
+  more
+
+# Bind, but never reject a query over types that were only guessed from a
+# sample: a column that looks numeric may turn into text further down.
+io plan_rebind (c: Ctx, pl: Plan) -> i64
+  c.type_err = 0
+  if plan_bind(c, pl); return 1; end
+  if c.type_err == 0; return 0; end
+  if plan_learn(c, pl) == 0; return 0; end
+  bytes_clear(c.err)
+  plan_bind(c, pl)
+
+# ---- the pipeline job -----------------------------------------------------
+
+# Forget the last pipeline's results. Done for every worker, not by the workers
+# themselves: a solo run leaves the others asleep with stale state that the
+# gathering code would otherwise pick up.
+io pipe_reset (p: Pool)
+  for i in 0..p.nw
+    w = p.workers[i]
+    w.pages = vec_new(16)
+    w.segs = vec_new(16)
+    w.need = vec_new(16)
+    w.lossy = vec_new(16)
+    w.page_n = 0
+    w.tab = 0
+    w.tabs = vec_new(4)
+    w.top = 0
+    w.err = 0
+  end
+  0
+
+io job_pipe (w: Worker, st: Stage)
+  stage_enter(w, st)
+  if st.sink == Sk.Group; table_open(w, st.grp, 2 * BATCH); end
+  if st.sink == Sk.Top; w.top = top_new(st); end
+  if st.scan != 0; pipe_csv(w, st); else pipe_frame(w, st); end
+  0
+
+# Morsels are claimed in order, so once enough rows exist the finished ones
+# always cover the first `limit` rows of the input.
+io have_enough (st: Stage) -> i64
+  st.limit > 0 && atomic_load_i64(st, offsetof(Stage, rows)) >= st.limit
+
+io pipe_csv (w: Worker, st: Stage)
+  sc = st.scan
+  s = sc.csv
+  csv_reset_need(w, sc.nf)
+  while have_enough(st) == 0
+    if csv_next(w, s) == 0; break; end
+    start = w.bp
+    if src_dirty(sc.src) != 0
+      # This pass is already void: only collect types for the restart.
+      csv_infer(w, s, sc, w.be - start)
+      continue
+    end
+    if sc.ncols == 0
+      n = csv_count(w)
+      if n >= 0
+        while n > 0
+          stage_run(w, st, 0, min(n, BATCH))
+          n -= BATCH
+        end
+        continue
+      end
+    end
+    while w.bp < w.be
+      n = csv_batch(w, sc)
+      if w.dirty
+        w.bp = start
+        w.dirty = 0
+        csv_infer(w, s, sc, w.be - start)
+        break
+      end
+      if n > 0; stage_run(w, st, 0, n); end
+    end
+  end
+  0
+
+# Records in the block when that is just its line count, else -1: quotes may
+# hide newlines, and blank lines are not records.
+io csv_count (w: Worker) -> i64
+  p = w.bp
+  n = w.be - p
+  if n == 0; return 0; end
+  if w.hasq || ptr_read_u8(p, 0) == '\n' || mem_find_u8(p, n, '\r') >= 0; return -1; end
+  # Newline mask of 8 bytes at a time; two in a row are a blank line. The mask
+  # can only err towards seeing one, which just takes the slow path.
+  prev = 0
+  bad = 0
+  i = 0
+  while i < n
+    x = ptr_read_i64(p, i) ^ 0x0A0A0A0A0A0A0A0A
+    m = (x - 0x0101010101010101) & (x ^ -1) & 0x8080808080808080
+    bad |= m & ((m << 8) | prev)
+    prev = ushr(m, 56)
+    i += 8
+  end
+  if bad; return -1; end
+  mem_count_u8(p, n, '\n')
+
+io pipe_frame (w: Worker, st: Stage)
+  fr = st.frame
+  size = w.pool.morsel
+  regs = w.regs
+  nf = w.nf
+  while have_enough(st) == 0
+    w.morsel = claim(w)
+    lo = w.morsel * size
+    if lo >= fr.n; break; end
+    hi = min(lo + size, fr.n)
+    w.seq = 0
+    while lo < hi
+      n = min(BATCH, hi - lo)
+      arena_reset(w.tmp)
+      for c in 0..st.fcols.len
+        mem_copy(regs[c], st.fcols[c] + (lo << 3), n << 3)
+        nf[c] = 1
+      end
+      stage_run(w, st, 0, n)
+      lo += n
+    end
+  end
+  0
+
+# ---- collect sink ---------------------------------------------------------
+
+# Rows are appended to per-worker pages; `segs` remembers which morsel each
+# stretch came from so the final copy can restore input order.
+io collect_batch (w: Worker, st: Stage, n)
+  env = st.env
+  pages = w.pages
+  done = 0
+  while done < n
+    cap = if pages.len == 0 then 0 else pages[pages.len - 1] end
+    if w.page_n == cap
+      cap = min(max(cap * 2, BATCH), 16384)
+      vec_push(pages, arena_alloc(w.keep, max(8, cap * 8 * env.len)))
+      vec_push(pages, cap)
+      w.page_n = 0
+    end
+    base = pages[pages.len - 2]
+    k = min(n - done, cap - w.page_n)
+    for c in 0..env.len
+      s = env[c]
+      src = w.regs[s.reg] + (done << 3)
+      dst = base + ((c * cap + w.page_n) << 3)
+      if s.vol && is_view(s.ty)
+        for i in 0..k; ptr_write_i64(dst, i << 3, sv_dup(w.keep, ptr_read_i64(src, i << 3))); end
+      else
+        mem_copy(dst, src, k << 3)
+      end
+    end
+    segs = w.segs
+    vec_push(segs, w.morsel)
+    vec_push(segs, pages.len - 2)
+    vec_push(segs, w.page_n)
+    vec_push(segs, k)
+    w.page_n = w.page_n + k
+    done += k
+  end
+  atomic_fetch_add_i64(st, offsetof(Stage, rows), n)
+  0
+
+struct ConcatJob
+  segs: vec
+  n: i64
+  cols: Vec<Col>
+end
+
+io job_concat (w: Worker, j: ConcatJob)
+  while 1
+    t = claim(w) * 5
+    if t >= j.segs.len; break; end
+    base = j.segs[t]
+    cap = j.segs[t + 1]
+    off = j.segs[t + 2]
+    at = j.segs[t + 4]
+    k = min(j.segs[t + 3], j.n - at)
+    if k <= 0; continue; end
+    for c in 0..j.cols.len
+      mem_copy(j.cols[c].data + (at << 3), base + ((c * cap + off) << 3), k << 3)
+    end
+  end
+  0
+
+io collect_finish (p: Pool, st: Stage) -> Frame
+  top = 0
+  for i in 0..p.nw
+    segs = p.workers[i].segs
+    if segs.len > 0; top = max(top, segs[segs.len - 4] + 1); end
+  end
+  at = vec_new(top + 2)
+  for i in 0..top + 1; vec_push(at, 0); end
+  for i in 0..p.nw
+    segs = p.workers[i].segs
+    for t in 0..segs.len / 4; at[segs[t * 4] + 1] += segs[t * 4 + 3]; end
+  end
+  for i in 0..top; at[i + 1] += at[i]; end
+  j = alloc ConcatJob
+  j.segs = vec_new(64)
+  j.n = at[top]
+  if st.limit > 0; j.n = min(j.n, st.limit); end
+  for i in 0..p.nw
+    w = p.workers[i]
+    segs = w.segs
+    pages = w.pages
+    for t in 0..segs.len / 4
+      m = segs[t * 4]
+      pg = segs[t * 4 + 1]
+      k = segs[t * 4 + 3]
+      js = j.segs
+      vec_push(js, pages[pg])
+      vec_push(js, pages[pg + 1])
+      vec_push(js, segs[t * 4 + 2])
+      vec_push(js, k)
+      vec_push(js, at[m])
+      at[m] += k
+    end
+  end
+  fr = alloc Frame
+  fr.n = j.n
+  fr.cols = vec_new(st.env.len + 1)
+  for i in 0..st.env.len
+    s = st.env[i]
+    k = col_new(s.name, s.ty, s.scale)
+    k.data = buf_alloc(j.n * 8 + 8)
+    vec_push(fr.cols, k)
+  end
+  j.cols = fr.cols
+  par_run(p, Jb.Concat, j, j.n < p.cutoff)
+  fr
+
+# ---- sources --------------------------------------------------------------
+
+io src_scan (st: Stage, nd: Node)
+  s = nd.src
+  sc = alloc Scan
+  sc.src = s
+  sc.csv = s.csv
+  nf = s.names.len
+  sc.act = buf_alloc(nf * 8 + 8)
+  sc.reg = buf_alloc(nf * 8 + 8)
+  sc.scl = buf_alloc(nf * 8 + 8)
+  for f in 0..nf
+    k = cols_find(nd.out, s.names[f])
+    if k == 0
+      ptr_write_i64(sc.act, f << 3, -1)
+    else
+      r = new_reg(st)
+      ptr_write_i64(sc.act, f << 3, k.ty)
+      ptr_write_i64(sc.reg, f << 3, r)
+      ptr_write_i64(sc.scl, f << 3, k.scale)
+      vec_push(st.env, slot_new(k.name, r, k.ty, k.scale, 1))
+      sc.nf = f + 1
+      sc.ncols = sc.ncols + 1
+    end
+  end
+  st.scan = sc
+  0
+
+io src_frame (st: Stage, fr: Frame, cols: Vec<Col>)
+  st.frame = fr
+  st.fcols = vec_new(cols.len + 1)
+  for i in 0..cols.len
+    k = cols_find(fr.cols, cols[i].name)
+    vec_push(st.env, slot_new(k.name, new_reg(st), k.ty, k.scale, 0))
+    vec_push(st.fcols, k.data)
+  end
+  0
+
+io frame_pick (fr: Frame, cols: Vec<Col>, lo, n) -> Frame
+  out = alloc Frame
+  out.n = n
+  out.cols = vec_new(cols.len + 1)
+  for i in 0..cols.len
+    s = cols_find(fr.cols, cols[i].name)
+    k = col_new(s.name, s.ty, s.scale)
+    k.data = s.data + (lo << 3)
+    k.crs = cols[i].crs
+    vec_push(out.cols, k)
+  end
+  out
+
+io top_add (st: Stage, nd: Node, k)
+  g = alloc SortSpec
+  g.k = k
+  g.cols = st.env
+  g.nk = nd.items.len
+  g.keys = vec_new(4)
+  g.tys = vec_new(4)
+  g.desc = vec_new(4)
+  for i in 0..nd.items.len
+    for c in 0..st.env.len
+      if str_eq(st.env[c].name, nd.items[i].name)
+        if i == 0; g.kreg = st.env[c].reg; end
+        vec_push(g.keys, c)
+        vec_push(g.tys, st.env[c].ty)
+      end
+    end
+    vec_push(g.desc, nd.items[i].desc)
+  end
+  g.tie = g.nk > 1 || is_view(g.tys[0])
+  st.top = g
+  st.sink = Sk.Top
+  0
+
+# ---- the driver -----------------------------------------------------------
+
+io is_streaming (kind) -> i64
+  kind == Pk.Filter || kind == Pk.With || kind == Pk.Select || kind == Pk.Join
+
+# Fold what the workers learned about column types back into the schema.
+# Types only ever widen, so the number of restarts is bounded by the lattice.
+io widen_schema (p: Pool, sc: Scan) -> i64
+  s = sc.src
+  tys = s.tys
+  changed = 0
+  for f in 0..sc.nf
+    if ptr_read_i64(sc.act, f << 3) >= 0
+      t = tys[f]
+      for i in 0..p.nw
+        need = p.workers[i].need
+        if need.len > f; t = ty_join(t, need[f]); end
+      end
+      if t != tys[f]
+        tys[f] = t
+        changed = 1
+      end
+    end
+  end
+  changed
+
+io stage_errors (c: Ctx, p: Pool, nd: Node, st: Stage) -> i64
+  for i in 0..p.nw
+    w = p.workers[i]
+    if w.err == Er.Quote; return fail(c, fmt "{nd.path:s}: malformed quoted field"); end
+    if w.err == Er.Overflow
+      e: Expr = w.err_ex
+      t = ex_text(e)
+      return fail(c, fmt "number out of range in `{t:s}`")
+    end
+    if w.err == Er.Globe; return globe_error(c, w.err_ex); end
+  end
+  1
+
+io globe_error (c: Ctx, e: Expr) -> i64
+  fail(c, globe_text(e))
+
+io note_lossy (c: Ctx, p: Pool, sc: Scan)
+  for f in 0..sc.nf
+    hit = 0
+    for i in 0..p.nw
+      lossy = p.workers[i].lossy
+      if lossy.len > f; hit |= lossy[f]; end
+    end
+    if hit; bytes_push(c.note, fmt "column `{sc.src.names[f]:s}` has more than {MAX_SCALE} decimals; values were rounded\n"); end
+  end
+  0
+
+io exec_plan (c: Ctx, pl: Plan) -> Frame
+  p: Pool = c.pool
+  nodes = pl.nodes
+  n = nodes.len
+  src = nodes[0]
+  fr: Frame = src.frame
+  i = 1
+  first = 1
+  while first || i < n
+    from_src = first && src.src != 0
+    # `runs` is what the stage does before its breaker, if it does anything.
+    j = i
+    while j < n && is_streaming(nodes[j].kind); j += 1; end
+    brk: Node = if j < n then nodes[j] else 0 end
+    kind = if j < n then brk.kind else -1 end
+    before = nodes[j - 1].out
+    k = if kind == Pk.Sort then topk_of(pl, j) else 0 end
+    if from_src || j > i || kind == Pk.Group || k > 0
+      st = stage_new(c)
+      if from_src; src_scan(st, src); else src_frame(st, fr, nodes[i - 1].out); end
+      for m in i..j
+        if stage_add(st, nodes[m]) == 0; return 0; end
+      end
+      if kind == Pk.Group; group_add(st, brk)
+      elif k > 0; top_add(st, brk, k)
+      elif kind == Pk.Head; st.limit = max(1, brk.n)
+      end
+      if failed(c); return 0; end
+      solo = if from_src then src.src.size < 2 * p.block else fr.n < p.cutoff end
+      if from_src
+        atomic_store_i64(src.src, offsetof(Src, dirty), 0)
+        if src.src.kind == Fk.Csv
+          if csv_start(c, src.src.csv) == 0; return 0; end
+        end
+      end
+      pipe_reset(p)
+      if from_src && src.src.kind != Fk.Csv
+        # Filters right after the scan can rule out whole row groups.
+        tests: Vec<Expr> = vec_new(4)
+        m = i
+        while m < j && nodes[m].kind == Pk.Filter
+          vec_push(tests, nodes[m].pred)
+          m += 1
+        end
+        cols_run(c, p, st, tests)
+        if failed(c); return 0; end
+      else
+        par_run(p, Jb.Pipe, st, solo)
+      end
+      if stage_errors(c, p, src, st) == 0; return 0; end
+      if from_src
+        if src.src.dirty
+          widen_schema(p, st.scan)
+          stats: vec = c.stats
+          stats[0] += 1
+          if plan_rebind(c, c.root) == 0; return 0; end
+          continue
+        end
+        note_lossy(c, p, st.scan)
+      end
+      if kind == Pk.Group; fr = group_finish(c, p, st)
+      elif k > 0; fr = top_finish(p, st, brk.items, brk.out)
+      else fr = collect_finish(p, st)
+      end
+      if failed(c); return 0; end
+    end
+    match kind
+      Pk.Sort =>
+        if k == 0; fr = frame_sort(p, fr, brk.items, brk.out); end
+      Pk.Head => fr = frame_pick(fr, brk.out, 0, min(fr.n, brk.n))
+      Pk.Tail => fr = frame_pick(fr, brk.out, max(0, fr.n - brk.n), min(fr.n, brk.n))
+      _ => 0
+    end
+    first = 0
+    i = j + 1
+  end
+  fr

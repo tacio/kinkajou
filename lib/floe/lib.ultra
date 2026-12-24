@@ -1,0 +1,137 @@
+# floe: a small columnar dataframe engine in pure UltraLang.
+#
+#   use floe
+#   io main ()
+#     fl = floe_new(0)
+#     df = floe_query(fl, fmt "trips.csv | filter fare > 10 | group city agg n = count()")
+#     if df == 0; println "{fl.err:s}"; exit(1); end
+#     for i in 0..df.n; println "{floe_text(fl, df, i, 0):s} {floe_int(df, i, 1)}"; end
+#
+# See README.md for the query language.
+
+use ./base
+use ./num
+use ./flt
+use ./when
+use ./json
+use ./geo
+use ./shape
+use ./spatial
+use ./pool
+use ./csv
+use ./src
+use ./codec
+use ./zstd
+use ./thrift
+use ./convert
+use ./cols
+use ./parquet
+use ./prune
+use ./arrow
+use ./parse
+use ./plan
+use ./vec
+use ./stage
+use ./sort
+use ./group
+use ./join
+use ./exec
+use ./out
+use ./write
+use ./geojson
+
+# A session: options, the worker pool and registered frames. threads = 0 means
+# one per CPU.
+io floe_new (threads) -> Ctx
+  c = alloc Ctx
+  c.err = bytes_new(128)
+  c.note = bytes_new(128)
+  c.null_tok = bytes_new(16)
+  c.threads = threads
+  c.frames = map_new
+  c.stats = vec_new(4)
+  st = c.stats
+  for i in 0..3; vec_push(st, 0); end
+  c.p10 = p10_new
+  c.pool = pool_new(c)
+  c
+
+# Testing aid: read tiny blocks and take every parallel path, however small the
+# input, so that boundary and merge bugs show up on small cases. Odd sizes also
+# start a new hash table for every batch.
+io floe_stress (c: Ctx, block)
+  p = c.pool
+  p.block = max(1, block)
+  p.morsel = max(1, block / 8)
+  p.cutoff = 0
+  if block & 1; p.cached = 0; end
+  0
+
+# Parse, bind and optimize a query without running it. Returns 0 on error.
+io floe_plan (c: Ctx, q: bytes) -> Plan
+  bytes_clear(c.err)
+  bytes_clear(c.note)
+  st = c.stats
+  for i in 0..3; st[i] = 0; end
+  pl = parse_query(c, q)
+  if failed(c); return 0; end
+  c.root = pl
+  if plan_open(c, c.pool.workers[0], pl) == 0; return 0; end
+  if plan_rebind(c, pl) == 0; return 0; end
+  if plan_optimize(c, pl) == 0; return 0; end
+  pl
+
+# Run a query. Returns 0 on error, with the message in c.err.
+io floe_query (c: Ctx, q: bytes) -> Frame
+  pl = floe_plan(c, q)
+  if pl == 0; return 0; end
+  fr = exec_plan(c, pl)
+  if failed(c); return 0; end
+  frame_pick(fr, pl.order, 0, fr.n)
+
+# Make a frame available to queries as @name.
+io floe_register (c: Ctx, name: bytes, fr: Frame)
+  frames = c.frames
+  map_set_i64(frames, name, fr)
+  0
+
+io floe_int (fr: Frame, row, col) -> i64
+  ptr_read_i64(fr.cols[col].data, row << 3)
+
+io floe_is_null (fr: Frame, row, col) -> i64
+  floe_int(fr, row, col) == NUL
+
+io floe_text (c: Ctx, fr: Frame, row, col) -> bytes
+  b = bytes_new(32)
+  cell_put(out_new(c, -1), b, fr.cols[col], row)
+  b
+
+# Write the frame to a file, in the format that its name asks for: .parquet,
+# .arrow, .arrows, .geojson, .geojsonl, .json, or else CSV. Returns 0 on error.
+io floe_save (c: Ctx, fr: Frame, path: bytes) -> i64
+  floe_save_as(c, fr, path, format_of(path))
+
+io floe_save_as (c: Ctx, fr: Frame, path: bytes, mode) -> i64
+  bytes_clear(c.err)
+  if write_check(c, fr, mode) == 0; return 0; end
+  # Opening for writing neither creates a file nor empties it. Pipes and devices
+  # have no size and are left alone.
+  if path_stat(path) != 0; file_write(path, fmt ""); end
+  fd = fd_open(path, 1)
+  if fd < 0; return fail(c, fmt "cannot write {path:s}"); end
+  ok = write_as(c, fr, out_new(c, fd), mode, 0)
+  io_close(fd)
+  if ok == 0; return fail(c, fmt "writing {path:s} failed"); end
+  1
+
+# The frame as CSV text.
+io floe_csv (c: Ctx, fr: Frame) -> bytes
+  o = out_new(c, -1)
+  write_csv(fr, o)
+  o.b
+
+# The frame as JSON lines.
+io floe_json (c: Ctx, fr: Frame) -> bytes
+  o = out_new(c, -1)
+  write_json(fr, o)
+  o.b

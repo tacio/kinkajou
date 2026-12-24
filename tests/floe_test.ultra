@@ -1,0 +1,158 @@
+# End-to-end tests through the library API. Random cross-checks against an
+# independent reference live in tests/fuzz.py.
+#   ultra test tests/floe_test.ultra
+use floe
+
+# Write `csv` to a scratch file, run `q` on it (as `t`) and return the result
+# as CSV text, or the error message.
+io ask (csv: bytes, q: bytes) -> bytes
+  ask_with(floe_new(1), csv, q)
+
+io scratch (csv: bytes) -> bytes
+  path = fmt "/tmp/floe_test_{clock_ns}.csv"
+  file_write(path, csv)
+  path
+
+io ask_with (c: Ctx, csv: bytes, q: bytes) -> bytes
+  path = scratch(csv)
+  fr = floe_query(c, fmt "{path:s} | {q:s}")
+  path_remove(path)
+  if fr == 0; return fmt "error: {c.err:s}"; end
+  floe_csv(c, fr)
+
+io same (got: bytes, want: bytes) -> i64
+  if str_eq(got, want); return 1; end
+  println "got:\n{got:s}\nwant:\n{want:s}"
+  0
+
+test filter_keeps_only_rows_that_are_true_not_null
+  assert_eq(same(ask(fmt "a\n1\n\"\"\n", fmt "filter a == 1"), fmt "error: cannot compare str with int in `a == 1`"), 1)
+  assert_eq(same(ask(fmt "a,b\n1,x\n,y\n3,z\n", fmt "filter a > 0"), fmt "a,b\n1,x\n3,z\n"), 1)
+end
+
+test decimals_are_exact
+  assert_eq(same(ask(fmt "a,b\n0.1,0.2\n", fmt "select s = a + b, p = a * b, q = a / 3"), fmt "s,p,q\n0.3,0.02,0.033333\n"), 1)
+  assert_eq(same(ask(fmt "a\n0.1\n0.2\n0.3\n", fmt "agg s = sum(a), ok = sum(a) == 0.6"), fmt "s,ok\n0.6,true\n"), 1)
+end
+
+test division_by_zero_is_null_and_overflow_is_an_error
+  assert_eq(same(ask(fmt "a\n5\n", fmt "select x = a / 0, y = a % 0"), fmt "x,y\n,\n"), 1)
+  assert_eq(same(ask(fmt "a\n900000000000000000\n", fmt "select x = a * a"), fmt "error: number out of range in `a * a`"), 1)
+end
+
+test rounding_is_half_away_from_zero_and_modulo_is_floored
+  assert_eq(same(ask(fmt "a\n2.5\n-2.5\n", fmt "select r = round(a), f = floor(a), c = ceil(a), i = int(a), m = a % 2"), fmt "r,f,c,i,m\n3,2,3,2,0.5\n-3,-3,-2,-2,1.5\n"), 1)
+end
+
+test three_valued_logic
+  assert_eq(same(ask(fmt "a,b\n1,\n0,\n", fmt "select o = a == 1 or b == 1, n = a == 1 and b == 1"), fmt "o,n\ntrue,\n,false\n"), 1)
+end
+
+test groups_come_out_in_order_of_first_appearance
+  assert_eq(same(ask(fmt "k,v\nb,1\na,2\nb,3\n,4\n", fmt "group k agg n = count(), s = sum(v), m = mean(v), u = n_unique(v), md = median(v)"), fmt "k,n,s,m,u,md\nb,2,4,2.000000,2,2.000000\na,1,2,2.000000,1,2.000000\n,1,4,4.000000,1,4.000000\n"), 1)
+end
+
+test a_global_aggregate_of_nothing_still_has_a_row
+  assert_eq(same(ask(fmt "a\n1\n", fmt "filter a > 5 | agg n = count(), s = sum(a), m = mean(a), x = max(a)"), fmt "n,s,m,x\n0,0,,\n"), 1)
+end
+
+test sort_is_stable_and_puts_nulls_last_both_ways
+  assert_eq(same(ask(fmt "a,b\n2,x\n,y\n1,z\n2,w\n", fmt "sort a"), fmt "a,b\n1,z\n2,x\n2,w\n,y\n"), 1)
+  assert_eq(same(ask(fmt "a,b\n2,x\n,y\n1,z\n2,w\n", fmt "sort a desc"), fmt "a,b\n2,x\n2,w\n1,z\n,y\n"), 1)
+end
+
+test quoted_fields_embedded_newlines_and_zip_codes_survive
+  assert_eq(same(ask(fmt "a,z\n\"x,\"\"y\"\"\nw\",00501\n", fmt "with n = len(a)"), fmt "a,z,n\n\"x,\"\"y\"\"\nw\",00501,7\n"), 1)
+end
+
+test short_rows_are_padded_and_extra_fields_ignored
+  assert_eq(same(ask(fmt "a,b\n1\n2,3,4\n", fmt "with c = a + 1"), fmt "a,b,c\n1,,2\n2,3,3\n"), 1)
+end
+
+test a_type_that_changes_late_in_the_file_restarts_the_scan
+  b = bytes_new(1 << 20)
+  bytes_push(b, "k,v\n")
+  for i in 0..60000; bytes_push(b, fmt "{i % 7},{i}\n"); end
+  bytes_push(b, "9,0.25\nx,1\n")
+  assert_eq(same(ask_with(floe_new(4), b, fmt "group k agg s = sum(v), n = count() | tail 3"), fmt "k,s,n\n6,257138571.00,8571\n9,0.25,1\nx,1.00,1\n"), 1)
+end
+
+test text_functions_work_on_a_column_whose_sample_looked_numeric
+  b = bytes_new(1 << 20)
+  bytes_push(b, "v\n")
+  for i in 0..60000; bytes_push(b, fmt "{i}\n"); end
+  bytes_push(b, "Zed\n")
+  assert_eq(same(ask_with(floe_new(4), b, fmt "select u = upper(v) | tail 2"), fmt "u\n59999\nZED\n"), 1)
+end
+
+test frames_can_be_registered_and_joined_by_name
+  c = floe_new(1)
+  path = scratch(fmt "id,name\n1,ann\n2,bob\n")
+  people = floe_query(c, path)
+  path_remove(path)
+  floe_register(c, fmt "people", people)
+  assert_eq(same(ask_with(c, fmt "who,amt\n2,5\n3,7\n2,1\n", fmt "join left @people on who == id | group name agg t = sum(amt)"), fmt "name,t\nbob,6\n,7\n"), 1)
+  assert_eq(floe_query(c, fmt "@nobody"), 0)
+  assert_eq(same(c.err, fmt "no frame is registered as @nobody"), 1)
+end
+
+test a_small_join_after_a_big_parallel_stage_sees_only_its_own_rows
+  b = bytes_new(1 << 22)
+  bytes_push(b, "id,k\n")
+  for i in 0..300000; bytes_push(b, fmt "{i},{i % 10}\n"); end
+  c = floe_new(4)
+  small = scratch(fmt "k,w\n3,1\n")
+  assert_eq(same(ask_with(c, b, fmt "sort id desc | join {small:s} on k | agg n = count(), s = sum(w)"), fmt "n,s\n30000,30000\n"), 1)
+  path_remove(small)
+end
+
+test only_the_chosen_branch_can_overflow
+  big = fmt "a\n900000000000000000\n3\n"
+  assert_eq(same(ask(big, fmt "select x = if(a < 10, a * a, 0)"), fmt "x\n0\n9\n"), 1)
+  assert_eq(same(ask(big, fmt "select x = coalesce(a, a * a)"), fmt "x\n900000000000000000\n3\n"), 1)
+  assert_eq(same(ask(big, fmt "filter a < 10 and a * a == 9"), fmt "a\n3\n"), 1)
+  assert_eq(same(ask(big, fmt "select x = if(a > 10, a * a, 0)"), fmt "error: number out of range in `if(a > 10, a * a, 0)`"), 1)
+end
+
+test comparisons_never_overflow
+  assert_eq(same(ask(fmt "a,b\n900000000000000000,0.25\n-900000000000000000,0.25\n", fmt "select g = a > b, l = a < b, e = a == b, x = a < 1.123456789"), fmt "g,l,e,x\ntrue,false,false,false\nfalse,true,false,true\n"), 1)
+end
+
+test filters_after_a_join_mean_the_left_column
+  c = floe_new(1)
+  path = scratch(fmt "id,v,w\n1,100,7\n2,0,8\n")
+  q = fmt "with n = v + 1 | filter n is not null | join {path:s} on id | filter w > v"
+  assert_eq(same(ask_with(c, fmt "id,v\n1,5\n2,50\n", q), fmt "id,v,n,v_right,w\n1,5,6,100,7\n"), 1)
+  path_remove(path)
+end
+
+test dates_are_text_with_accessors
+  assert_eq(same(ask(fmt "d\n2024-02-29\n2024-02-29T23:59:01\n2024-02-29 07:00\nsoon\n", fmt "select y = year(d), m = month(d), a = day(d), h = hour(d), late = d >= \"2024-02-29T\""), fmt "y,m,a,h,late\n2024,2,29,,false\n2024,2,29,23,true\n2024,2,29,7,false\n,,,,true\n"), 1)
+end
+
+test text_functions
+  assert_eq(same(ask(fmt "s\n\"  Ab,c \"\n", fmt "select t = trim(s), u = upper(s), n = len(s), c = contains(s, \"b,\"), p = slice(trim(s), 0, 2), q = slice(s, -2), i = s in (\"x\", \"  Ab,c \")"), fmt "t,u,n,c,p,q,i\n\"Ab,c\",\"  AB,C \",7,true,Ab,c ,true\n"), 1)
+  assert_eq(same(ask(fmt "s\n12\nx1\n-0.5\n", fmt "select i = int(s), d = dec(s, 2), t = str(1.50)"), fmt "i,d,t\n12,12.00,1.50\n,,1.50\n0,-0.50,1.50\n"), 1)
+end
+
+test json_lines_are_escaped
+  c = floe_new(1)
+  path = scratch(fmt "s,n,b\n\"a\"\"b\\\nc\",1.50,true\n,,\n")
+  assert_eq(str_eq(floe_json(c, floe_query(c, path)), "{\"s\":\"a\\\"b\\\\\\nc\",\"n\":1.50,\"b\":true}\n{\"s\":null,\"n\":null,\"b\":null}\n"), 1)
+  path_remove(path)
+end
+
+test other_separators_and_null_tokens
+  assert_eq(same(ask(fmt "a;b\n1;x\n", fmt "with c = a"), fmt "a,b,c\n1,x,1\n"), 1)
+  assert_eq(same(ask(fmt "a\tb\n1\tx,y\n", fmt "select b"), fmt "b\n\"x,y\"\n"), 1)
+  c = floe_new(1)
+  c.null_tok = fmt "NA"
+  assert_eq(same(ask_with(c, fmt "a\n1\nNA\n3\n", fmt "agg s = sum(a), n = count(a)"), fmt "s,n\n4,2\n"), 1)
+end
+
+test mistakes_are_explained
+  one = fmt "a,b\n1,x\n"
+  assert_eq(same(ask(one, fmt "select z"), fmt "error: unknown column `z` (have: a, b)"), 1)
+  assert_eq(same(ask(one, fmt "select c = a + b"), fmt "error: + joins text only with text; convert with str() in `a + b`"), 1)
+  assert_eq(same(ask(one, fmt "group b agg a"), fmt "error: `a` must be a group key or inside an aggregate, as in first(a)"), 1)
+end

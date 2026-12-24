@@ -1,0 +1,551 @@
+# floe/flt: IEEE doubles, carried as their i64 bit pattern.
+#
+# The arithmetic itself is the compiler's fadd, fmul and so on. This file has what
+# hardware does not: exact conversion to and from decimal text, trigonometry,
+# and an order that treats NaN like any other value.
+#
+# Two patterns are never stored, because the engine uses them as markers: -0.0
+# (NUL) becomes 0.0, and so does the smallest negative subnormal (OVF).
+
+const F_ABS = 0x7FFFFFFFFFFFFFFF
+const F_INF = 0x7FF0000000000000
+const F_NAN = 0x7FF8000000000000
+const F_ONE = 0x3FF0000000000000
+const F_TWO = 0x4000000000000000
+const F_HALF = 0x3FE0000000000000
+const F_2P53 = 1 << 53
+# pi/180, 2/pi, and pi/2 split so that n * PIO2_HI is exact for small n
+const F_RAD = 0x3F91DF46A2529D39
+const F_2OPI = 0x3FE45F306DC9C883
+const PIO2_HI = 0x3FF921FB54400000
+const PIO2_LO = 0x3DD0B4611A626331
+const F_PIO2 = 0x3FF921FB54442D18
+
+const P10F = [0x3FF0000000000000, 0x4024000000000000, 0x4059000000000000, 0x408F400000000000, 0x40C3880000000000, 0x40F86A0000000000, 0x412E848000000000, 0x416312D000000000, 0x4197D78400000000, 0x41CDCD6500000000, 0x4202A05F20000000, 0x42374876E8000000, 0x426D1A94A2000000, 0x42A2309CE5400000, 0x42D6BCC41E900000, 0x430C6BF526340000, 0x4341C37937E08000, 0x4376345785D8A000, 0x43ABC16D674EC800, 0x43E158E460913D00, 0x4415AF1D78B58C40, 0x444B1AE4D6E2EF50, 0x4480F0CF064DD592]
+const SIN_C = [0xBFC5555555555549, 0x3F8111111110F8A6, 0xBF2A01A019C161D5, 0x3EC71DE357B1FE7D, 0xBE5AE5E68A2B9CEB, 0x3DE5D93A5ACFD57C]
+const COS_C = [0x3FA555555555554C, 0xBF56C16C16C15177, 0x3EFA01A019CB1590, 0xBE927E4F809C52AD, 0x3E21EE9EBDB4B1C4, 0xBDA8FAE9BE8838D4]
+const ASIN_P = [0x3FC5555555555555, 0xBFD4D61203EB6F7D, 0x3FC9C1550E884455, 0xBFA48228B5688F3B, 0x3F49EFE07501B288, 0x3F023DE10DFDF709]
+const ASIN_Q = [0xC0033A271C8A2D4B, 0x40002AE59C598AC8, 0xBFE6066C1B8D0159, 0x3FB3B8C5B12E9282]
+
+# ---- canonical form and order ---------------------------------------------
+
+io f_neg (x) -> i64
+  if x == 0; return 0; end
+  x ^ NUL
+
+# One bit pattern per value: a single NaN, no -0.0, no marker lookalikes.
+io f_norm (x) -> i64
+  if ult(x - NUL, 2); return 0; end
+  if (x & F_ABS) > F_INF; return F_NAN; end
+  x
+
+# Signed integer order of the result is the order of the values, NaN last.
+io f_key (x) -> i64
+  if x == NUL; return NUL; end
+  x ^ ((x >> 63) & F_ABS)
+
+io f_min (a, b) -> i64
+  if flt(b, a) then b else a end
+
+io f_max (a, b) -> i64
+  if flt(a, b) then b else a end
+
+# x mod y with the sign of y, computed exactly; NaN when that means nothing.
+io f_mod (x, y) -> i64
+  a = x & F_ABS
+  b = y & F_ABS
+  if a >= F_INF || b > F_INF || b == 0; return F_NAN; end
+  if b == F_INF || a < b
+    r = a
+  else
+    ea = ushr(a, 52)
+    eb = ushr(b, 52)
+    ma = a & 0xFFFFFFFFFFFFF
+    mb = b & 0xFFFFFFFFFFFFF
+    if ea == 0; ea = 1; else ma = ma | (1 << 52); end
+    if eb == 0; eb = 1; else mb = mb | (1 << 52); end
+    ma = ma % mb
+    while ea > eb && ma != 0
+      k = min(10, ea - eb)
+      ma = (ma << k) % mb
+      ea -= k
+    end
+    if ma == 0; return 0; end
+    # ma * 2^(eb - 1075), put back into its own binade.
+    while ma < 1 << 52 && eb > 1
+      ma = ma << 1
+      eb -= 1
+    end
+    r = if ma < 1 << 52 then ma else (eb << 52) | (ma & 0xFFFFFFFFFFFFF) end
+  end
+  if r == 0; return 0; end
+  if x < 0; r = r ^ NUL; end
+  if (r ^ y) < 0; r = fadd(r, y); end
+  f_norm(r)
+
+# ---- powers of ten --------------------------------------------------------
+
+# The top 128 bits of 10^k for k in -342..324, truncated for k >= 0 and rounded up
+# below (never exact there). Built once from exact big integers: 10^k going up,
+# and 2^1344 / 10^k going down.
+const P10_MIN = -342
+const P10_N = 667
+const LIMBS = 48
+
+struct Pow10
+  tab: i64
+end
+
+# Top 128 bits of the 32-bit limbs in `b`, written at t[k].
+io p10_put (b, t, k)
+  i = LIMBS - 1
+  while ptr_read_i64(b, i << 3) == 0; i -= 1; end
+  x = (ptr_read_i64(b, i << 3) << 32) | ptr_read_i64(b, (i - 1) << 3)
+  y = (ptr_read_i64(b, (i - 2) << 3) << 32) | ptr_read_i64(b, (i - 3) << 3)
+  z = (ptr_read_i64(b, (i - 4) << 3) << 32) | ptr_read_i64(b, (i - 5) << 3)
+  s = clz(x)
+  if s > 0
+    x = (x << s) | ushr(y, 64 - s)
+    y = (y << s) | ushr(z, 64 - s)
+  end
+  ptr_write_i64(t, (k - P10_MIN) << 4, x)
+  ptr_write_i64(t, ((k - P10_MIN) << 4) + 8, y + (k < 0))
+  0
+
+io p10_new () -> i64
+  t = buf_alloc(P10_N * 16)
+  b = buf_alloc(LIMBS * 8)
+  # Five zero limbs below the value, so there is always something to shift in.
+  ptr_write_i64(b, 5 << 3, 1)
+  for k in 0..325
+    p10_put(b, t, k)
+    c = 0
+    for i in 5..LIMBS
+      v = ptr_read_i64(b, i << 3) * 10 + c
+      ptr_write_i64(b, i << 3, v & 0xFFFFFFFF)
+      c = v >> 32
+    end
+  end
+  mem_set(b, 0, LIMBS * 8)
+  ptr_write_i64(b, (LIMBS - 1) << 3, 1)
+  for k in 1..343
+    r = 0
+    i = LIMBS - 1
+    while i >= 5
+      v = (r << 32) | ptr_read_i64(b, i << 3)
+      ptr_write_i64(b, i << 3, v / 10)
+      r = v % 10
+      i -= 1
+    end
+    p10_put(b, t, -k)
+  end
+  t
+
+# ---- text -> float --------------------------------------------------------
+
+# w * 10^q correctly rounded, for 0 <= w < 10^19 (Eisel and Lemire's algorithm,
+# in the form shown to need no fallback).
+io f_make (t, w, q) -> i64
+  if w == 0 || q < P10_MIN; return 0; end
+  if q > 308; return F_INF; end
+  if ult(w, F_2P53) && q >= -22 && q <= 22
+    if q < 0; return fdiv(i2f(w), P10F[-q]); end
+    return fmul(i2f(w), P10F[q])
+  end
+  lz = clz(w)
+  w = w << lz
+  at = (q - P10_MIN) << 4
+  g = ptr_read_i64(t, at)
+  hi = umulh(w, g)
+  lo = w * g
+  if (hi & 0x1FF) == 0x1FF
+    x = umulh(w, ptr_read_i64(t, at + 8))
+    lo += x
+    if ult(lo, x); hi += 1; end
+  end
+  up = ushr(hi, 63)
+  m = ushr(hi, up + 9)
+  e = ((217706 * q) >> 16) + 63 + up - lz + 1023
+  if e <= 0
+    if 1 - e >= 64; return 0; end
+    m = ushr(m, 1 - e)
+    m = ushr(m + (m & 1), 1)
+    return m
+  end
+  if ule(lo, 1) && q >= -4 && q <= 23 && (m & 3) == 1
+    if (m << (up + 9)) == hi; m = m ^ 1; end
+  end
+  m = ushr(m + (m & 1), 1)
+  if m >= F_2P53
+    m = 1 << 52
+    e += 1
+  end
+  if e >= 0x7FF; return F_INF; end
+  (e << 52) | (m & 0xFFFFFFFFFFFFF)
+
+# Parse p[0..n] as a float; NUL when it is not one.
+io f_parse (t, p, n) -> i64
+  i = 0
+  neg = 0
+  if n > 0
+    c = ptr_read_u8(p, 0)
+    neg = c == '-'
+    if c == '-' || c == '+'; i = 1; end
+  end
+  if i < n && ptr_read_u8(p, i) > '9'
+    r = NUL
+    k = n - i
+    if k == 3 && mem_cmp_ci(p + i, 3, "nan", 3) == 0; return F_NAN; end
+    if k == 3 && mem_cmp_ci(p + i, 3, "inf", 3) == 0 || k == 8 && mem_cmp_ci(p + i, 8, "infinity", 8) == 0; r = F_INF; end
+    return if neg && r != NUL then r ^ NUL else r end
+  end
+  w = 0
+  sig = 0
+  drop = 0
+  frac = 0
+  dot = 0
+  nd = 0
+  while i < n
+    c = ptr_read_u8(p, i)
+    d = c - '0'
+    if ule(d, 9)
+      nd += 1
+      if sig < 19
+        w = w * 10 + d
+        if w != 0; sig += 1; end
+        frac += dot
+      else
+        # Past 19 digits only the magnitude matters, plus "slightly more".
+        drop += 1 - dot
+        if d != 0; sig = 20; end
+      end
+    elif c == '.' && dot == 0
+      dot = 1
+    else
+      break
+    end
+    i += 1
+  end
+  if nd == 0; return NUL; end
+  ex = 0
+  if i < n && (ptr_read_u8(p, i) | 32) == 'e'
+    i += 1
+    eneg = 0
+    if i < n
+      c = ptr_read_u8(p, i)
+      eneg = c == '-'
+      if c == '-' || c == '+'; i += 1; end
+    end
+    e0 = i
+    while i < n && ule(ptr_read_u8(p, i) - '0', 9)
+      if ex < 100000; ex = ex * 10 + ptr_read_u8(p, i) - '0'; end
+      i += 1
+    end
+    if i == e0; return NUL; end
+    if eneg; ex = -ex; end
+  end
+  if i != n; return NUL; end
+  q = ex - frac + drop
+  r = f_make(t, w, q)
+  # With more digits than fit, the answer lies between w and w + 1. They round
+  # to the same float unless the text sits next to a halfway point.
+  if sig == 20 && f_make(t, w + 1, q) != r; r = f_exact(p, n, r); end
+  if neg && r != 0; r = r ^ NUL; end
+  r
+
+# Settle a halfway case for good: compare the digits of p[0..n] with the exact
+# midpoint between r and its upper neighbour, as big integers.
+io f_exact (p, n, r) -> i64
+  size = n / 9 + 400
+  a = buf_alloc(size * 8)
+  b = buf_alloc(size * 8)
+  # value = digits * 10^x;  midpoint = (2m + 1) * 2^y
+  x = 0
+  dot = 0
+  i = 0
+  la = 0
+  if ule(ptr_read_u8(p, 0) - '0', 9) == 0 && ptr_read_u8(p, 0) != '.'; i = 1; end
+  while i < n
+    c = ptr_read_u8(p, i)
+    if c == '.'; dot = 1
+    elif ule(c - '0', 9)
+      la = big_mul(a, la, 10, c - '0')
+      x -= dot
+    else
+      i += 1 + (ptr_read_u8(p, i + 1) == '+')
+      x += parse_i64(p + i, n - i)
+      break
+    end
+    i += 1
+  end
+  e = ushr(r, 52)
+  m = r & 0xFFFFFFFFFFFFF
+  if e == 0; e = 1; else m = m | (1 << 52); end
+  y = e - 1076
+  m = 2 * m + 1
+  ptr_write_i64(b, 0, m & 0xFFFFFFFF)
+  ptr_write_i64(b, 8, ushr(m, 32))
+  lb = 2
+  la = big_scale(a, la, 10, x)
+  lb = big_scale(b, lb, 10, -x)
+  lb = big_scale(b, lb, 2, y)
+  la = big_scale(a, la, 2, -y)
+  i = max(la, lb) - 1
+  while i > 0 && ptr_read_i64(a, i << 3) == ptr_read_i64(b, i << 3); i -= 1; end
+  c = ptr_read_i64(a, i << 3) - ptr_read_i64(b, i << 3)
+  if c > 0 || c == 0 && (r & 1); r += 1; end
+  r
+
+# a = a * k + c, over n limbs of 32 bits; returns how many there are now.
+io big_mul (a, n, k, c) -> i64
+  for i in 0..n
+    v = ptr_read_i64(a, i << 3) * k + c
+    ptr_write_i64(a, i << 3, v & 0xFFFFFFFF)
+    c = v >> 32
+  end
+  if c == 0; return n; end
+  ptr_write_i64(a, n << 3, c)
+  n + 1
+
+# a = a * base^e for e > 0.
+io big_scale (a, n, base, e) -> i64
+  step = if base == 10 then 9 else 30 end
+  k = if base == 10 then 1000000000 else 1 << 30 end
+  while e >= step
+    n = big_mul(a, n, k, 0)
+    e -= step
+  end
+  while e > 0
+    n = big_mul(a, n, base, 0)
+    e -= 1
+  end
+  n
+
+# v / 10^scale, correctly rounded.
+io f_from_dec (t, v, scale) -> i64
+  a = abs(v)
+  if a < F_2P53 && scale <= 22; return fdiv(i2f(v), P10F[scale]); end
+  r = f_make(t, a, -scale)
+  if v < 0 then r ^ NUL else r end
+
+# ---- float -> decimal -----------------------------------------------------
+
+# x * 10^scale as an integer. mode 0 rounds half away from zero, 1 truncates, 2
+# floors, 3 takes the ceiling; all of them exactly. NaN and infinities give NUL,
+# results past MAXV give OVF.
+io f_to_dec (x, scale, mode) -> i64
+  e = (x >> 52) & 0x7FF
+  if e == 0x7FF; return NUL; end
+  m = x & 0xFFFFFFFFFFFFF
+  if e == 0; e = 1; else m = m | (1 << 52); end
+  if m == 0; return 0; end
+  p = POW10[scale]
+  lo = m * p
+  hi = umulh(m, p)
+  s = 1075 - e
+  half = 0
+  any = 0
+  if s <= 0
+    if hi != 0 || s < -10; return OVF; end
+    if ugt(lo, ushr(MAXV, -s)); return OVF; end
+    q = lo << -s
+  elif s < 64
+    if ushr(hi, s) != 0; return OVF; end
+    q = (hi << (64 - s)) | ushr(lo, s)
+    half = ushr(lo, s - 1) & 1
+    any = (lo & ((1 << s) - 1)) != 0
+  elif s == 64
+    q = hi
+    half = lo < 0
+    any = lo != 0
+  elif s < 128
+    q = ushr(hi, s - 64)
+    half = ushr(hi, s - 65) & 1
+    any = lo != 0 || (hi & ((1 << (s - 64)) - 1)) != 0
+  else
+    q = 0
+    any = 1
+  end
+  if mode == 0; q += half
+  elif mode == 2 && x < 0; q += any
+  elif mode == 3 && x > 0; q += any
+  end
+  if ugt(q, MAXV); return OVF; end
+  if x < 0 then -q else q end
+
+# ---- float -> text --------------------------------------------------------
+
+# The shortest digits that read back as x (x > 0, finite), by Giulietti's
+# Schubfach. Returns them; the power of ten goes to o.exp.
+io f_digits (t, x, o: Num) -> i64
+  be = ushr(x, 52)
+  f = x & 0xFFFFFFFFFFFFF
+  if be != 0
+    c = f | (1 << 52)
+    q = be - 1075
+    if q <= 0 && q > -53
+      if (c & ((1 << -q) - 1)) == 0
+        o.exp = 0
+        return ushr(c, -q)
+      end
+    end
+  else
+    c = f
+    q = -1074
+  end
+  odd = c & 1
+  near = f == 0 && be > 1
+  k = (q * 1262611 - (if near then 524031 else 0 end)) >> 22
+  h = q + ((-k * 1741647) >> 19) + 1
+  at = (-k - P10_MIN) << 4
+  g1 = ptr_read_i64(t, at)
+  # Rounded up, except where 10^-k is exact.
+  g0 = ptr_read_i64(t, at + 8) + (k < -55)
+  vl = f_odd(g1, g0, (4 * c - 2 + near) << h)
+  vb = f_odd(g1, g0, (4 * c) << h)
+  vr = f_odd(g1, g0, (4 * c + 2) << h)
+  lower = vl + odd
+  upper = vr - odd
+  s = vb >> 2
+  if s >= 10
+    sp = s / 10
+    a = lower <= 40 * sp
+    b = 40 * sp + 40 <= upper
+    if a != b
+      o.exp = k + 1
+      return sp + b
+    end
+  end
+  o.exp = k
+  a = lower <= 4 * s
+  b = 4 * s + 4 <= upper
+  if a != b; return s + b; end
+  mid = 4 * s + 2
+  s + (vb > mid || vb == mid && (s & 1))
+
+# The high word of g * c / 2^64, with its low bit set when anything was cut off.
+io f_odd (g1, g0, c) -> i64
+  x = umulh(g0, c)
+  y = g1 * c + x
+  z = umulh(g1, c) + ult(y, x)
+  z | ugt(y, 1)
+
+# As Python prints it: 0.1, 3.0, 1e-07, 1.5e+300.
+io f_put (b: bytes, t, x, o: Num)
+  if (x & F_ABS) >= F_INF
+    if x == F_NAN; bytes_push(b, "NaN"); elif x < 0; bytes_push(b, "-inf"); else bytes_push(b, "inf"); end
+    return 0
+  end
+  if x < 0; bytes_push_u8(b, '-'); end
+  x = x & F_ABS
+  if x == 0
+    bytes_push(b, "0.0")
+    return 0
+  end
+  d = f_digits(t, x, o)
+  e = o.exp
+  while d % 10 == 0
+    d = d / 10
+    e += 1
+  end
+  n = 1
+  while n < 18 && d >= POW10[n]; n += 1; end
+  top = n - 1 + e
+  if top < -4 || top >= 16
+    lead = d / POW10[n - 1]
+    bytes_push_u8(b, '0' + lead)
+    if n > 1
+      bytes_push_u8(b, '.')
+      f_pad(b, d - lead * POW10[n - 1], n - 1)
+    end
+    bytes_push_u8(b, 'e')
+    bytes_push_u8(b, if top < 0 then '-' else '+' end)
+    top = abs(top)
+    if top < 10; bytes_push_u8(b, '0'); end
+    bytes_push_i64(b, top)
+    return 0
+  end
+  if e >= 0
+    bytes_push_i64(b, d)
+    for i in 0..e; bytes_push_u8(b, '0'); end
+    bytes_push(b, ".0")
+  elif top >= 0
+    bytes_push_i64(b, d / POW10[-e])
+    bytes_push_u8(b, '.')
+    f_pad(b, d % POW10[-e], -e)
+  else
+    bytes_push(b, "0.")
+    f_pad(b, d, -e)
+  end
+  0
+
+# v in exactly k digits.
+io f_pad (b: bytes, v, k)
+  while k > 18
+    bytes_push_u8(b, '0')
+    k -= 1
+  end
+  while k > 0
+    k -= 1
+    bytes_push_u8(b, '0' + (v / POW10[k]) % 10)
+  end
+  0
+
+# ---- trigonometry (after fdlibm) ------------------------------------------
+
+# sin(x + quarter * pi/2) for |x| up to a few turns.
+io f_sin4 (x, quarter) -> i64
+  y = fmul(x, F_2OPI)
+  n = f2i(fadd(y, if x < 0 then F_HALF ^ NUL else F_HALF end))
+  if n != 0
+    k = i2f(n)
+    z = fsub(x, fmul(k, PIO2_HI))
+    x = fsub(z, fmul(k, PIO2_LO))
+  end
+  n += quarter
+  z = fmul(x, x)
+  if n & 1
+    r = fadd(COS_C[4], fmul(z, COS_C[5]))
+    for i in 0..4; r = fadd(COS_C[3 - i], fmul(z, r)); end
+    hz = fmul(F_HALF, z)
+    w = fsub(F_ONE, hz)
+    r = fadd(w, fadd(fsub(fsub(F_ONE, w), hz), fmul(fmul(z, z), r)))
+  else
+    r = fadd(SIN_C[4], fmul(z, SIN_C[5]))
+    for i in 0..4; r = fadd(SIN_C[3 - i], fmul(z, r)); end
+    r = fadd(x, fmul(fmul(z, x), r))
+  end
+  if n & 2 then r ^ NUL else r end
+
+io f_sin (x) -> i64
+  f_sin4(x, 0)
+
+io f_cos (x) -> i64
+  f_sin4(x, 1)
+
+# asin(x) for 0 <= x <= 1.
+io f_asin (x) -> i64
+  if fle(F_ONE, x); return F_PIO2; end
+  if flt(x, F_HALF)
+    z = fmul(x, x)
+    return fadd(x, fmul(x, asin_r(z)))
+  end
+  z = fmul(fsub(F_ONE, x), F_HALF)
+  s = fsqrt(z)
+  # sqrt(z) in two pieces, so that nothing is lost next to pi/2.
+  f = s & (-1 << 32)
+  c = fdiv(fsub(z, fmul(f, f)), fadd(s, f))
+  r = asin_r(z)
+  p = fsub(fmul(fmul(F_TWO, s), r), fsub(ASIN_LO, fmul(F_TWO, c)))
+  q = fsub(F_PIO4, fmul(F_TWO, f))
+  fsub(F_PIO4, fsub(p, q))
+
+const F_PIO4 = 0x3FE921FB54442D18
+const ASIN_LO = 0x3C91A62633145C07
+
+io asin_r (z) -> i64
+  p = ASIN_P[5]
+  for i in 0..5; p = fadd(ASIN_P[4 - i], fmul(z, p)); end
+  q = ASIN_Q[3]
+  for i in 0..3; q = fadd(ASIN_Q[2 - i], fmul(z, q)); end
+  fdiv(fmul(z, p), fadd(F_ONE, fmul(z, q)))

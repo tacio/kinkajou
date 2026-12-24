@@ -1,0 +1,163 @@
+# Types, geometry and file formats through the library API. Comparisons with
+# other implementations live in tests/format_fuzz.py and tests/geo_fuzz.py.
+#   ultra test tests/formats_test.ultra
+use floe
+
+io temp (text: bytes, ext: bytes) -> bytes
+  path = fmt "/tmp/floe_formats_{clock_ns}{ext:s}"
+  file_write(path, text)
+  path
+
+# The result of query q over a file with this text, as CSV, or the error.
+io ask (text: bytes, q: bytes) -> bytes
+  c = floe_new(1)
+  path = temp(text, fmt ".txt")
+  fr = floe_query(c, fmt "{path:s} | {q:s}")
+  path_remove(path)
+  if fr == 0; return fmt "error: {c.err:s}"; end
+  floe_csv(c, fr)
+
+io same (got: bytes, want: bytes) -> i64
+  if str_eq(got, want); return 1; end
+  println "got:\n{got:s}\nwant:\n{want:s}"
+  0
+
+# Does this input end in an error that mentions `what`?
+io refuses (text: bytes, what) -> i64
+  r = ask(text, fmt "head 1")
+  if r.len < 7 || str_eq(bytes_ptr(r), 6, "error:", 6) == 0; return same(r, fmt "an error"); end
+  if mem_find(bytes_ptr(r), r.len, what, str_len(what)) >= 0; return 1; end
+  same(r, fmt "another error")
+
+# Save the result of a query in a format, read that back, and compare.
+io survives (text: bytes, q: bytes, ext: bytes) -> i64
+  c = floe_new(2)
+  path = temp(text, fmt ".txt")
+  fr = floe_query(c, fmt "{path:s} | {q:s}")
+  path_remove(path)
+  if fr == 0
+    println "{c.err:s}"
+    return 0
+  end
+  want = floe_csv(c, fr)
+  out = fmt "{path:s}{ext:s}"
+  if floe_save(c, fr, out) == 0
+    println "{c.err:s}"
+    return 0
+  end
+  back = floe_query(c, out)
+  path_remove(out)
+  if back == 0
+    println "{c.err:s}"
+    return 0
+  end
+  same(floe_csv(c, back), want)
+
+test floats_print_the_shortest_text_that_reads_back
+  assert_eq(same(ask(fmt "a\n0.1\n1e300\n2.5\n", fmt "select f = float(a) * 3, g = float(str(a))"), fmt "f,g\n0.30000000000000004,0.1\n3e+300,1e+300\n7.5,2.5\n"), 1)
+  assert_eq(same(ask(fmt "a\n1\n", fmt "select n = float(\"nan\"), z = float(a) / 0, r = sqrt(a * 2)"), fmt "n,z,r\nNaN,,1.4142135623730951\n"), 1)
+end
+
+test sums_of_floats_do_not_lose_small_terms
+  assert_eq(same(ask(fmt "a\n1e16\n1\n-1e16\n1\n", fmt "agg s = sum(float(a)), m = mean(float(a))"), fmt "s,m\n2.0,0.5\n"), 1)
+end
+
+test dates_and_times
+  t = fmt "d\n2024-02-28\n2023-12-31T23:30:00-01:00\n2024-02-30\n"
+  assert_eq(same(ask(t, fmt "select a = date(d) + 2, u = utc(d), l = date(d) >= \"2024-01-01\""), fmt "a,u,l\n2024-03-01,2024-02-28T00:00:00Z,true\n2024-01-02,2024-01-01T00:30:00Z,false\n,,\n"), 1)
+  assert_eq(same(ask(t, fmt "head 1 | select n = date(d) - date(\"2024-01-01\"), y = year(date(d)), t = timestamp(\"2024-01-01 10:20:30.25\", 3)"), fmt "n,y,t\n58,2024,2024-01-01T10:20:30.250\n"), 1)
+end
+
+test geometry_functions
+  t = fmt "w\n\"POLYGON ((0 0, 4 0, 4 3, 0 3, 0 0), (1 1, 2 1, 2 2, 1 2, 1 1))\"\n\"LINESTRING (0 0, 3 4)\"\nPOINT EMPTY\nnonsense\n"
+  assert_eq(same(ask(t, fmt "select t = geom_type(geom(w)), a = area(geom(w)), l = length(geom(w)), n = n_points(geom(w))"), fmt "t,a,l,n\nPOLYGON,11.0,0.0,10\nLINESTRING,0.0,5.0,2\nPOINT,0.0,0.0,0\n,,,\n"), 1)
+  p = fmt "x,y\n0.5,0.5\n1.5,1.5\n1,1.5\n4,3\n9,9\n"
+  g = fmt "geom(\"POLYGON ((0 0, 4 0, 4 3, 0 3, 0 0), (1 1, 2 1, 2 2, 1 2, 1 1))\")"
+  # In the hole, on the edge of the hole, on a corner, outside.
+  assert_eq(same(ask(p, fmt "select w = within(point(x, y), {g:s}), i = intersects({g:s}, point(x, y))"), fmt "w,i\ntrue,true\nfalse,false\nfalse,true\nfalse,true\nfalse,false\n"), 1)
+end
+
+test distances_on_the_globe
+  # A degree along the equator, and across the date line.
+  assert_eq(same(ask(fmt "a,b\n0,1\n179.5,-179.5\n", fmt "select d = round(distance_m(point(a, 0), point(b, 0))), n = near(point(a, 0), point(b, 0), 111200)"), fmt "d,n\n111195,true\n111195,true\n"), 1)
+  assert_eq(same(ask(fmt "x\n-9.14\n", fmt "select h = geohash(point(x, 38.72), 6)"), fmt "h\neycs20\n"), 1)
+end
+
+test a_spatial_join_finds_the_area_around_each_point
+  c = floe_new(2)
+  areas = temp(fmt "name,w\nleft,\"POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))\"\nright,\"POLYGON ((2 0, 4 0, 4 2, 2 2, 2 0))\"\n", fmt ".csv")
+  pts = temp(fmt "id,x,y\n1,1,1\n2,3,1\n3,9,9\n4,2,1\n", fmt ".csv")
+  q = fmt "{pts:s} | join left ({areas:s} | select name, g = geom(w)) on intersects(point(x, y), g) | select id, name"
+  fr = floe_query(c, q)
+  assert_eq(fr != 0, 1)
+  assert_eq(same(floe_csv(c, fr), fmt "id,name\n1,left\n2,right\n3,\n4,left\n4,right\n"), 1)
+  path_remove(areas)
+  path_remove(pts)
+end
+
+test every_type_survives_every_format
+  t = fmt "i,d,s,b,x\n1,1.25,Pôrto,true,0.5\n,,,,\n-7,-0.01,\"a \"\"b\"\"\n\",false,-3\n"
+  q = fmt "with f = float(x) / 3, day = date(\"2024-02-29\") + i, t = timestamp(\"1969-07-20T20:17:40.5\", 3), u = utc(\"2024-01-01\"), g = point(x, d), none = null"
+  assert_eq(survives(t, q, fmt ".parquet"), 1)
+  assert_eq(survives(t, q, fmt ".arrow"), 1)
+  assert_eq(survives(t, q, fmt ".arrows"), 1)
+  # An empty frame keeps its columns.
+  assert_eq(survives(t, fmt "{q:s} | filter i > 99", fmt ".parquet"), 1)
+  assert_eq(survives(t, fmt "{q:s} | filter i > 99", fmt ".arrow"), 1)
+end
+
+test geojson_in_and_out
+  t = fmt "{{\"type\":\"FeatureCollection\",\"features\":[{{\"type\":\"Feature\",\"id\":7,\"properties\":{{\"a\":1,\"s\":\"x\\u00e9\\n\"}},\"geometry\":{{\"coordinates\":[1,2.5,9],\"type\":\"Point\"}}}},{{\"type\":\"Feature\",\"properties\":{{\"b\":[1,2],\"a\":0.5}},\"geometry\":null}}]}}"
+  assert_eq(same(ask(t, fmt "head 5"), fmt "id,a,s,b,geometry\n7,1.0,\"xé\n\",,\"POINT (1 2.5)\"\n,0.5,,\"[1,2]\",\n"), 1)
+  assert_eq(survives(t, fmt "select a, s, geometry", fmt ".geojson"), 1)
+  assert_eq(survives(t, fmt "select a, s, geometry", fmt ".geojsonl"), 1)
+  assert_eq(refuses(fmt "{{\"type\":\"Feature\",\"properties\":{{}},\"geometry\":{{\"type\":\"Point\",\"coordinates\":[1]}}}}", "feature 1 has an invalid geometry"), 1)
+end
+
+test coordinate_systems_are_kept_and_compared
+  c = floe_new(1)
+  path = temp(fmt "{{\"type\":\"FeatureCollection\",\"crs\":{{\"type\":\"name\",\"properties\":{{\"name\":\"urn:ogc:def:crs:EPSG::31983\"}}}},\"features\":[{{\"type\":\"Feature\",\"properties\":{{}},\"geometry\":{{\"type\":\"Point\",\"coordinates\":[1,2]}}}}]}}", fmt ".geojson")
+  fr = floe_query(c, path)
+  assert_eq(same(fr.cols[0].crs, fmt "EPSG:31983"), 1)
+  out = fmt "{path:s}.arrow"
+  assert_eq(floe_save(c, fr, out), 1)
+  back = floe_query(c, out)
+  assert_eq(same(back.cols[0].crs, fmt "EPSG:31983"), 1)
+  # Metres on the globe need longitudes and latitudes.
+  assert_eq(floe_query(c, fmt "{out:s} | select a = area_m2(geometry)"), 0)
+  path_remove(path)
+  path_remove(out)
+end
+
+test row_groups_that_cannot_match_are_skipped
+  b = bytes_new(1 << 22)
+  bytes_push(b, "i\n")
+  for i in 0..600000; bytes_push(b, fmt "{i}\n"); end
+  c = floe_new(4)
+  path = temp(b, fmt ".csv")
+  fr = floe_query(c, path)
+  out = fmt "{path:s}.parquet"
+  assert_eq(floe_save(c, fr, out), 1)
+  got = floe_query(c, fmt "{out:s} | filter i >= 599998 or i == 3 | agg s = sum(i)")
+  assert_eq(floe_int(got, 0, 0), 599998 + 599999 + 3)
+  assert_eq(c.stats[1], 3)
+  assert_eq(c.stats[2], 2)
+  path_remove(path)
+  path_remove(out)
+end
+
+test bounds_are_compared_with_every_digit_of_a_constant
+  c = floe_new(1)
+  path = temp(fmt "a\n0.1\n0.1\n", fmt ".csv")
+  out = fmt "{path:s}.parquet"
+  assert_eq(floe_save(c, floe_query(c, fmt "{path:s} | select f = float(a) / 3"), out), 1)
+  assert_eq(floe_query(c, fmt "{out:s} | filter f == 0.03333333333333333").n, 2)
+  assert_eq(floe_query(c, fmt "{out:s} | filter f <= 0.03333333333333333").n, 2)
+  path_remove(path)
+  path_remove(out)
+end
+
+test damaged_files_are_errors
+  assert_eq(refuses(fmt "PAR1 but nothing else", "ends early"), 1)
+  assert_eq(refuses(fmt "ARROW1\0\0and then garbage follows here", "ends early"), 1)
+end

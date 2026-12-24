@@ -1,0 +1,320 @@
+# floe
+
+A small columnar dataframe engine written entirely in [UltraLang](https://github.com/leostera/ultralang):
+a pocket-sized Polars. It is a lazy, multithreaded, streaming query engine for CSV, Parquet, Arrow and
+GeoJSON files that knows about geometry, usable as a command and as a library. No dependencies: codecs,
+file formats and geometry are all in here, in a static binary of about 730 KB that starts in under a millisecond.
+
+```console
+$ floe 'trips.csv | filter fare > 50 | group city agg n = count(), avg = mean(fare) | sort avg desc | head 3'
+city              n        avg
+str             int     dec(6)
+───────────  ──────  ─────────
+NYC          321807  75.038942
+Seattle      321426  75.012684
+Los Angeles  322303  75.006462
+[3 rows x 3 columns]
+```
+
+```console
+$ floe 'stops.csv | join left areas.geojson on within(point(lon, lat), geometry) | select stop, area'
+stop      area    
+str       str     
+────────  ──────  
+Rossio    centre  
+Belém     west    
+Oriente   null    
+Cacilhas  null    
+[4 rows x 2 columns]
+```
+
+## Build
+
+Linux x86-64. floe needs a few machine instructions that Ultra does not offer, such as floating-point
+arithmetic, so it comes with a [small compiler patch](toolchain/README.md). `make` first bootstraps a
+pinned and patched compiler into `.toolchain/` (it needs `curl` and `git`, checks the seed's SHA-256
+and that the bootstrap reaches a fixed point).
+
+```console
+$ make            # toolchain + ./floe
+$ make test       # unit tests, protocol model, 300 fuzz cases
+$ make formats    # files and geometry against Arrow, Polars, DuckDB and GEOS (needs uv)
+$ make fuzz       # 20,000 fuzz cases
+```
+
+## The language
+
+A query is a source and a pipeline of verbs.
+
+| verb | |
+|---|---|
+| `filter EXPR` | keep rows where it is true (not null) |
+| `with NAME = EXPR, ...` | add or replace columns; later ones see earlier ones |
+| `select COL, NAME = EXPR, ...` | keep only these |
+| `drop COL, ...` / `rename NEW = OLD, ...` | |
+| `group KEY, ... agg NAME = AGG, ...` | keys may be computed: `group m = month(date) agg ...` |
+| `agg NAME = AGG, ...` | aggregate everything into one row |
+| `distinct [COL, ...]` | |
+| `sort COL [desc], ...` | stable; nulls last either way |
+| `head N` / `tail N` | |
+| `join [left\|semi\|anti] SRC on L [== R], ...` | `SRC` can be `(file \| verb ...)` |
+| `join ... SRC on within(L, R)` | spatial join; also `contains`, `intersects` and `near(L, R, metres)` |
+
+- **Sources**: a path (quoted if it has spaces), `-` for stdin, `@name` for a frame registered through the library.
+- **Operators**: `+ - * / %`, `== != < <= > >=`, `and or not`, `is null`, `is not null`, `in (a, b)`.
+- **Functions**: `abs round floor ceil sqrt int dec float str len lower upper trim contains starts_with
+  ends_with slice coalesce if date timestamp utc year month day hour`, and [those for geometry](#geometry).
+- **Aggregates**: `count sum mean min max first last n_unique median`, and arithmetic over them:
+  `sum(tip) / sum(fare)`.
+
+Output is a table, `--csv`, `--json` (JSON lines), `--arrow` (a stream, for pipes) or `-o FILE`, where the
+name decides the format. `--explain` prints the optimized plan. See `floe --help` for the rest.
+
+```console
+$ floe --explain 'trips.csv | join zones.csv on city | with t = fare + tip | filter rate > 1 and fare > 50 | group zone agg s = sum(t)'
+scan trips.csv  [3 of 7 columns: city str, fare dec(2), tip dec(2)]
+filter fare > 50
+join inner on city
+    scan zones.csv  [3 of 3 columns: city str, zone str, rate dec(1)]
+    filter rate > 1
+with t = fare + tip
+group zone agg s = sum(t)
+```
+
+## Files
+
+What a file is follows from its content, not its name, also on standard input.
+
+| | read | write |
+|---|---|---|
+| CSV | any separator | `-o x.csv` |
+| Parquet | all encodings; Snappy, gzip, LZ4 and Zstandard; pages v1 and v2 | `-o x.parquet`: Snappy, dictionaries, bounds per row group |
+| Arrow | files (Feather 2) and streams; LZ4 and Zstandard; dictionaries, views | `-o x.arrow`, `-o x.arrows` or `--arrow` |
+| GeoJSON | a collection, or a feature per line | `-o x.geojson`, `-o x.geojsonl` |
+| JSON lines | | `-o x.json` |
+
+- Of Parquet and Arrow only the columns that a query uses are read. In Parquet, row groups whose bounds rule
+  out a match with a filter right after the source are skipped, for geometry as well; `--time` says how many were read.
+- Fields of structs become columns `a.b`. Lists, maps and unions are left out, and a note says so.
+- Types that floe does not have are read as the nearest one: durations as seconds, times of day and UUIDs as
+  text, enums and dictionaries as their values. Decimals keep 9 digits after the point. A column of integers that need more than 63 bits becomes text.
+- GeoJSON is read whole, by one thread. Nested properties become JSON text.
+- Written Parquet and Arrow store decimals as decimals, times in milli-, micro- or nanoseconds, and geometry as WKB
+  marked the way GeoParquet 1.1 and GeoArrow ask for.
+
+## Types
+
+| type | from | notes |
+|---|---|---|
+| `int`, `dec(n)` | numbers in CSV | exact, up to 9 decimals |
+| `float` | Parquet, Arrow, `float(x)` | IEEE double; mixed with exact numbers the result is a float |
+| `str`, `bool` | | text is UTF-8 |
+| `date` | Parquet, Arrow, `date(x)` | `date - date` is days, `date + 30` a date |
+| `time` | Parquet, Arrow, `timestamp(x[, digits])` | no time zone |
+| `utc` | Parquet, Arrow, `utc(x[, digits])` | an instant; `utc("2024-05-01T10:00:00+02:00")` is 08:00 |
+| `geom` | GeoParquet, GeoArrow, GeoJSON, `geom(text)`, `point(x, y)` | two-dimensional |
+
+A text constant next to a date, time or geometry is read as one: `filter day >= "2024-06-01"`.
+
+## Geometry
+
+Points, lines, polygons, their multi-versions and collections. `geom()` reads WKT, WKB and hexadecimal WKB.
+
+| | |
+|---|---|
+| `x y xmin ymin xmax ymax geom_type n_points centroid` | |
+| `within contains intersects` | exact, see below; `contains(a, b)` is `within(b, a)` |
+| `area length distance` | in the units of the coordinates |
+| `area_m2 length_m distance_m near(a, b, metres)` | on the globe, from longitude and latitude |
+| `geohash(point, n)` | null for other shapes; use `centroid` |
+
+```console
+$ floe 'stops.parquet | join (stops.csv | select other = stop, p = point(lon, lat)) on near(at, p, 7000)
+        | filter stop < other | select stop, other, m = round(distance_m(at, p))'
+stop      other        m  
+str       str        int  
+────────  ────────  ────  
+Belém     Rossio    6922  
+Belém     Cacilhas  5982  
+Oriente   Rossio    6960  
+Cacilhas  Rossio    2977  
+[4 rows x 3 columns]
+```
+
+- **Yes and no are exact.** Predicates come down to which side of a line a point is on, which is decided
+  without rounding error. Two areas that share a border never both contain, or both miss, a point on it by accident: it
+  `intersects` both and is `within` neither.
+- **Metres are on a sphere** of radius 6,371,008.8 m, which is up to about 0.5% off the real Earth. Edges are
+  taken as straight on the map. Coordinates
+  beyond 180 and 90 degrees, or in a system known to be another one, are an error; small numbers in an unknown
+  system cannot be told from degrees.
+- **Coordinate systems** are carried along from file to file and compared: joining EPSG:3857 with longitudes is an
+  error. floe does not convert between them. GeoParquet stores them as PROJJSON, so a system known only by its
+  code, as from GeoJSON, is lost there, with a note; Arrow keeps it.
+- Z and M are dropped with a note. Collections are compared member by member, so an area covered only by two
+  members together does not count as within the collection.
+- `length` of an area is 0, as in PostGIS.
+
+## As a library
+
+```
+use floe
+
+io main ()
+  fl = floe_new(0)                       # 0 = one thread per CPU
+  df = floe_query(fl, fmt "trips.csv | group city agg n = count()")
+  if df == 0; println "{fl.err:s}"; exit(1); end
+  for row in 0..df.n
+    println "{floe_text(fl, df, row, 0):s} {floe_int(df, row, 1)}"
+  end
+```
+
+`floe_register(fl, name, df)` makes a result available to later queries as `@name`, and
+`floe_save(fl, df, path)` writes it in the format the name asks for.
+[examples/top_cities.ultra](examples/top_cities.ultra) is a complete program.
+
+## Semantics worth knowing
+
+- **Numbers are exact unless you ask for floats.** `1.10` is a `dec(2)`, stored as the integer 110, and
+  `0.1 + 0.2` is `0.3`. A column has one scale, up to 9 decimals; longer ones are rounded and a note
+  says so. `/`, `mean` and `median` give at least 6 decimals. Columns that are floats in the file stay floats.
+- **Floats** print as the shortest text that reads back the same. NaN equals itself and sorts after everything else.
+  Sums carry their rounding error along, so they are as good as twice the precision.
+- **Nothing overflows silently.** Values reach ±4.6·10¹⁸ at the column's scale; beyond that the query
+  fails and names the expression. Overflow in a branch that `if`, `coalesce`, `and` or `or` does not
+  take is not an error. Integers of 19 digits or more stay text, so ids are never mangled.
+- **Types come from the data, all of it.** They are guessed from the first 256 KB and checked on
+  every row read; if row 40 million disagrees, the type is widened and the scan restarts. The one
+  exception is `head` straight after a scan, which stops early and only knows the rows it read.
+- `00501` is text, not 501. Empty fields are null; quoted empty fields are empty text. Rows with
+  missing fields get nulls and extra fields are ignored. Dates in CSV are text until `date()` makes them dates;
+  `year(x)` and the like take both.
+- `null == null` is null, as in SQL. Division by zero is null. Rounding is half away from zero; `%`
+  takes the divisor's sign.
+- **Results do not depend on the thread count.** Groups come out in order of first appearance and
+  every sort is stable. The one exception is the last digit of a sum of floats, which may in rare cases differ.
+
+## How it works
+
+```
+query text ─ parse ─ bind types ─ push filters down ─ prune columns ─ stages
+                                                                        │
+  file ─► parse or decode ─► filter ─► compute ─► probe joins ─► sink ──┤ one per worker
+                      1,024-row batches in registers                    │
+                                             merge in parallel ─► frame ┘
+```
+
+| module | |
+|---|---|
+| `csv` | Workers take turns reading 256 KB blocks, cut at record boundaries by quote parity, and parse them in parallel. Memory does not grow with the file. |
+| `cols` | Columnar files, a few row groups at a time: fetch, decode pages in parallel, run the query over the result. |
+| `parquet`, `thrift`, `prune` | Pages and encodings, metadata, and which row groups can be skipped. |
+| `arrow` | Arrow IPC and just enough FlatBuffers. |
+| `convert` | From the types in the file to floe's. |
+| `codec`, `zstd` | Snappy (both ways), LZ4, DEFLATE and Zstandard decoders. |
+| `write`, `geojson`, `out` | The writers; Parquet and Arrow are encoded in parallel by group and column. |
+| `geo`, `shape`, `spatial` | WKB, WKT and GeoJSON; exact predicates and measures; the R-tree and the spatial join. |
+| `num`, `flt`, `when` | Decimals with 128-bit multiply and divide; floats, their text and trigonometry; the calendar. |
+| `plan` | Schema binding and the optimizer. |
+| `vec`, `stage` | Expressions compiled to a register program over column batches. |
+| `group` | Hash tables per worker, closed early when they do not reduce the data, then a merge partitioned by hash. |
+| `sort` | Runs sorted per worker, merged with merge-path splitting. `sort \| head K` is a streaming top-K. |
+| `join` | The right side is built once; the left side streams through it. |
+| `pool`, `exec` | Threads, stages, restarts, order-preserving output. |
+
+Every cell is an `i64`: a number, the bits of a double, a day, or for text and geometry a 48-bit address and
+a 16-bit length, pointing into the read buffer until something has to keep them.
+
+## Testing
+
+- `tests/fuzz.py` generates random CSVs and pipelines and compares floe byte for byte with a naive
+  reference interpreter in Python, with block sizes down to one byte and 1 to 12 threads. The last
+  full run, 19,647 cases, had no mismatches.
+- `tests/format_fuzz.py` writes random tables with PyArrow, Polars and DuckDB in random encodings, codecs and page
+  layouts and compares what floe reads; then the other way round, with floe writing and the others reading.
+  Filters on Parquet, where row groups are skipped, are compared with the same filters on Arrow, where none are.
+- `tests/geo_fuzz.py` compares predicates, measures and spatial joins with GEOS on shapes that like to touch,
+  overlap and degenerate. Where the two disagree, exact rational arithmetic decides; so far always for floe.
+- About 15,000 files with random damage gave an error or a result, never a crash. That is a test of robustness, not a
+  security audit: do not feed floe hostile files where that matters.
+- `tests/*.ultra` are unit and end-to-end tests.
+- `models/pool.ultra` is a model of the thread pool's hand-off protocol, checked over every
+  interleaving with `ultra check`. It checks the design, not the compiled code.
+
+## Benchmarks
+
+CSV, 5 million rows, 232 MB:
+
+| query | floe | DuckDB | Polars |
+|---|---:|---:|---:|
+| count | 67 ms, 15 MB | 382 ms, 307 MB | 23 ms, 288 MB |
+| sum + mean | 151 ms, 18 MB | 436 ms, 339 MB | 137 ms, 336 MB |
+| filter, 8 groups | 201 ms, 19 MB | 516 ms, 310 MB | 194 ms, 428 MB |
+| 1M groups, top 10 | 735 ms, 636 MB | 633 ms, 616 MB | 248 ms, 457 MB |
+| distinct users per city | 580 ms, 834 MB | 615 ms, 572 MB | 226 ms, 489 MB |
+| median per city | 431 ms, 232 MB | 511 ms, 380 MB | 306 ms, 548 MB |
+| join, group | 231 ms, 17 MB | 472 ms, 374 MB | 174 ms, 404 MB |
+| top 10 | 172 ms, 17 MB | 685 ms, 370 MB | 255 ms, 503 MB |
+| full sort | 737 ms, 384 MB | 647 ms, 519 MB | 497 ms, 674 MB |
+
+The same rows as Parquet, written by DuckDB, 73 MB:
+
+| query | floe | DuckDB | Polars |
+|---|---:|---:|---:|
+| count | 9 ms, 2 MB | 36 ms, 72 MB | 6 ms, 71 MB |
+| sum + mean | 58 ms, 56 MB | 49 ms, 105 MB | 31 ms, 151 MB |
+| filter, 8 groups | 117 ms, 80 MB | 58 ms, 135 MB | 51 ms, 186 MB |
+| 1M groups, top 10 | 741 ms, 707 MB | 220 ms, 414 MB | 186 ms, 331 MB |
+| distinct users per city | 619 ms, 876 MB | 197 ms, 350 MB | 164 ms, 363 MB |
+| median per city | 362 ms, 254 MB | 87 ms, 152 MB | 268 ms, 583 MB |
+| join, group | 155 ms, 56 MB | 71 ms, 118 MB | 99 ms, 323 MB |
+| top 10 | 168 ms, 131 MB | 72 ms, 162 MB | 72 ms, 306 MB |
+| full sort | 770 ms, 432 MB | 230 ms, 305 MB | 449 ms, 471 MB |
+
+Two million points in Parquet, joined to 2,500 polygons of 64 corners in GeoJSON, counted per polygon:
+
+| floe | floe, 1 thread | GeoPandas 1.2.1 |
+|---:|---:|---:|
+| 425 ms, 90 MB | 1,820 ms, 77 MB | 2,839 ms |
+
+i7-9750H (6 cores, 12 threads), files in the page cache, DuckDB 2.0.1, Polars 2.2.0, best of 5 fresh processes.
+All engines return the same rows. The Python engines' times leave out interpreter start-up and imports, but
+their memory includes them.
+
+- On CSV, queries that stream (scans, filters, joins to a small table, top-K) are roughly level with Polars,
+  apart from a bare `count`, ahead of DuckDB, and need under 20 MB, however large the file.
+- On Parquet floe is the slowest of the three in nearly every query: about level to 2.5 times slower than DuckDB when streaming,
+  3 to 4 times when grouping or sorting. Eight bytes for every cell is simple, but it is a lot of memory to move.
+- High-cardinality grouping is the weak spot everywhere, and hungrier than both.
+- This is one machine and one data set.
+
+The header of [bench/run.py](bench/run.py) says how to reproduce this.
+
+## Limits
+
+- One file per source: no globs, no partitioned datasets, no object storage. No Brotli, no encrypted Parquet.
+- No lists or maps, no conversion between coordinate systems, no buffers, unions or intersections of shapes, and of
+  GeoArrow's own layouts only points.
+- Everything after a `sort`, `group` or the right side of a `join` lives in memory. Nothing spills to
+  disk, and memory is not returned before exit, so a long-lived process should not run queries forever.
+- No regular expressions, window functions, pivots or standard deviation.
+- `len`, `slice`, `lower` and `upper` work on bytes and ASCII letters.
+- Built and tested on Linux x86-64 only.
+
+## About UltraLang
+
+Ultra is young and moves fast, which is why the compiler commit is pinned. It already ships `ultracsv` and
+`ultrasql` among its examples; floe shares no code with them. Its
+repository had no license file at the pinned commit, so check with its author before
+redistributing anything built with it.
+
+Things that cost time while writing floe, all at that commit:
+
+- There are no hardware floats, no high half of a product, no bit counting and no positioned reads.
+  floe adds them; see [toolchain/README.md](toolchain/README.md).
+- A slice such as `name[..n]` passed to a `bytes` parameter silently arrives empty; copy it first.
+  A string literal passed there is worse: it is read as if it were the header of a `bytes`. It needs `fmt "..."`.
+- `else x.field = v` on one line does not compile, and says "undefined identifier".
+- `fd_open` for writing neither creates nor empties the file.
+- `sleep_us` is documented but does not compile, and there is no futex, so idle threads wait on an empty poll.
+- `mem_find` with a two-byte needle ran about 40 times slower than the one-byte `mem_find_u8`.

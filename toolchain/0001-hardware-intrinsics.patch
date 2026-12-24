@@ -1,0 +1,310 @@
+diff --git a/lib/binfmt/x86_64.ultra b/lib/binfmt/x86_64.ultra
+index 5685ce4..eb30053 100644
+--- a/lib/binfmt/x86_64.ultra
++++ b/lib/binfmt/x86_64.ultra
+@@ -592,6 +592,13 @@ io x64_div_r (code:bytes, divisor)
+   __x64_modrm code 3 6 divisor
+   return 0
+ 
++# `mul src` (unsigned RAX * src -> RDX:RAX)
++io x64_mul_r (code:bytes, src)
++  __x64_rex code 1 0 0 ((src >> 3) & 1)
++  bytes_push_u8 code 0xF7
++  __x64_modrm code 3 4 src
++  return 0
++
+ # `and dst, src`
+ io x64_and_rr (code:bytes, dst, src)
+   __x64_alu_rr code 0x21 dst src
+@@ -969,6 +976,48 @@ io x64_bsf (code:bytes, dst_r, src_r)
+   __x64_modrm code 3 dst_r src_r
+   return 0
+ 
++io x64_bsr (code:bytes, dst_r, src_r)
++  __x64_rex code 1 ((dst_r >> 3) & 1) 0 ((src_r >> 3) & 1)
++  bytes_push_u8 code 0x0F
++  bytes_push_u8 code 0xBD
++  __x64_modrm code 3 dst_r src_r
++  return 0
++
++# `movq xmm, r64`
++io x64_movq_xmm_r64 (code:bytes, dst_x, src_r)
++  bytes_push_u8 code 0x66
++  __x64_rex code 1 ((dst_x >> 3) & 1) 0 ((src_r >> 3) & 1)
++  bytes_push_u8 code 0x0F
++  bytes_push_u8 code 0x6E
++  __x64_modrm code 3 dst_x src_r
++  return 0
++
++# Scalar SSE2 on xmm0..xmm7: `prefix 0F op /r` with prefix F2 (sd), F3 (ss) or 66.
++io x64_sse_scalar (code:bytes, prefix, op, dst_x, src_x)
++  bytes_push_u8 code prefix
++  bytes_push_u8 code 0x0F
++  bytes_push_u8 code op
++  __x64_modrm code 3 dst_x src_x
++  return 0
++
++# `cvtsi2sd xmm, r64`
++io x64_cvtsi2sd (code:bytes, dst_x, src_r)
++  bytes_push_u8 code 0xF2
++  __x64_rex code 1 ((dst_x >> 3) & 1) 0 ((src_r >> 3) & 1)
++  bytes_push_u8 code 0x0F
++  bytes_push_u8 code 0x2A
++  __x64_modrm code 3 dst_x src_r
++  return 0
++
++# `cvttsd2si r64, xmm` (truncates; out of range or NaN gives i64 min)
++io x64_cvttsd2si (code:bytes, dst_r, src_x)
++  bytes_push_u8 code 0xF2
++  __x64_rex code 1 ((dst_r >> 3) & 1) 0 ((src_x >> 3) & 1)
++  bytes_push_u8 code 0x0F
++  bytes_push_u8 code 0x2C
++  __x64_modrm code 3 dst_r src_x
++  return 0
++
+ # Standard System V AMD64 frame prologue:
+ # `push rbp; mov rbp, rsp; [sub rsp, align16(frame_size)]`
+ # Returns the 16-byte aligned local frame allocation size.
+diff --git a/lib/compiler/ir.ultra b/lib/compiler/ir.ultra
+index 852724b..5e7d53a 100644
+--- a/lib/compiler/ir.ultra
++++ b/lib/compiler/ir.ultra
+@@ -2691,6 +2691,28 @@ io __u_apply_postfix (c:__UComp, cur_s, cur_k, cur_sid, end_pos, require_adj)
+   c.last_str_id = cur_sid
+   return cur_s
+ 
++# Hardware scalar intrinsics, ids 210..224. The f* family works on IEEE-754
++# binary64 values carried as their i64 bit pattern; comparisons yield 0|1 and
++# are 0 when either side is NaN. `umulh` is the high half of the unsigned
++# 128-bit product; `clz` and `ctz` of 0 are 64.
++io __u_hw_builtin (c:__UComp, idx)
++  if (__u_tok_eq c idx "fadd" 4) != 0; return (2 << 8) | 210; end
++  if (__u_tok_eq c idx "fsub" 4) != 0; return (2 << 8) | 211; end
++  if (__u_tok_eq c idx "fmul" 4) != 0; return (2 << 8) | 212; end
++  if (__u_tok_eq c idx "fdiv" 4) != 0; return (2 << 8) | 213; end
++  if (__u_tok_eq c idx "flt" 3) != 0; return (2 << 8) | 214; end
++  if (__u_tok_eq c idx "fle" 3) != 0; return (2 << 8) | 215; end
++  if (__u_tok_eq c idx "feq" 3) != 0; return (2 << 8) | 216; end
++  if (__u_tok_eq c idx "fsqrt" 5) != 0; return (1 << 8) | 217; end
++  if (__u_tok_eq c idx "i2f" 3) != 0; return (1 << 8) | 218; end
++  if (__u_tok_eq c idx "f2i" 3) != 0; return (1 << 8) | 219; end
++  if (__u_tok_eq c idx "f32to64" 7) != 0; return (1 << 8) | 220; end
++  if (__u_tok_eq c idx "f64to32" 7) != 0; return (1 << 8) | 221; end
++  if (__u_tok_eq c idx "umulh" 5) != 0; return (2 << 8) | 222; end
++  if (__u_tok_eq c idx "clz" 3) != 0; return (1 << 8) | 223; end
++  if (__u_tok_eq c idx "ctz" 3) != 0; return (1 << 8) | 224; end
++  return 0
++
+ # Fixed-arity runtime builtins: returns (arity << 8) | bid, or 0 if not a fixed builtin.
+ io __u_fixed_builtin (c:__UComp, idx)
+   if (__u_tok_eq c idx "file_write_new" 14) != 0; return (5 << 8) | 112; end
+@@ -2733,6 +2755,9 @@ io __u_fixed_builtin (c:__UComp, idx)
+   if (__u_tok_eq c idx "buf_set_i32" 11) != 0; return (3 << 8) | 42; end
+   if (__u_tok_eq c idx "buf_set_i64" 11) != 0; return (3 << 8) | 43; end
+   if (__u_tok_eq c idx "io_read" 7) != 0; return (3 << 8) | 46; end
++  if (__u_tok_eq c idx "io_pread" 8) != 0; return (4 << 8) | 225; end
++  hb = __u_hw_builtin c idx
++  if hb != 0; return hb; end
+   if (__u_tok_eq c idx "io_read_all" 11) != 0; return (1 << 8) | 47; end
+   if (__u_tok_eq c idx "arg_count" 9) != 0; return 51; end
+   if (__u_tok_eq c idx "arg_ptr" 7) != 0; return (1 << 8) | 52; end
+diff --git a/lib/compiler/targets.ultra b/lib/compiler/targets.ultra
+index d5da9fe..90c2424 100644
+--- a/lib/compiler/targets.ultra
++++ b/lib/compiler/targets.ultra
+@@ -44,7 +44,26 @@ io native_target_suffix (id)
+   return out
+ end
+ 
++# The hardware intrinsics exist for linux-x86_64, and all but io_pread for
++# windows-x86_64. Anywhere else, refuse: the fallback would be silent zeros.
++io native_target_supports (u:UltraEnv, id)
++  if id == 4; return 1; end
++  cv:vec = u.code
++  pc = 0
++  while pc + 3 < (vec_len cv)
++    if cv[pc] == 45
++      bid = cv[pc + 2]
++      if bid == 225 || (bid >= 210 && bid <= 224 && id != 6); return 0; end
++    end
++    pc += 4
++  end
++  return 1
++
+ io native_target_emit (u:UltraEnv, id)
++  if (native_target_supports u id) == 0
++    io_write_err "error: this program uses intrinsics (fadd.., umulh, clz, ctz, io_pread) that this target lacks\n"
++    return 0
++  end
+   if id == 0; return ultra_emit_native_arm64_os u 0; end
+   if id == 1; return ultra_emit_macos_x86_64 u; end
+   if id == 2
+diff --git a/lib/compiler/x86_64.ultra b/lib/compiler/x86_64.ultra
+index c25a86b..288c46e 100644
+--- a/lib/compiler/x86_64.ultra
++++ b/lib/compiler/x86_64.ultra
+@@ -7765,6 +7765,73 @@ io __nx_emit_builtin (nx:__UX64, bid, argc, need_res_flags, arg_slots:i64[], cac
+     x64_mov_ri32 code (X64_RAX) (-1)
+     return 0
+   end
++  if bid >= 210 && bid <= 224
++    # Hardware scalar intrinsics: only RAX, RCX, RDX and xmm0, xmm1 are touched.
++    ra = __nx_load_op_ro nx arg_slots[0] (X64_RDX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
++    if bid <= 216 || bid == 222
++      rb = __nx_load_op_ro nx arg_slots[1] (X64_RCX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
++    end
++    if bid == 222
++      if rb == (X64_RAX)
++        x64_mul_r code ra
++      else
++        __nx_mov_rr code (X64_RAX) ra
++        x64_mul_r code rb
++      end
++      x64_mov_rr code (X64_RAX) (X64_RDX)
++      return 0
++    end
++    if bid == 223
++      # bsr leaves its target alone when the source is 0: 63 - (-1) = 64.
++      x64_mov_ri32 code (X64_RCX) (-1)
++      x64_bsr code (X64_RDX) ra
++      x64_cmovcc code (X64_CC_E) (X64_RDX) (X64_RCX)
++      x64_mov_ri32 code (X64_RAX) 63
++      x64_sub_rr code (X64_RAX) (X64_RDX)
++      return 0
++    end
++    if bid == 224
++      x64_mov_ri32 code (X64_RCX) 64
++      x64_bsf code (X64_RAX) ra
++      x64_cmovcc code (X64_CC_E) (X64_RAX) (X64_RCX)
++      return 0
++    end
++    if bid == 218
++      x64_pxor_xmm code 0 0
++      x64_cvtsi2sd code 0 ra
++      x64_movq_r64_xmm code (X64_RAX) 0
++      return 0
++    end
++    x64_movq_xmm_r64 code 0 ra
++    if bid <= 216; x64_movq_xmm_r64 code 1 rb; end
++    if bid == 210; x64_sse_scalar code 0xF2 0x58 0 1; end
++    if bid == 211; x64_sse_scalar code 0xF2 0x5C 0 1; end
++    if bid == 212; x64_sse_scalar code 0xF2 0x59 0 1; end
++    if bid == 213; x64_sse_scalar code 0xF2 0x5E 0 1; end
++    if bid >= 214 && bid <= 216
++      # cmpsd xmm0, xmm1, {lt=1, le=2, eq=0} leaves all ones or zeros.
++      x64_sse_scalar code 0xF2 0xC2 0 1
++      bytes_push_u8 code (if bid == 214 then 1 elif bid == 215 then 2 else 0 end)
++      x64_movq_r64_xmm code (X64_RAX) 0
++      x64_and_ri32 code (X64_RAX) 1
++      return 0
++    end
++    if bid == 217; x64_sse_scalar code 0xF2 0x51 0 0; end
++    if bid == 219
++      x64_cvttsd2si code (X64_RAX) 0
++      return 0
++    end
++    if bid == 220; x64_sse_scalar code 0xF3 0x5A 0 0; end
++    if bid == 221
++      x64_sse_scalar code 0xF2 0x5A 0 0
++      x64_movq_r64_xmm code (X64_RAX) 0
++      x64_mov_ri32 code (X64_RCX) 0xFFFFFFFF
++      x64_and_rr code (X64_RAX) (X64_RCX)
++      return 0
++    end
++    x64_movq_r64_xmm code (X64_RAX) 0
++    return 0
++  end
+   if bid == 62
+     __nx_load_into nx (X64_RDI) arg_slots[0] cache_slot const_seen const_val const_gen reg_of_slot slot_off
+     if nx.is_windows != 0
+@@ -7810,6 +7877,19 @@ io __nx_emit_builtin (nx:__UX64, bid, argc, need_res_flags, arg_slots:i64[], cac
+   if bid == 45; __nx_emit_call nx (-18); return 0; end
+   if bid == 46; __nx_emit_call nx (-19); return 0; end
+   if bid == 47; __nx_emit_call nx (-47); return 0; end
++  if bid == 225
++    # pread64(fd, p, n, off): bytes read, 0 at the end, -1 on error.
++    x64_mov_rr code (X64_R10) (X64_RCX)
++    lp = bytes_len code
++    x64_mov_ri32 code (X64_RAX) 17
++    x64_syscall code
++    x64_cmp_ri32 code (X64_RAX) (-4)
++    __nx_patch_rel8 code (__nx_jcc_rel8 code (X64_CC_E)) lp
++    x64_mov_ri32 code (X64_RCX) (-1)
++    x64_cmp_ri32 code (X64_RAX) 0
++    x64_cmovcc code (X64_CC_L) (X64_RAX) (X64_RCX)
++    return 0
++  end
+   if bid == 48; __nx_emit_call nx (-26); return 0; end
+   if bid == 49; __nx_emit_call nx (-27); return 0; end
+   if bid == 50; __nx_emit_call nx (-50); return 0; end
+@@ -8025,7 +8105,7 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid)
+         has_mod_or_buf = 1
+       end
+       is_pure_inl = 0
+-      if sbid == 2 || sbid == 3 || sbid == 9 || sbid == 11 || sbid == 12 || sbid == 17 || sbid == 30 || (sbid >= 31 && sbid <= 36) || (sbid >= 200 && sbid <= 203) || (sbid >= 38 && sbid <= 43) || sbid == 51 || (sbid >= 80 && sbid <= 82) || sbid == 87 || sbid == 88 || (sbid >= 92 && sbid <= 94)
++      if sbid == 2 || sbid == 3 || sbid == 9 || sbid == 11 || sbid == 12 || sbid == 17 || sbid == 30 || (sbid >= 31 && sbid <= 36) || (sbid >= 200 && sbid <= 203) || (sbid >= 210 && sbid <= 224) || (sbid >= 38 && sbid <= 43) || sbid == 51 || (sbid >= 80 && sbid <= 82) || sbid == 87 || sbid == 88 || (sbid >= 92 && sbid <= 94)
+         is_pure_inl = 1
+       end
+       if is_pure_inl == 0
+diff --git a/tests/lang/hw_intrinsics.ultra b/tests/lang/hw_intrinsics.ultra
+new file mode 100644
+index 0000000..89e6f79
+--- /dev/null
++++ b/tests/lang/hw_intrinsics.ultra
+@@ -0,0 +1,56 @@
++# Hardware scalar intrinsics (linux-x86_64). Floats are i64 bit patterns.
++#   ultra test tests/lang/hw_intrinsics.ultra
++
++test float_arithmetic
++  one = 0x3FF0000000000000
++  two = 0x4000000000000000
++  assert_eq (fadd one one) two
++  assert_eq (fsub two one) one
++  assert_eq (fmul two two) 0x4010000000000000
++  assert_eq (fdiv one two) 0x3FE0000000000000
++  assert_eq (fsqrt 0x4010000000000000) two
++  # 0.1 + 0.2 is the famous 0.30000000000000004
++  assert_eq (fadd 0x3FB999999999999A 0x3FC999999999999A) 0x3FD3333333333334
++end
++
++test float_comparisons_are_false_for_nan
++  nan = 0x7FF8000000000000
++  one = 0x3FF0000000000000
++  assert_eq (flt one 0x4000000000000000) 1
++  assert_eq (fle one one) 1
++  assert_eq (feq 0 (1 << 63)) 1
++  assert_eq ((flt nan one) + (fle nan nan) + (feq nan nan) + (flt one nan)) 0
++end
++
++test float_conversions
++  assert_eq (i2f -3) 0xC008000000000000
++  assert_eq (f2i 0xC00F333333333333) -3
++  assert_eq (f2i 0x7FF8000000000000) (1 << 63)
++  assert_eq (f32to64 0x3FC00000) 0x3FF8000000000000
++  assert_eq (f64to32 0xBFF8000000000000) 0xBFC00000
++end
++
++test wide_multiply_and_bit_scans
++  assert_eq (umulh -1 -1) -2
++  assert_eq (umulh (1 << 40) (1 << 30)) 64
++  assert_eq (clz 0) 64
++  assert_eq (clz 1) 63
++  assert_eq (clz -1) 0
++  assert_eq (ctz 0) 64
++  assert_eq (ctz (1 << 63)) 63
++end
++
++test positioned_reads_leave_the_file_position_alone
++  p = fmt "/tmp/ultra_hw_pread_{clock_ns}.txt"
++  file_write(p, fmt "hello world")
++  fd = fd_open(p, 0)
++  b = buf_alloc(16)
++  assert_eq(io_pread(fd, b, 5, 6), 5)
++  assert_eq(mem_eq(b, "world", 5), 1)
++  assert_eq(io_read(fd, b, 5), 5)
++  assert_eq(mem_eq(b, "hello", 5), 1)
++  assert_eq(io_pread(fd, b, 5, 11), 0)
++  assert_eq(io_pread(99, b, 5, 0), -1)
++  io_close(fd)
++  path_remove(p)
++end

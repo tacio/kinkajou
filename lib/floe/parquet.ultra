@@ -1,0 +1,827 @@
+# floe/parquet: the Parquet reader.
+
+enum Pt { Bool, Int32, Int64, Int96, Float, Double, Bytes, Fixed }
+
+# One column of one row group, from the footer.
+struct PqChunk
+  codec: i64
+  off: i64
+  size: i64
+  # statistics: views of the encoded bounds or 0, and nulls or -1
+  lo: i64
+  hi: i64
+  nulls: i64
+  # bounds of geometries: address of xmin, xmax, ymin, ymax, or 0
+  box: i64
+end
+
+struct PqElem
+  name: bytes
+  phys: i64
+  width: i64
+  rep: i64
+  kids: i64
+  conv: i64
+  scale: i64
+  # logical type: its number, and the parameters of the ones that have any
+  logic: i64
+  utc: i64
+  unit: i64
+  bits: i64
+  signed: i64
+  crs: bytes
+end
+
+struct Pq
+  elems: Vec<PqElem>
+  at: i64
+  # chunks of group g are at g * leaves
+  leaves: i64
+  chunks: Vec<PqChunk>
+  # column names left out because they repeat
+  skipped: bytes
+  # per column: columns holding the bounds of its geometries, see geo_meta
+  cover: vec
+end
+
+# ---- footer ---------------------------------------------------------------
+
+io pq_unit (t: Th) -> i64
+  # A union of empty structs: milliseconds, microseconds or nanoseconds.
+  id = th_field(t, 0)
+  if id > 0
+    th_skip(t, t.ty, 0)
+    th_field(t, id)
+  end
+  max(1, id) * 3
+
+io pq_logic (t: Th, x: PqElem)
+  id = th_field(t, 0)
+  x.logic = id
+  if id == 0; return 0; end
+  x.signed = 1
+  x.bits = 64
+  k = 0
+  while 1
+    k = th_field(t, k)
+    if k == 0; break; end
+    if id == 5 && k == 1; x.scale = th_int(t)
+    elif (id == 7 || id == 8) && k == 1; x.utc = t.ty == Tt.True
+    elif (id == 7 || id == 8) && k == 2; x.unit = pq_unit(t)
+    elif id == 10 && k == 1; x.bits = th_u8(t)
+    elif id == 10 && k == 2; x.signed = t.ty == Tt.True
+    elif (id == 17 || id == 18) && k == 1; x.crs = th_str(t)
+    else th_skip(t, t.ty, 0)
+    end
+  end
+  # End of the union itself.
+  th_field(t, id)
+  0
+
+io pq_elem (t: Th) -> PqElem
+  x = alloc PqElem
+  x.conv = -1
+  x.phys = -1
+  k = 0
+  while 1
+    k = th_field(t, k)
+    match k
+      0 => break
+      1 => x.phys = th_int(t)
+      2 => x.width = th_int(t)
+      3 => x.rep = th_int(t)
+      4 => x.name = th_str(t)
+      5 => x.kids = th_int(t)
+      6 => x.conv = th_int(t)
+      7 => x.scale = th_int(t)
+      10 => pq_logic(t, x)
+      _ => th_skip(t, t.ty, 0)
+    end
+  end
+  x
+
+io pq_stats (t: Th, ch: PqChunk, a: Arena)
+  old_lo = 0
+  old_hi = 0
+  k = 0
+  while 1
+    k = th_field(t, k)
+    if k == 0; break; end
+    if t.ty == Tt.Bin
+      p = th_bin(t)
+      v = sv_new(a, p, t.len)
+      if k == 1; old_hi = v
+      elif k == 2; old_lo = v
+      elif k == 5; ch.hi = v
+      elif k == 6; ch.lo = v
+      end
+    elif k == 3; ch.nulls = th_int(t)
+    else th_skip(t, t.ty, 0)
+    end
+  end
+  # The older pair was written with an unspecified order; it can only be trusted
+  # for signed numbers, which pq_bound checks.
+  if ch.lo == 0 && ch.hi == 0 && old_lo != 0 && old_hi != 0 && sv_len(old_lo) <= 8
+    ch.lo = -old_lo
+    ch.hi = -old_hi
+  end
+  0
+
+io pq_geo_stats (t: Th, ch: PqChunk)
+  k = 0
+  while 1
+    k = th_field(t, k)
+    if k == 0; break; end
+    if k != 1 || t.ty != Tt.Struct
+      th_skip(t, t.ty, 0)
+      continue
+    end
+    box = buf_alloc(32)
+    got = 0
+    j = 0
+    while 1
+      j = th_field(t, j)
+      if j == 0; break; end
+      if j <= 4 && t.ty == Tt.Double && t.e - t.p >= 8
+        ptr_write_i64(box, (j - 1) << 3, ptr_read_i64(t.p, 0))
+        got += 1
+      end
+      th_skip(t, t.ty, 0)
+    end
+    if got == 4; ch.box = box; end
+  end
+  0
+
+io pq_col (t: Th, a: Arena) -> PqChunk
+  ch = alloc PqChunk
+  ch.nulls = -1
+  data = 0
+  dict = 0
+  k = 0
+  while 1
+    k = th_field(t, k)
+    if k == 0; break; end
+    if k != 3 || t.ty != Tt.Struct
+      th_skip(t, t.ty, 0)
+      continue
+    end
+    j = 0
+    while 1
+      j = th_field(t, j)
+      match j
+        0 => break
+        4 => ch.codec = th_int(t)
+        7 => ch.size = th_int(t)
+        9 => data = th_int(t)
+        11 => dict = th_int(t)
+        12 => pq_stats(t, ch, a)
+        17 => pq_geo_stats(t, ch)
+        _ => th_skip(t, t.ty, 0)
+      end
+    end
+  end
+  # Some writers leave the offset of a missing dictionary at zero.
+  ch.off = if dict > 0 && dict < data then dict else data end
+  ch
+
+io pq_bad (c: Ctx, s: Src) -> i64
+  fail(c, fmt "{s.path:s}: the Parquet metadata is damaged")
+
+io pq_open (c: Ctx, w: Worker, s: Src) -> i64
+  s.kind = Fk.Parquet
+  s.known = 1
+  tail = buf_alloc(8 + PAD)
+  if s.size < 12 || src_pread(s, tail, 8, s.size - 8) == 0; return pq_bad(c, s); end
+  if ptr_read_i32(tail, 4) == 0x45524150; return fail(c, fmt "{s.path:s} is encrypted, which is not supported"); end
+  n = rd_u32(tail, 0)
+  if ptr_read_i32(tail, 4) != 0x31524150 || n > s.size - 12
+    return fail(c, fmt "{s.path:s} ends early: a Parquet file has its metadata at the end")
+  end
+  p = buf_alloc(n + PAD)
+  if src_pread(s, p, n, s.size - 8 - n) == 0; return pq_bad(c, s); end
+  pq = alloc Pq
+  pq.elems = vec_new(32)
+  pq.chunks = vec_new(64)
+  pq.skipped = bytes_new(16)
+  s.pq = pq
+  s.rows = vec_new(16)
+  s.fields = vec_new(32)
+  s.crs = vec_new(32)
+  a = arena_new(64)
+  t = th_new(p, n)
+  metas = map_new
+  k = 0
+  while 1
+    k = th_field(t, k)
+    match k
+      0 => break
+      2 =>
+        m = th_list(t)
+        for i in 0..m; vec_push(pq.elems, pq_elem(t)); end
+      4 =>
+        m = th_list(t)
+        for i in 0..m
+          rows = 0
+          j = 0
+          while 1
+            j = th_field(t, j)
+            if j == 0; break; end
+            if j == 1
+              nc = th_list(t)
+              if i > 0 && nc != pq.leaves; t.bad = 1; end
+              pq.leaves = nc
+              for q in 0..nc; vec_push(pq.chunks, pq_col(t, a)); end
+            elif j == 3; rows = th_int(t)
+            else th_skip(t, t.ty, 0)
+            end
+          end
+          if ugt(rows, MAX_GROUP); t.bad = 1; end
+          vec_push(s.rows, rows)
+          if t.bad; break; end
+        end
+      5 =>
+        m = th_list(t)
+        for i in 0..m
+          key = fmt ""
+          val: bytes = 0
+          j = 0
+          while 1
+            j = th_field(t, j)
+            if j == 0; break; end
+            if j == 1; key = th_str(t)
+            elif j == 2; val = th_str(t)
+            else th_skip(t, t.ty, 0)
+            end
+          end
+          if val != 0; map_set_i64(metas, key, val); end
+        end
+      _ => th_skip(t, t.ty, 0)
+    end
+  end
+  if t.bad || pq.elems.len == 0; return pq_bad(c, s); end
+  pq.at = 1
+  names = map_new
+  for i in 0..pq.elems[0].kids; pq_field(s, pq, fmt "", 0, 0, names); end
+  if pq.at != pq.elems.len || s.rows.len > 0 && pq.leaves != names_left(names); return pq_bad(c, s); end
+  if pq.skipped.len > 0; bytes_push(c.note, fmt "lists and maps are not supported; left out {pq.skipped:s}\n"); end
+  if s.names.len == 0; return fail(c, fmt "{s.path:s} has no columns that floe can read"); end
+  for i in 0..s.fields.len
+    f = s.fields[i]
+    x: PqElem = f.node
+    if f.cv == Cv.Geom; s.crs[i] = pq_crs(x.crs, metas); end
+  end
+  geo: bytes = map_get_i64(metas, "geo", 0)
+  pq.cover = vec_new(s.names.len)
+  for i in 0..s.names.len; vec_push(pq.cover, 0); end
+  if geo != 0; geo_meta(s, pq, geo); end
+  for i in 0..s.fields.len; vec_push(s.tys, field_ty(s.fields[i])); end
+  1
+
+# Leaves are counted under a name no column can have.
+io names_left (names: map) -> i64
+  map_get_i64(names, "\n", 0)
+
+# Coordinate system of a GEOMETRY column as the format spells it.
+io pq_crs (s: bytes, metas: map) -> bytes
+  if s == 0; return fmt "OGC:CRS84"; end
+  if s.len == 0; return fmt "OGC:CRS84"; end
+  if s.len > 5 && str_eq(bytes_ptr(s), 5, "srid:", 5)
+    if s.len == 6 && s[5] == '0'; return 0; end
+    return fmt "EPSG:{(str_dup(bytes_ptr(s) + 5, s.len - 5)):s}"
+  end
+  if s.len > 9 && str_eq(bytes_ptr(s), 9, "projjson:", 9)
+    v: bytes = map_get_i64(metas, str_dup(bytes_ptr(s) + 9, s.len - 9), 0)
+    return v
+  end
+  s
+
+# Walk the schema depth first. Members of a struct become columns `a.b`; anything
+# below a repeated element is left out.
+io pq_field (s: Src, pq: Pq, prefix: bytes, maxdef, gone, names: map)
+  if pq.at >= pq.elems.len; return 0; end
+  x = pq.elems[pq.at]
+  pq.at = pq.at + 1
+  name = x.name
+  if prefix.len > 0; name = fmt "{prefix:s}.{x.name:s}"; end
+  maxdef += x.rep != 0
+  if x.rep == 2 && gone == 0
+    if pq.skipped.len > 0; bytes_push(pq.skipped, ", "); end
+    bytes_push(pq.skipped, if prefix.len > 0 then prefix else name end)
+    gone = 1
+  end
+  if x.kids > 0 || x.phys < 0
+    # Of a list or map only its own name is worth mentioning.
+    for i in 0..x.kids; pq_field(s, pq, name, maxdef, gone, names); end
+    return 0
+  end
+  leaf = map_add_i64(names, "\n", 1) - 1
+  if gone; return 0; end
+  f = alloc Field
+  f.leaf = leaf
+  f.phys = x.phys
+  f.width = x.width
+  f.maxdef = maxdef
+  f.node = x
+  f.utc = x.utc
+  pq_conv(f, x)
+  k = 1
+  base = name
+  while map_has(names, name)
+    k += 1
+    name = fmt "{base:s}_{k}"
+  end
+  map_set_i64(names, name, 1)
+  vec_push(s.names, name)
+  vec_push(s.fields, f)
+  vec_push(s.crs, 0)
+  0
+
+io pq_conv (f: Field, x: PqElem)
+  g = x.logic
+  v = x.conv
+  dec = g == 5 || v == 5
+  if dec; f.scale = x.scale; end
+  match x.phys
+    Pt.Bool => f.cv = Cv.Bool
+    Pt.Int32 =>
+      f.width = 4
+      f.cv = Cv.Int
+      if dec; f.cv = Cv.Dec
+      elif g == 6 || v == 6; f.cv = Cv.Date
+      elif g == 7 || v == 7
+        f.cv = Cv.Clock
+        f.scale = 3
+      elif g == 10 && x.signed == 0 && x.bits == 32 || g == 0 && v == 13; f.cv = Cv.U32
+      end
+    Pt.Int64 =>
+      f.width = 8
+      f.cv = Cv.Int
+      if dec; f.cv = Cv.Dec
+      elif g == 8 || g == 0 && (v == 9 || v == 10)
+        f.cv = Cv.Stamp
+        f.scale = if g == 8 then x.unit elif v == 9 then 3 else 6 end
+        if g == 0; f.utc = 1; end
+      elif g == 7 || v == 8
+        f.cv = Cv.Clock
+        f.scale = if g == 7 then x.unit else 6 end
+      elif g == 10 && x.signed == 0 || g == 0 && v == 14; f.cv = Cv.U64
+      end
+    Pt.Int96 =>
+      f.width = 12
+      f.cv = Cv.Int96
+    Pt.Float =>
+      f.width = 4
+      f.cv = Cv.F32
+    Pt.Double =>
+      f.width = 8
+      f.cv = Cv.F64
+    _ =>
+      f.cv = Cv.Text
+      if dec; f.cv = Cv.DecBe
+      elif g == 17 || g == 18; f.cv = Cv.Geom
+      elif g == 14 && x.width == 16; f.cv = Cv.Uuid
+      elif g == 15 && x.width == 2; f.cv = Cv.F16
+      end
+  end
+  0
+
+# ---- pages ----------------------------------------------------------------
+
+io pq_codec (k) -> i64
+  match k
+    0 => return Cz.None
+    1 => return Cz.Snappy
+    2 => return Cz.Gzip
+    5 => return Cz.Hadoop
+    6 => return Cz.Zstd
+    7 => return Cz.Lz4
+    _ => return -1
+  end
+  -1
+
+io job_corrupt (w: Worker, ch: Chunk)
+  col_fault(w, ch.f, Fault.Corrupt)
+
+# Fetch a chunk, list its pages and decode the dictionary.
+io pq_chunk (w: Worker, ch: Chunk)
+  s = ch.src
+  k: PqChunk = s.pq.chunks[ch.group * s.pq.leaves + ch.fld.leaf]
+  codec = pq_codec(k.codec)
+  if codec < 0; return col_fault(w, ch.f, Fault.Codec); end
+  if k.size < 0 || k.off < 4 || k.off + k.size > s.size; return job_corrupt(w, ch); end
+  if k.size + PAD > ch.cap
+    ch.cap = k.size + k.size / 4 + PAD
+    ch.buf = buf_alloc(ch.cap)
+  end
+  if src_pread(s, ch.buf, k.size, k.off) == 0; return col_fault(w, ch.f, Fault.Read); end
+  t = th_new(ch.buf, k.size)
+  row = 0
+  while row < ch.n
+    if t.p >= t.e; return job_corrupt(w, ch); end
+    ty = -1
+    pt = alloc Part
+    nd = 0
+    replen = 0
+    pt.packed = 1
+    id = 0
+    while 1
+      id = th_field(t, id)
+      if id == 0; break; end
+      if id == 1; ty = th_int(t)
+      elif id == 2; pt.ulen = th_int(t)
+      elif id == 3; pt.clen = th_int(t)
+      elif id == 5 || id == 7 || id == 8
+        j = 0
+        while 1
+          j = th_field(t, j)
+          if j == 0; break; end
+          if j == 1; pt.n = th_int(t)
+          elif j == 2 && id != 8 || j == 4 && id == 8; pt.enc = th_int(t)
+          elif j == 3 && id == 5
+            if th_int(t) != 3 && ch.fld.maxdef > 0; return col_fault(w, ch.f, Fault.Encoding); end
+          elif j == 5 && id == 8; pt.deflen = th_int(t)
+          elif j == 6 && id == 8; replen = th_int(t)
+          elif j == 7 && id == 8; pt.packed = t.ty == Tt.True
+          else th_skip(t, t.ty, 0)
+          end
+        end
+      else th_skip(t, t.ty, 0)
+      end
+    end
+    if t.bad || pt.clen < 0 || pt.ulen < 0 || pt.clen > t.e - t.p || pt.n < 0 || pt.ulen > max_unpacked(pt.clen); return job_corrupt(w, ch); end
+    pt.p = t.p
+    t.p = t.p + pt.clen
+    if codec == Cz.None; pt.packed = 0; end
+    if ty == 2
+      if pq_dict(w, ch, pt, codec) == 0; return 0; end
+    elif ty == 0 || ty == 3
+      pt.v2 = ty == 3
+      if pt.n > ch.n - row || replen < 0 || pt.deflen < 0 || replen + pt.deflen > pt.clen; return job_corrupt(w, ch); end
+      # Without lists there are no repetition levels to speak of.
+      pt.p = pt.p + replen
+      pt.clen = pt.clen - replen
+      pt.ulen = pt.ulen - replen
+      pt.ch = ch
+      pt.first = row
+      row += pt.n
+      if pt.n > 0; vec_push(ch.parts, pt); end
+    end
+  end
+  0
+
+# Decompress n bytes at p, of which `u` should come out; 0 if they do not. What
+# text will point to is kept for the length of the wave.
+io unpack (w: Worker, ch: Chunk, codec, p, n, u, keep) -> i64
+  if keep
+    d = arena_alloc(w.wave, u + PAD)
+  else
+    if u + PAD > w.page_cap
+      w.page_cap = u + u / 4 + PAD
+      w.page = buf_alloc(w.page_cap)
+    end
+    d = w.page
+  end
+  if decode(w.codec, codec, p, n, d, u) != u
+    job_corrupt(w, ch)
+    return 0
+  end
+  d
+
+io is_bytes (f: Field) -> i64
+  f.phys == Pt.Bytes || f.phys == Pt.Fixed || f.phys == Pt.Int96
+
+io pq_dict (w: Worker, ch: Chunk, pt: Part, codec) -> i64
+  f = ch.fld
+  p = pt.p
+  n = pt.clen
+  if pt.packed
+    p = unpack(w, ch, codec, p, n, pt.ulen, 1)
+    if p == 0; return 0; end
+    n = pt.ulen
+  end
+  if pt.n > ch.dcap
+    ch.dcap = pt.n + pt.n / 4
+    ch.dict = buf_alloc(ch.dcap * 8 + PAD)
+  end
+  if plain(w, f, p, p + n, pt.n, ch.dict) == 0
+    job_corrupt(w, ch)
+    return 0
+  end
+  convert(w, f, ch.dict, pt.n, ch.ty, w.wave)
+  ch.ndict = pt.n
+  1
+
+io pq_part (w: Worker, ch: Chunk, pt: Part)
+  f = ch.fld
+  d = ch.out + (pt.first << 3)
+  p = pt.p
+  e = p + pt.clen
+  k: PqChunk = ch.src.pq.chunks[ch.group * ch.src.pq.leaves + f.leaf]
+  codec = pq_codec(k.codec)
+  lev = p
+  if pt.v2; p += pt.deflen; end
+  lev_e = p
+  if pt.packed
+    u = pt.ulen - (p - pt.p)
+    if u < 0; return job_corrupt(w, ch); end
+    # An empty v2 page may have nothing to decompress.
+    if u > 0
+      p = unpack(w, ch, codec, p, e - p, u, is_bytes(f))
+      if p == 0; return 0; end
+    end
+    e = p + u
+  end
+  n = pt.n
+  m = n
+  if f.maxdef > 0
+    if pt.v2 == 0
+      if e - p < 4; return job_corrupt(w, ch); end
+      lev = p + 4
+      lev_e = lev + rd_u32(p, 0)
+      if lev_e > e; return job_corrupt(w, ch); end
+      p = lev_e
+    end
+    if n * 8 > w.lev_cap
+      w.lev_cap = n * 10
+      w.lev = buf_alloc(w.lev_cap + PAD)
+    end
+    m = levels(lev, lev_e, n, f.maxdef, w.lev)
+    if m < 0; return job_corrupt(w, ch); end
+  end
+  if m > 0
+    ok = 1
+    match pt.enc
+      0 => ok = plain(w, f, p, e, m, d)
+      2 | 8 =>
+        if p >= e; return job_corrupt(w, ch); end
+        ok = dict_cells(p + 1, e, ptr_read_u8(p, 0), m, d, ch.dict, ch.ndict)
+      3 =>
+        if f.phys != Pt.Bool || e - p < 4; return job_corrupt(w, ch); end
+        ok = rle_ints(p + 4, e, 1, m, d)
+      5 => ok = delta_ints(p, e, m, d, f.width == 4) != 0
+      6 => ok = delta_lengths(w, p, e, m, d) != 0
+      7 => ok = delta_strings(w, p, e, m, d)
+      9 => ok = split_bytes(w, f, p, e, m, d)
+      _ => return col_fault(w, ch.f, Fault.Encoding)
+    end
+    if ok == 0; return job_corrupt(w, ch); end
+    if pt.enc != 2 && pt.enc != 8; convert(w, f, d, m, ch.ty, w.wave); end
+  end
+  if m < n
+    ch.nulls = 1
+    spread(d, w.lev, m, n)
+  end
+  0
+
+# Move m values at d apart to where `lev` is 1, with nulls in between.
+io spread (d, lev, m, n)
+  i = n - 1
+  while i >= 0
+    if ptr_read_i64(lev, i << 3)
+      m -= 1
+      ptr_write_i64(d, i << 3, ptr_read_i64(d, m << 3))
+    else
+      ptr_write_i64(d, i << 3, NUL)
+    end
+    i -= 1
+  end
+  0
+
+# ---- encodings ------------------------------------------------------------
+#
+# Each decodes n values from p..e to d and returns 0 when the bytes do not add up.
+
+io plain (w: Worker, f: Field, p, e, n, d) -> i64
+  match f.phys
+    Pt.Bool =>
+      if (n + 7) >> 3 > e - p; return 0; end
+      for i in 0..n; ptr_write_i64(d, i << 3, (ptr_read_u8(p, i >> 3) >> (i & 7)) & 1); end
+    Pt.Int32 | Pt.Float =>
+      if n > (e - p) >> 2; return 0; end
+      for i in 0..n; ptr_write_i64(d, i << 3, ptr_read_i32(p, i << 2)); end
+    Pt.Int64 | Pt.Double =>
+      if n > (e - p) >> 3; return 0; end
+      mem_copy(d, p, n << 3)
+    Pt.Bytes =>
+      for i in 0..n
+        if e - p < 4; return 0; end
+        m = ptr_read_i32(p, 0) & 0xFFFFFFFF
+        p += 4
+        if m > e - p; return 0; end
+        ptr_write_i64(d, i << 3, if m < 0xFFFF then (p << 16) | m else sv_new(w.wave, p, m) end)
+        p += m
+      end
+    _ =>
+      m = f.width
+      if m <= 0 || n > (e - p) / m; return 0; end
+      for i in 0..n; ptr_write_i64(d, i << 3, sv_new(w.wave, p + i * m, m)); end
+  end
+  1
+
+# Runs of either one repeated value or groups of eight bit-packed ones. This and
+# the next two differ in what they do with a value.
+io dict_cells (p, e, bw, n, d, dict, nd) -> i64
+  if bw > 32; return 0; end
+  mask = (1 << bw) - 1
+  i = 0
+  while i < n
+    h = 0
+    sh = 0
+    while 1
+      if p >= e || sh > 35; return 0; end
+      c = ptr_read_u8(p, 0)
+      p += 1
+      h |= (c & 127) << sh
+      if c < 128; break; end
+      sh += 7
+    end
+    k = min(h >> 1, n - i)
+    if h & 1
+      k = min((h >> 1) << 3, n - i)
+      if (k * bw + 7) >> 3 > e - p; return 0; end
+      top = 0
+      at = 0
+      q = d + (i << 3)
+      for j in 0..k
+        v = ushr(ptr_read_i64(p, at >> 3), at & 7) & mask
+        at += bw
+        if v >= nd; return 0; end
+        ptr_write_i64(q, j << 3, ptr_read_i64(dict, v << 3))
+      end
+      p += (h >> 1) * bw
+    else
+      m = (bw + 7) >> 3
+      if m > e - p || k == 0; return 0; end
+      v = ptr_read_i64(p, 0) & ((1 << (m << 3)) - 1)
+      if v >= nd; return 0; end
+      p += m
+      k_fill(d + (i << 3), ptr_read_i64(dict, v << 3), k)
+    end
+    i += k
+  end
+  1
+
+io rle_ints (p, e, bw, n, d) -> i64
+  mask = (1 << bw) - 1
+  i = 0
+  while i < n
+    h = 0
+    sh = 0
+    while 1
+      if p >= e || sh > 35; return 0; end
+      c = ptr_read_u8(p, 0)
+      p += 1
+      h |= (c & 127) << sh
+      if c < 128; break; end
+      sh += 7
+    end
+    k = min(h >> 1, n - i)
+    if h & 1
+      k = min((h >> 1) << 3, n - i)
+      if (k * bw + 7) >> 3 > e - p; return 0; end
+      for j in 0..k
+        at = j * bw
+        ptr_write_i64(d, (i + j) << 3, ushr(ptr_read_i64(p, at >> 3), at & 7) & mask)
+      end
+      p += (h >> 1) * bw
+    else
+      m = (bw + 7) >> 3
+      if m > e - p || k == 0; return 0; end
+      k_fill(d + (i << 3), ptr_read_i64(p, 0) & ((1 << (m << 3)) - 1), k)
+      p += m
+    end
+    i += k
+  end
+  1
+
+# Definition levels: 1 in d where the value is there, 0 where it is null. Returns
+# how many are there, or -1. When none is missing d may be left alone.
+io levels (p, e, n, top, d) -> i64
+  bw = 64 - clz(top)
+  if p < e && (ptr_read_u8(p, 0) & 1) == 0
+    # The usual case of a single run.
+    q = p
+    h = 0
+    sh = 0
+    while q < e && sh < 35
+      c = ptr_read_u8(q, 0)
+      q += 1
+      h |= (c & 127) << sh
+      if c < 128; break; end
+      sh += 7
+    end
+    if h >> 1 >= n && q < e && ptr_read_u8(q, 0) == top; return n; end
+  end
+  if rle_ints(p, e, bw, n, d) == 0; return -1; end
+  m = 0
+  for i in 0..n
+    v = ptr_read_i64(d, i << 3) == top
+    m += v
+    ptr_write_i64(d, i << 3, v)
+  end
+  m
+
+# DELTA_BINARY_PACKED; returns the end of the data.
+io delta_ints (p, e, n, d, narrow) -> i64
+  t = th_new(p, e - p)
+  block = th_varint(t)
+  minis = th_varint(t)
+  total = th_varint(t)
+  v = th_int(t)
+  if t.bad || minis <= 0 || minis > 4096 || block <= 0 || block > 1 << 24 || total < n; return 0; end
+  per = block / minis
+  if per == 0 || (per & 7) != 0; return 0; end
+  i = 0
+  if total > 0
+    if i < n; ptr_write_i64(d, 0, v); end
+    i = 1
+  end
+  while i < total
+    low = th_int(t)
+    bws = t.p
+    t.p = t.p + minis
+    if t.bad || t.p > e; return 0; end
+    for m in 0..minis
+      if i >= total; break; end
+      bw = ptr_read_u8(bws, m)
+      size = (per * bw) >> 3
+      if bw > 64 || size > e - t.p; return 0; end
+      p = t.p
+      mask = if bw == 64 then -1 else (1 << bw) - 1 end
+      k = min(per, total - i)
+      for j in 0..k
+        at = j * bw
+        x = ushr(ptr_read_i64(p, at >> 3), at & 7)
+        # More than 57 bits may reach into a ninth byte.
+        if bw > 57 && (at & 7) != 0; x |= ptr_read_u8(p, (at >> 3) + 8) << (64 - (at & 7)); end
+        v += low + (x & mask)
+        if narrow; v = (v << 32) >> 32; end
+        if i + j < n; ptr_write_i64(d, (i + j) << 3, v); end
+      end
+      i += k
+      t.p = p + size
+    end
+  end
+  t.p
+
+# DELTA_LENGTH_BYTE_ARRAY: all lengths, then all bytes. Returns the end.
+io delta_lengths (w: Worker, p, e, n, d) -> i64
+  p = delta_ints(p, e, n, d, 1)
+  if p == 0; return 0; end
+  for i in 0..n
+    m = ptr_read_i64(d, i << 3)
+    if m < 0 || m > e - p; return 0; end
+    ptr_write_i64(d, i << 3, sv_new(w.wave, p, m))
+    p += m
+  end
+  p
+
+# DELTA_BYTE_ARRAY: each value as the length it shares with the one before it,
+# and the rest.
+io delta_strings (w: Worker, p, e, n, d) -> i64
+  if n << 3 > w.pre_cap
+    w.pre_cap = n * 10
+    w.pre = buf_alloc(w.pre_cap + PAD)
+  end
+  p = delta_ints(p, e, n, w.pre, 1)
+  if p == 0; return 0; end
+  if delta_lengths(w, p, e, n, d) == 0; return 0; end
+  last = 0
+  ln = 0
+  for i in 0..n
+    k = ptr_read_i64(w.pre, i << 3)
+    v = ptr_read_i64(d, i << 3)
+    if k < 0 || k > ln; return 0; end
+    m = sv_len(v)
+    if k > 0
+      q = arena_alloc(w.wave, k + m)
+      mem_copy(q, last, k)
+      mem_copy(q + k, sv_ptr(v), m)
+      v = sv_new(w.wave, q, k + m)
+      ptr_write_i64(d, i << 3, v)
+    end
+    last = sv_ptr(v)
+    ln = k + m
+  end
+  1
+
+# BYTE_STREAM_SPLIT: first bytes of all values, then all second bytes, and so on.
+io split_bytes (w: Worker, f: Field, p, e, n, d) -> i64
+  m = f.width
+  if m <= 0 || n * m > e - p; return 0; end
+  # The stream may hold more values than there are, so use its own length.
+  n0 = (e - p) / m
+  if is_bytes(f)
+    q = arena_alloc(w.wave, n * m)
+    for j in 0..m
+      for i in 0..n; ptr_write_u8(q, i * m + j, ptr_read_u8(p, j * n0 + i)); end
+    end
+    for i in 0..n; ptr_write_i64(d, i << 3, sv_new(w.wave, q + i * m, m)); end
+    return 1
+  end
+  for i in 0..n
+    v = 0
+    for j in 0..m; v |= ptr_read_u8(p, j * n0 + i) << (j << 3); end
+    ptr_write_i64(d, i << 3, if m == 4 then (v << 32) >> 32 else v end)
+  end
+  1

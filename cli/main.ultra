@@ -1,0 +1,116 @@
+# floe: query CSV, Parquet, Arrow and GeoJSON files from the shell.
+use floe
+
+io usage ()
+  io_write(1, "floe - a small columnar dataframe engine\n\nusage: floe [options] 'FILE | verb ... | verb ...'\n\nFILE is CSV, Parquet, Arrow (file or stream) or GeoJSON, told apart by content;\n- is standard input.\n\nverbs\n  filter EXPR                      keep rows where EXPR is true\n  with NAME = EXPR, ...            add or replace columns\n  select COL, NAME = EXPR, ...     keep only these columns\n  drop COL, ...    rename NEW = OLD, ...\n  group KEY, ... agg NAME = AGG    aggregate per group\n  agg NAME = AGG, ...              aggregate everything\n  distinct [COL, ...]              unique rows\n  sort COL [desc], ...    head N    tail N\n  join [left|semi|anti] FILE on KEY [== KEY], ...\n  join [left|semi|anti] FILE on within|contains|intersects(LEFT, RIGHT)\n  join [left|semi|anti] FILE on near(LEFT, RIGHT, METRES)\n                                   FILE may also be a query in parentheses\n\naggregates  count sum mean min max first last n_unique median\nnumbers     abs round floor ceil sqrt int dec float\ntext        str len lower upper trim contains starts_with ends_with slice\ntime        date timestamp utc year month day hour\nother       coalesce if\ngeometry    point(x, y) geom(text) x y xmin ymin xmax ymax geom_type n_points\n            centroid area length distance within contains intersects\n            area_m2 length_m distance_m near geohash (all of degrees)\n\noptions\n  -o FILE            write to FILE; the format follows from its name:\n                     .parquet .arrow .feather .arrows (stream) .geojson\n                     .geojsonl .json .jsonl .ndjson, anything else is CSV\n  --csv, --json      print CSV or JSON lines instead of a table\n  --arrow            print an Arrow stream\n  -f FILE            read the query from FILE\n  -n ROWS            rows to show in a table (default 20, 0 for all)\n  --sep C            field separator of CSV (default: detected)\n  --null TEXT        also treat TEXT as a missing value in CSV\n  --threads N        worker threads (default: one per CPU)\n  --explain          print the optimized plan instead of running it\n  --time             report elapsed time on stderr\n")
+  0
+
+io die (msg: bytes, code)
+  io_write(2, fmt "floe: {msg:s}\n")
+  exit(code)
+  0
+
+io need_arg (i) -> bytes
+  if i >= arg_count; die(fmt "missing value for {(str_dup(arg_ptr(i - 1), arg_len(i - 1))):s}", 2); end
+  str_dup(arg_ptr(i), arg_len(i))
+
+io need_int (i) -> i64
+  s = need_arg(i)
+  o = alloc Num
+  if num_scan(bytes_ptr(s), s.len, o) != Ty.Int || o.mant < 0; die(fmt "expected a number, got {s:s}", 2); end
+  num_at(o, 0)
+
+io main ()
+  q: bytes = 0
+  sep = 0
+  null_tok: bytes = 0
+  threads = 0
+  block = 0
+  rows = 20
+  mode = 0
+  explain = 0
+  timed = 0
+  out: bytes = 0
+  i = 0
+  while i < arg_count
+    a = str_dup(arg_ptr(i), arg_len(i))
+    match a
+      "-h" | "--help" =>
+        usage()
+        exit(0)
+      "--version" =>
+        io_write(1, "floe 0.2.0\n")
+        exit(0)
+      "--csv" => mode = Of.Csv
+      "--json" => mode = Of.Json
+      "--arrow" => mode = Of.Arrow
+      "--explain" => explain = 1
+      "--time" => timed = 1
+      "-o" =>
+        i += 1
+        out = need_arg(i)
+      "-f" =>
+        i += 1
+        path = need_arg(i)
+        q = file_read(path)
+        if q == 0; die(fmt "cannot open {path:s}", 1); end
+      "-n" =>
+        i += 1
+        rows = need_int(i)
+      "--threads" =>
+        i += 1
+        threads = need_int(i)
+      "--block" =>
+        # Testing aid, see floe_stress.
+        i += 1
+        block = need_int(i)
+      "--null" =>
+        i += 1
+        null_tok = need_arg(i)
+      "--sep" =>
+        i += 1
+        s = need_arg(i)
+        if s.len == 0; die(fmt "--sep needs a character", 2); end
+        sep = if str_eq(s, "\\t") || str_eq(s, "tab") then '\t' else s[0] end
+      _ =>
+        if a[0] == '-' && a.len > 1 && a[1] != ' '; die(fmt "unknown option {a:s} (see floe --help)", 2); end
+        if q != 0; die(fmt "more than one query given; quote the whole pipeline", 2); end
+        q = a
+    end
+    i += 1
+  end
+  if q == 0
+    usage()
+    exit(2)
+  end
+  t0 = clock_ns
+  c = floe_new(threads)
+  c.sep = sep
+  if block > 0; floe_stress(c, block); end
+  if null_tok != 0; c.null_tok = null_tok; end
+  if explain
+    pl = floe_plan(c, q)
+    if pl == 0; die(c.err, 1); end
+    b = bytes_new(1024)
+    plan_explain(b, pl, 0)
+    io_write(1, b)
+    exit(0)
+  end
+  fr = floe_query(c, q)
+  if fr == 0; die(c.err, 1); end
+  t1 = clock_ns
+  if out != 0
+    if floe_save_as(c, fr, out, if mode == Of.Table then format_of(out) else mode end) == 0; die(c.err, 1); end
+  else
+    if write_check(c, fr, mode) == 0; die(c.err, 1); end
+    if write_as(c, fr, out_new(c, 1), mode, rows) == 0; die(fmt "write failed", 1); end
+  end
+  if c.note.len > 0; io_write(2, fmt "note: {c.note:s}"); end
+  if timed
+    us = (t1 - t0) / 1000
+    out_us = (clock_ns - t1) / 1000
+    st = c.stats
+    io_write(2, fmt "{us / 1000}.{(us / 100) % 10} ms on {c.pool.nw} threads, {st[0]} schema restarts, {out_us / 1000} ms output\n")
+    if st[1] > 0; io_write(2, fmt "{st[2]} of {st[1]} row groups read\n"); end
+  end
+  exit(0)
