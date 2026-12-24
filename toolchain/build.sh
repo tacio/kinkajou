@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Build floe's UltraLang compiler into .toolchain/ from its published seed.
+# Build kinkajou's UltraLang compiler into .toolchain/ from its published seed.
 #
 # It is a pinned upstream commit plus the patches next to this script, which add
-# the hardware intrinsics and function references that floe needs (see README.md
+# the hardware intrinsics and function references that kinkajou needs (see README.md
 # there). The v0.83.0 seed compiler is fetched, its hash checked, and the patched
 # source bootstrapped:
 # seed -> stage 1 -> stage 2 -> stage 3, where 2 and 3 must be identical.

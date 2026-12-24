@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Compare floe with DuckDB and Polars on CSV or Parquet, and with GeoPandas.
+"""Compare kinkajou with DuckDB and Polars on CSV or Parquet, and with GeoPandas.
 
-    uv run --with duckdb --with polars bench/run.py ./floe [--parquet] [--rows N] [--runs K]
-    uv run --with duckdb --with polars --with geopandas bench/run.py ./floe --geo
+    uv run --with duckdb --with polars bench/run.py ./kj [--parquet] [--rows N] [--runs K]
+    uv run --with duckdb --with polars --with geopandas bench/run.py ./kj --geo
 
 Every measurement is a fresh process reading the file from a warm page cache;
-the best of K runs is shown with its peak memory. For floe the time covers the
+the best of K runs is shown with its peak memory. For kinkajou the time covers the
 whole process. For the Python-hosted engines it covers only the query, so their
 import time is not counted. All engines must return the same rows.
 
 DuckDB and Polars run as anyone would use them. In CSV that means types detected
-and floats for the decimal columns, which floe computes as exact decimals. The
+and floats for the decimal columns, which kinkajou computes as exact decimals. The
 Parquet file, written by DuckDB, has decimals for everyone.
 """
 import argparse, json, os, subprocess, sys, tempfile, time
@@ -118,7 +118,7 @@ def run(cmd):
 
 
 def geo(a):
-    """Count points per polygon: floe with all threads and with one, GeoPandas."""
+    """Count points per polygon: kinkajou with all threads and with one, GeoPandas."""
     import geopandas, numpy as np, pyarrow as pa, pyarrow.parquet as pq, shapely
 
     r = np.random.default_rng(1)
@@ -135,8 +135,8 @@ def geo(a):
             shapes.append(shapely.Polygon(np.c_[-9.8 + 0.4 * i + q * np.cos(t), -9.8 + 0.4 * j + q * np.sin(t)]))
     geopandas.GeoDataFrame({"id": range(2500)}, geometry=shapes, crs="OGC:CRS84").to_file(z, driver="GeoJSON", COORDINATE_PRECISION=15)
     query = f"{p} | join {z} on within(point(x, y), geometry) | group id agg n = count() | sort id"
-    for name, opt in (("floe", []), ("floe, 1 thread", ["--threads", "1"])):
-        s, mb, out = min(run([os.path.abspath(a.floe), "--csv", *opt, query]) for _ in range(a.runs))
+    for name, opt in (("kinkajou", []), ("kinkajou, 1 thread", ["--threads", "1"])):
+        s, mb, out = min(run([os.path.abspath(a.kj), "--csv", *opt, query]) for _ in range(a.runs))
         print(f"{name}: {s * 1000:.0f} ms, {mb:.0f} MB")
     best = None
     for _ in range(min(a.runs, 3)):
@@ -164,10 +164,10 @@ def norm(rows):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("floe")
+    ap.add_argument("kj")
     ap.add_argument("--rows", type=int, default=5_000_000)
     ap.add_argument("--runs", type=int, default=5)
-    ap.add_argument("--data", default=os.path.join(tempfile.gettempdir(), "floe-bench"))
+    ap.add_argument("--data", default=os.path.join(tempfile.gettempdir(), "kinkajou-bench"))
     ap.add_argument("--parquet", action="store_true")
     ap.add_argument("--geo", action="store_true")
     a = ap.parse_args()
@@ -180,15 +180,15 @@ def main():
     cpu = next((l.split(":")[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name")), "?")
     print(f"{cpu}, {os.cpu_count()} threads; {a.rows:,} rows, {os.path.getsize(t) / 1e6:.0f} MB; "
           f"DuckDB {duckdb.__version__}, Polars {polars.__version__}; best of {a.runs}\n")
-    print("| query | floe | DuckDB | Polars |\n|---|---:|---:|---:|")
+    print("| query | kinkajou | DuckDB | Polars |\n|---|---:|---:|---:|")
     for name, (fq, _, _) in Q.items():
         cells, answers = [], []
-        for engine in ("floe", "duckdb", "polars"):
+        for engine in ("kinkajou", "duckdb", "polars"):
             best = None
             for _ in range(a.runs):
-                if engine == "floe":
+                if engine == "kinkajou":
                     q = " ".join({"T": t, "Z": z}.get(w, w) for w in fq.split(" "))
-                    s, mb, out = run([os.path.abspath(a.floe), "--csv", q])
+                    s, mb, out = run([os.path.abspath(a.kj), "--csv", q])
                     rows = [l.split(",") for l in out.splitlines()[1:]]
                 else:
                     _, mb, out = run([sys.executable, os.path.abspath(__file__), "--child", engine, name, t, z])
@@ -201,7 +201,7 @@ def main():
         same = answers[0] == answers[1] == answers[2]
         print(f"| {name} | {' | '.join(cells)} |{'' if same else '  <- RESULTS DIFFER'}", flush=True)
         if not same:
-            for e, r in zip(("floe", "duckdb", "polars"), answers):
+            for e, r in zip(("kinkajou", "duckdb", "polars"), answers):
                 print(f"    {e}: {r[:3]}")
 
 

@@ -1,7 +1,7 @@
 # Changing the compiler
 
-Ultra is written in Ultra. floe pins a commit and patches it; `toolchain/README.md` says what the patches add and what is
-missing before they could be proposed upstream. Patch the compiler when floe needs something that the language cannot
+Ultra is written in Ultra. kinkajou pins a commit and patches it; `toolchain/README.md` says what the patches add and what is
+missing before they could be proposed upstream. Patch the compiler when kinkajou needs something that the language cannot
 express, not to save a few lines.
 
 ## Where a builtin lives
@@ -37,10 +37,19 @@ cd $R && toolchain/build.sh      # seed -> stage 1 -> 2 -> 3; stages 2 and 3 mus
 its fixed point and the tests pass. Then:
 
 1. `.claude/skills/ultra/scripts/facts.py`: does the language still behave as this skill says?
-2. `make -j test`. A patch that only adds something must leave `./floe` identical: compare `sha256sum floe` before and after.
+2. `make -j test`. A patch that only adds something must leave `./kj` identical: compare `sha256sum kj` before and after.
 3. Document the addition in `toolchain/README.md`.
 
 ## Moving to a newer commit
 
-Change `COMMIT` in `build.sh`, and the seed with its hash if the release changed. Later commits require functions to declare
-their effects, so expect to touch most signatures. Run `facts.py` first: it lists what has changed.
+Change `COMMIT` in `build.sh`, and the seed with its hash if the release changed. First try the commit in a scratch folder:
+
+1. Does it bootstrap? Build stages 1 to 3 without our patches and compare 2 and 3. On 2026-12-24 everything from `1fb31ad` on
+   crashed in stage 3 on Linux x86-64; `8227b69` was the last good one.
+2. What has changed? `facts.py --build "path/to/s1 build --native" --lib path/to/lib` runs the facts against it. It adds the
+   effects that newer versions ask for, and prints the facts that no longer hold.
+3. What can go? Main has a native `f64`, `fn_ref` and `call_ind`, so most of our patches; `toolchain/README.md` says what is
+   still missing.
+
+Expect to touch every signature: `io` is becoming `fn` with `effects(...)`, comments start with `//`, and structs have their
+natural layout, so nothing may assume eight bytes per field.

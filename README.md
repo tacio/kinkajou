@@ -1,12 +1,17 @@
-# floe
+# kinkajou
+
+*Named after the honey bear: small, quick, and strictly speaking not a bear.*
 
 A small columnar dataframe engine written entirely in [UltraLang](https://github.com/leostera/ultralang):
 a pocket-sized Polars. It is a lazy, multithreaded, streaming query engine for CSV, Parquet, Arrow and
 GeoJSON files that knows about geometry, usable as a command and as a library. No dependencies: codecs,
 file formats and geometry are all in here, in a static binary of about 730 KB that starts in under a millisecond.
 
+The command is `kj`. This is version 0.2: well tested, but not ready for production. The [roadmap](ROADMAP.md) says where
+it is going, and [docs/stability.md](docs/stability.md) what is missing.
+
 ```console
-$ floe 'trips.csv | filter fare > 50 | group city agg n = count(), avg = mean(fare) | sort avg desc | head 3'
+$ kj 'trips.csv | filter fare > 50 | group city agg n = count(), avg = mean(fare) | sort avg desc | head 3'
 city              n        avg
 str             int     dec(6)
 ───────────  ──────  ─────────
@@ -17,7 +22,7 @@ Los Angeles  322303  75.006462
 ```
 
 ```console
-$ floe 'stops.csv | join left areas.geojson on within(point(lon, lat), geometry) | select stop, area'
+$ kj 'stops.csv | join left areas.geojson on within(point(lon, lat), geometry) | select stop, area'
 stop      area    
 str       str     
 ────────  ──────  
@@ -30,13 +35,13 @@ Cacilhas  null
 
 ## Build
 
-Linux x86-64. floe needs a few machine instructions that Ultra does not offer, such as floating-point
+Linux x86-64. kinkajou needs a few machine instructions that Ultra does not offer, such as floating-point
 arithmetic, so it comes with a [small compiler patch](toolchain/README.md). `make` first bootstraps a
 pinned and patched compiler into `.toolchain/` (it needs `curl` and `git`, checks the seed's SHA-256
 and that the bootstrap reaches a fixed point).
 
 ```console
-$ make               # toolchain + ./floe
+$ make               # toolchain + ./kj
 $ make -j test       # module structure, unit tests, protocol model, 300 fuzz cases
 $ make -j formats    # files and geometry against Arrow, Polars, DuckDB and GEOS (needs uv)
 $ make -j fuzz       # 20,000 fuzz cases
@@ -68,10 +73,10 @@ A query is a source and a pipeline of verbs.
   `sum(tip) / sum(fare)`.
 
 Output is a table, `--csv`, `--json` (JSON lines), `--arrow` (a stream, for pipes) or `-o FILE`, where the
-name decides the format. `--explain` prints the optimized plan. See `floe --help` for the rest.
+name decides the format. `--explain` prints the optimized plan. See `kj --help` for the rest.
 
 ```console
-$ floe --explain 'trips.csv | join zones.csv on city | with t = fare + tip | filter rate > 1 and fare > 50 | group zone agg s = sum(t)'
+$ kj --explain 'trips.csv | join zones.csv on city | with t = fare + tip | filter rate > 1 and fare > 50 | group zone agg s = sum(t)'
 scan trips.csv  [3 of 7 columns: city str, fare dec(2), tip dec(2)]
 filter fare > 50
 join inner on city
@@ -96,7 +101,7 @@ What a file is follows from its content, not its name, also on standard input.
 - Of Parquet and Arrow only the columns that a query uses are read. In Parquet, row groups whose bounds rule
   out a match with a filter right after the source are skipped, for geometry as well; `--time` says how many were read.
 - Fields of structs become columns `a.b`. Lists, maps and unions are left out, and a note says so.
-- Types that floe does not have are read as the nearest one: durations as seconds, times of day and UUIDs as
+- Types that kinkajou does not have are read as the nearest one: durations as seconds, times of day and UUIDs as
   text, enums and dictionaries as their values. Decimals keep 9 digits after the point. A column of integers that need more than 63 bits becomes text.
 - GeoJSON is read whole, by one thread. Nested properties become JSON text.
 - Written Parquet and Arrow store decimals as decimals, times in milli-, micro- or nanoseconds, and geometry as WKB
@@ -129,8 +134,8 @@ Points, lines, polygons, their multi-versions and collections. `geom()` reads WK
 | `geohash(point, n)` | null for other shapes; use `centroid` |
 
 ```console
-$ floe 'stops.parquet | join (stops.csv | select other = stop, p = point(lon, lat)) on near(at, p, 7000)
-        | filter stop < other | select stop, other, m = round(distance_m(at, p))'
+$ kj 'stops.parquet | join (stops.csv | select other = stop, p = point(lon, lat)) on near(at, p, 7000)
+      | filter stop < other | select stop, other, m = round(distance_m(at, p))'
 stop      other        m  
 str       str        int  
 ────────  ────────  ────  
@@ -149,7 +154,7 @@ Cacilhas  Rossio    2977
   beyond 180 and 90 degrees, or in a system known to be another one, are an error; small numbers in an unknown
   system cannot be told from degrees.
 - **Coordinate systems** are carried along from file to file and compared: joining EPSG:3857 with longitudes is an
-  error. floe does not convert between them. GeoParquet stores them as PROJJSON, so a system known only by its
+  error. kinkajou does not convert between them. GeoParquet stores them as PROJJSON, so a system known only by its
   code, as from GeoJSON, is lost there, with a note; Arrow keeps it.
 - Z and M are dropped with a note. Collections are compared member by member, so an area covered only by two
   members together does not count as within the collection.
@@ -158,19 +163,19 @@ Cacilhas  Rossio    2977
 ## As a library
 
 ```
-use floe
+use kinkajou
 
 io main ()
-  fl = floe_new(0)                       # 0 = one thread per CPU
-  df = floe_query(fl, fmt "trips.csv | group city agg n = count()")
-  if df == 0; println "{fl.err:s}"; exit(1); end
+  kj = kj_new(0)                       # 0 = one thread per CPU
+  df = kj_query(kj, fmt "trips.csv | group city agg n = count()")
+  if df == 0; println "{kj.err:s}"; exit(1); end
   for row in 0..df.n
-    println "{floe_text(fl, df, row, 0):s} {floe_int(df, row, 1)}"
+    println "{kj_text(kj, df, row, 0):s} {kj_int(df, row, 1)}"
   end
 ```
 
-`floe_register(fl, name, df)` makes a result available to later queries as `@name`, and
-`floe_save(fl, df, path)` writes it in the format the name asks for.
+`kj_register(kj, name, df)` makes a result available to later queries as `@name`, and
+`kj_save(kj, df, path)` writes it in the format the name asks for.
 [examples/top_cities.ultra](examples/top_cities.ultra) is a complete program.
 
 ## Semantics worth knowing
@@ -204,7 +209,7 @@ query text ─ parse ─ bind types ─ push filters down ─ prune columns ─ 
                                              merge in parallel ─► frame ┘
 ```
 
-The code is cut into layers, each a directory of [lib/floe](lib/floe) that only uses itself and the ones above it in
+The code is cut into layers, each a directory of [lib/kinkajou](lib/kinkajou) that only uses itself and the ones above it in
 this table. `lib.ultra` on top of them is the public API, and the command line in [cli](cli) is one of its users.
 
 | layer | | modules |
@@ -215,7 +220,7 @@ this table. `lib.ultra` on top of them is the public API, and the command line i
 | `core` | what the layers below share | `ctx` the session and its error, `pool` threads, `frame` tables in memory, `source` a file being read |
 | `query` | from text to a typed plan | `parse`, `ast`, `types` and `bind`, `optimize`, `explain` |
 | `engine` | running a plan | `run` cuts it into stages and restarts them when a type was wrong; `program` compiles a stage to code over registers, `stage` runs it, `kernels` do the work; `collect`, `group` and `topk` are the sinks, `join` and `geo_join` the probes, `sort` a parallel merge sort |
-| `format` | files | `open` finds the reader: `csv`, `parquet`, `arrow` or `geojson`; `columnar` is what Parquet and Arrow share, `convert` turns their types into floe's; `write` finds the writer, `encode` is what the binary ones share |
+| `format` | files | `open` finds the reader: `csv`, `parquet`, `arrow` or `geojson`; `columnar` is what Parquet and Arrow share, `convert` turns their types into kinkajou's; `write` finds the writer, `encode` is what the binary ones share |
 
 - **CSV**: workers take turns reading 256 KB blocks, cut at record boundaries by quote parity, and parse them in
   parallel. Memory does not grow with the file.
@@ -230,11 +235,11 @@ The layers meet in a few places where one side calls the other through a functio
 
 | to add | write | and hook it up in |
 |---|---|---|
-| a format to read | an `open` that fills in the columns of a `Src` and its `scan` ([source](lib/floe/core/source.ultra)); a columnar format calls `cols_new` instead, and gives a `ColFile` its `fetch` and `part` ([columnar](lib/floe/format/columnar.ultra)) | `sniff` and `src_open` in [open](lib/floe/format/open.ultra) |
-| a format to write | a function from a frame to an `Out`; with a `WriteJob` its columns are encoded in parallel ([encode](lib/floe/format/encode.ultra)) | `Of` in [write](lib/floe/format/write.ultra) |
-| an end for a stage | the three functions of `stage_sink`: `open`, `take`, `finish` ([program](lib/floe/engine/program.ultra)) | `exec_plan` in [run](lib/floe/engine/run.ultra) |
-| a kind of join | a function that finds the pairs, passed to `join_emit` ([join](lib/floe/engine/join.ultra)) | `node_add` in [run](lib/floe/engine/run.ultra) |
-| a function | a kernel in [kernels](lib/floe/engine/kernels.ultra) or [geo_kernels](lib/floe/engine/geo_kernels.ultra) | its name in [parse](lib/floe/query/parse.ultra), `Op` and its text in [ast](lib/floe/query/ast.ultra), its type in [types](lib/floe/query/types.ultra), the call in [stage](lib/floe/engine/stage.ultra), and [program](lib/floe/engine/program.ultra) if its results live in the memory of a batch |
+| a format to read | an `open` that fills in the columns of a `Src` and its `scan` ([source](lib/kinkajou/core/source.ultra)); a columnar format calls `cols_new` instead, and gives a `ColFile` its `fetch` and `part` ([columnar](lib/kinkajou/format/columnar.ultra)) | `sniff` and `src_open` in [open](lib/kinkajou/format/open.ultra) |
+| a format to write | a function from a frame to an `Out`; with a `WriteJob` its columns are encoded in parallel ([encode](lib/kinkajou/format/encode.ultra)) | `Of` in [write](lib/kinkajou/format/write.ultra) |
+| an end for a stage | the three functions of `stage_sink`: `open`, `take`, `finish` ([program](lib/kinkajou/engine/program.ultra)) | `exec_plan` in [run](lib/kinkajou/engine/run.ultra) |
+| a kind of join | a function that finds the pairs, passed to `join_emit` ([join](lib/kinkajou/engine/join.ultra)) | `node_add` in [run](lib/kinkajou/engine/run.ultra) |
+| a function | a kernel in [kernels](lib/kinkajou/engine/kernels.ultra) or [geo_kernels](lib/kinkajou/engine/geo_kernels.ultra) | its name in [parse](lib/kinkajou/query/parse.ultra), `Op` and its text in [ast](lib/kinkajou/query/ast.ultra), its type in [types](lib/kinkajou/query/types.ultra), the call in [stage](lib/kinkajou/engine/stage.ultra), and [program](lib/kinkajou/engine/program.ultra) if its results live in the memory of a batch |
 
 State that a worker keeps for one of these hangs off an untyped slot of `Worker`, which only the module that made it
 looks into. `tools/modules.py` checks the layers, that every module imports exactly what it uses and compiles on its
@@ -245,16 +250,16 @@ a 16-bit length, pointing into the read buffer until something has to keep them.
 
 ## Testing
 
-- `tests/fuzz.py` generates random CSVs and pipelines and compares floe byte for byte with a naive
+- `tests/fuzz.py` generates random CSVs and pipelines and compares kinkajou byte for byte with a naive
   reference interpreter in Python, with block sizes down to one byte and 1 to 12 threads. The last
-  full run, 19,625 cases, had no mismatches.
+  full run, 19,652 cases, had no mismatches.
 - `tests/format_fuzz.py` writes random tables with PyArrow, Polars and DuckDB in random encodings, codecs and page
-  layouts and compares what floe reads; then the other way round, with floe writing and the others reading.
+  layouts and compares what kinkajou reads; then the other way round, with kinkajou writing and the others reading.
   Filters on Parquet, where row groups are skipped, are compared with the same filters on Arrow, where none are.
 - `tests/geo_fuzz.py` compares predicates, measures and spatial joins with GEOS on shapes that like to touch,
-  overlap and degenerate. Where the two disagree, exact rational arithmetic decides; so far always for floe.
+  overlap and degenerate. Where the two disagree, exact rational arithmetic decides; so far always for kinkajou.
 - About 15,000 files with random damage gave an error or a result, never a crash. That is a test of robustness, not a
-  security audit: do not feed floe hostile files where that matters.
+  security audit: do not feed kinkajou hostile files where that matters.
 - `tests/*.ultra` are unit and end-to-end tests.
 - `models/pool.ultra` is a model of the thread pool's hand-off protocol, checked over every
   interleaving with `ultra check`. It checks the design, not the compiled code.
@@ -263,7 +268,7 @@ a 16-bit length, pointing into the read buffer until something has to keep them.
 
 CSV, 5 million rows, 232 MB:
 
-| query | floe | DuckDB | Polars |
+| query | kinkajou | DuckDB | Polars |
 |---|---:|---:|---:|
 | count | 67 ms, 15 MB | 382 ms, 307 MB | 23 ms, 288 MB |
 | sum + mean | 151 ms, 18 MB | 436 ms, 339 MB | 137 ms, 336 MB |
@@ -277,7 +282,7 @@ CSV, 5 million rows, 232 MB:
 
 The same rows as Parquet, written by DuckDB, 73 MB:
 
-| query | floe | DuckDB | Polars |
+| query | kinkajou | DuckDB | Polars |
 |---|---:|---:|---:|
 | count | 9 ms, 2 MB | 36 ms, 72 MB | 6 ms, 71 MB |
 | sum + mean | 58 ms, 56 MB | 49 ms, 105 MB | 31 ms, 151 MB |
@@ -291,7 +296,7 @@ The same rows as Parquet, written by DuckDB, 73 MB:
 
 Two million points in Parquet, joined to 2,500 polygons of 64 corners in GeoJSON, counted per polygon:
 
-| floe | floe, 1 thread | GeoPandas 1.2.1 |
+| kinkajou | kinkajou, 1 thread | GeoPandas 1.2.1 |
 |---:|---:|---:|
 | 425 ms, 90 MB | 1,820 ms, 77 MB | 2,839 ms |
 
@@ -301,7 +306,7 @@ their memory includes them.
 
 - On CSV, queries that stream (scans, filters, joins to a small table, top-K) are roughly level with Polars,
   apart from a bare `count`, ahead of DuckDB, and need under 20 MB, however large the file.
-- On Parquet floe is the slowest of the three in nearly every query: about level to 2.5 times slower than DuckDB when streaming,
+- On Parquet kinkajou is the slowest of the three in nearly every query: about level to 2.5 times slower than DuckDB when streaming,
   3 to 4 times when grouping or sorting. Eight bytes for every cell is simple, but it is a lot of memory to move.
 - High-cardinality grouping is the weak spot everywhere, and hungrier than both.
 - This is one machine and one data set.
@@ -322,18 +327,7 @@ The header of [bench/run.py](bench/run.py) says how to reproduce this.
 ## About UltraLang
 
 Ultra is young and moves fast, which is why the compiler commit is pinned. It already ships `ultracsv` and
-`ultrasql` among its examples; floe shares no code with them. Its
-repository had no license file at the pinned commit, so check with its author before
-redistributing anything built with it.
+`ultrasql` among its examples; kinkajou shares no code with them. Its repository got the MIT license on 2026-12-24,
+after the pinned commit, so move to a newer one before redistributing anything built with it.
 
-Things that cost time while writing floe, all at that commit:
-
-- There are no hardware floats, no high half of a product, no bit counting, no positioned reads and no calls through a
-  function reference.
-  floe adds them; see [toolchain/README.md](toolchain/README.md).
-- A slice such as `name[..n]` passed to a `bytes` parameter silently arrives empty; copy it first.
-  A string literal passed there is worse: it is read as if it were the header of a `bytes`. It needs `fmt "..."`.
-- `else x.field = v` on one line does not compile, and says "undefined identifier".
-- `fd_open` for writing neither creates nor empties the file.
-- `sleep_us` is documented but does not compile, and there is no futex, so idle threads wait on an empty poll.
-- `mem_find` with a two-byte needle ran about 40 times slower than the one-byte `mem_find_u8`.
+What writing kinkajou taught us about the language, good and bad, is in [docs/ultra-notes.md](docs/ultra-notes.md).

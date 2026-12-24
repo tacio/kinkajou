@@ -1,5 +1,5 @@
 # Numbers, string views and the type lattice.
-use floe
+use kinkajou
 
 io scan (s: bytes) -> bytes
   o = alloc Num

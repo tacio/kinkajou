@@ -603,7 +603,7 @@ io write_parquet (c: Ctx, fr: Frame, o: Out) -> i64
     tw_bin(b, h, 2, bytes_ptr(geo), geo.len)
     bytes_push_u8(b, 0)
   end
-  f = tw_bin(b, f, 6, "floe", 4)
+  f = tw_bin(b, f, 6, "kinkajou", 8)
   # Bounds follow the order of the type.
   f = tw_list(b, f, 7, Tt.Struct, nc)
   for i in 0..nc; pq_logic_end(b, 1); end

@@ -1,9 +1,9 @@
-# floe as a library: build a small frame, join a big file against it, then
+# kinkajou as a library: build a small frame, join a big file against it, then
 # walk the result. Build and run from the repository root:
 #
 #   .toolchain/ultra build examples/top_cities.ultra --lib-dir lib -o top_cities
 #   ./top_cities trips.csv
-use floe
+use kinkajou
 
 io main ()
   if arg_count != 1
@@ -11,22 +11,22 @@ io main ()
     exit(2)
   end
   trips = str_dup(arg_ptr(0), arg_len(0))
-  fl = floe_new(0)
+  kj = kj_new(0)
 
   # Results are frames, and a registered frame is a source like any file.
-  busy = floe_query(fl, fmt "{trips:s} | group city agg trips = count() | sort trips desc | head 3")
+  busy = kj_query(kj, fmt "{trips:s} | group city agg trips = count() | sort trips desc | head 3")
   if busy == 0
-    println "{fl.err:s}"
+    println "{kj.err:s}"
     exit(1)
   end
-  floe_register(fl, fmt "busy", busy)
+  kj_register(kj, fmt "busy", busy)
 
-  df = floe_query(fl, fmt "{trips:s} | join semi @busy on city | group city agg fare = mean(fare), tips = sum(tip) | sort tips desc")
+  df = kj_query(kj, fmt "{trips:s} | join semi @busy on city | group city agg fare = mean(fare), tips = sum(tip) | sort tips desc")
   if df == 0
-    println "{fl.err:s}"
+    println "{kj.err:s}"
     exit(1)
   end
   for row in 0..df.n
-    println "{floe_text(fl, df, row, 0):s}: mean fare {floe_text(fl, df, row, 1):s}, tips {floe_text(fl, df, row, 2):s}"
+    println "{kj_text(kj, df, row, 0):s}: mean fare {kj_text(kj, df, row, 1):s}, tips {kj_text(kj, df, row, 2):s}"
   end
   exit(0)

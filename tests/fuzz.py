@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Differential fuzzer: random CSVs and random pipelines, floe vs. a reference.
+"""Differential fuzzer: random CSVs and random pipelines, kinkajou vs. a reference.
 
-The reference interpreter below follows README.md, not floe's source: it works
+The reference interpreter below follows README.md, not kinkajou's source: it works
 on rows of exact Fractions instead of columns of scaled integers, and on Python's
 floats and dates. Output must match byte for byte, at random block sizes and
 thread counts.
 
-    tests/fuzz.py path/to/floe [--cases N] [--seed S]
+    tests/fuzz.py path/to/kj [--cases N] [--seed S]
 """
 import argparse, datetime, math, os, random, re, subprocess, sys, tempfile
 from fractions import Fraction as F
@@ -701,11 +701,11 @@ def stops_early(verbs):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("floe")
+    ap.add_argument("kj")
     ap.add_argument("--cases", type=int, default=500)
     ap.add_argument("--seed", type=int, default=None)
     a = ap.parse_args()
-    floe = os.path.abspath(a.floe)
+    kj = os.path.abspath(a.kj)
     base = a.seed if a.seed is not None else random.randrange(10**9)
     ran = overflow = restarts = 0
     verbs = {}
@@ -728,7 +728,7 @@ def main():
                     q.append(text)
                 want = render(t)
             except OverflowError:
-                # floe has a little more headroom and skips unused columns, so it
+                # kinkajou has a little more headroom and skips unused columns, so it
                 # may succeed; if it fails it must say why.
                 overflow += 1
                 q += [LAST[0]] if LAST[0] else []
@@ -741,7 +741,7 @@ def main():
             # Sniffing the separator is a heuristic; the fuzzer always means commas.
             opts += ["--sep", ","]
             try:
-                r = subprocess.run([floe, *opts, query], capture_output=True, timeout=30)
+                r = subprocess.run([kj, *opts, query], capture_output=True, timeout=30)
                 got, err, rc = r.stdout, r.stderr.decode(), r.returncode
             except subprocess.TimeoutExpired:
                 got, err, rc = b"", "TIMEOUT", -1
@@ -750,7 +750,7 @@ def main():
             if want is None:
                 want = b"a result or an out-of-range error"
             if got != want or rc != 0:
-                keep = os.path.join(tempfile.gettempdir(), f"floe-fuzz-{seed}")
+                keep = os.path.join(tempfile.gettempdir(), f"kinkajou-fuzz-{seed}")
                 os.makedirs(keep, exist_ok=True)
                 for p in (p1, p2):
                     with open(p, "rb") as f, open(os.path.join(keep, os.path.basename(p)), "wb") as g:
@@ -760,7 +760,7 @@ def main():
                     with open(os.path.join(keep, nm), "wb") as g:
                         g.write(b)
                 print(f"FAIL seed={seed} rc={rc} {err.strip()[:300]}")
-                print(f"  floe {' '.join(opts)} '{query}'")
+                print(f"  kj {' '.join(opts)} '{query}'")
                 w, g = want.split(b"\n"), got.split(b"\n")
                 for i in range(max(len(w), len(g))):
                     x, y = (w[i] if i < len(w) else None), (g[i] if i < len(g) else None)

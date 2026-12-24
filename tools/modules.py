@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the module structure of lib/floe, and write the imports.
+"""Check the module structure of lib/kinkajou, and write the imports.
 
     tools/modules.py           check; exit 1 if something is wrong
     tools/modules.py --fix     rewrite the `use` lines of every module, then check
@@ -7,7 +7,7 @@
 
 The rules:
 
-  * lib/floe is cut into layers, one directory each. A module may only use its own
+  * lib/kinkajou is cut into layers, one directory each. A module may only use its own
     layer and the ones before it in LAYERS.
   * A module imports exactly the modules whose names it mentions. Ultra itself is
     laxer: behind an umbrella such as lib.ultra a missing import goes unnoticed,
@@ -22,7 +22,7 @@ import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-LIB = ROOT / "lib" / "floe"
+LIB = ROOT / "lib" / "kinkajou"
 LAYERS = ["base", "codec", "geo", "core", "query", "engine", "format"]
 UMBRELLA = "lib"
 

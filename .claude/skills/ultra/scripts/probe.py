@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compile and run a snippet of Ultra: from standard input, or the file named.
 
-    probe.py <<'END' ... END      add `use floe` to try the engine's own functions
+    probe.py <<'END' ... END      add `use kinkajou` to try the engine's own functions
     probe.py file.ultra [args]
 
 Prints what the program prints, and its exit code. A program that crashes shows a
@@ -17,10 +17,10 @@ ROOT = pathlib.Path(__file__).resolve().parents[4]
 ULTRA = ROOT / ".toolchain" / "ultra"
 
 
-def run(main, args=(), cwd=None):
+def run(main, args=(), cwd=None, build=(ULTRA, "build"), lib=ROOT / "lib"):
     """(compiled?, output, exit code)"""
     exe = str(main) + ".bin"
-    c = subprocess.run([ULTRA, "build", main, "--lib-dir", ROOT / "lib", "-o", exe], capture_output=True, text=True)
+    c = subprocess.run([*build, main, "--lib-dir", lib, "-o", exe], capture_output=True, text=True)
     if c.returncode:
         return False, (c.stdout + c.stderr).replace(str(pathlib.Path(main).parent) + "/", ""), c.returncode
     try:

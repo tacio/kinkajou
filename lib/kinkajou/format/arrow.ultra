@@ -381,7 +381,7 @@ io ar_open (c: Ctx, s: Src, file) -> i64
     return ar_bad(c, s)
   end
   if ar.skipped.len > 0; bytes_push(c.note, fmt "lists, maps and unions are not supported; left out {ar.skipped:s}\n"); end
-  if s.names.len == 0; return fail(c, fmt "{s.path:s} has no columns that floe can read"); end
+  if s.names.len == 0; return fail(c, fmt "{s.path:s} has no columns that kinkajou can read"); end
   1
 
 # ---- buffers --------------------------------------------------------------

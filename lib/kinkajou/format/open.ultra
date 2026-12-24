@@ -25,7 +25,7 @@ io sniff (s: Src) -> i64
   if x == 0x31574F525241 && s.size > 8; return Fk.Arrow; end
   # A stream has no magic number, only the marker before the schema.
   if y == 0xFFFFFFFF && x >> 32 > 0; return Fk.ArrowStream; end
-  # Nothing else that floe reads starts with a brace.
+  # Nothing else that kinkajou reads starts with a brace.
   if js_peek(js_new(h, n)) == '{'; return Fk.GeoJson; end
   Fk.Csv
 

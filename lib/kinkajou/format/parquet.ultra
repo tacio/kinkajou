@@ -87,7 +87,7 @@ io pq_open (c: Ctx, s: Src) -> i64
   for i in 0..pq.elems[0].kids; pq_field(s, cf, pq, fmt "", 0, 0, names); end
   if pq.at != pq.elems.len || cf.rows.len > 0 && pq.leaves != names_left(names); return pq_bad(c, s); end
   if pq.skipped.len > 0; bytes_push(c.note, fmt "lists and maps are not supported; left out {pq.skipped:s}\n"); end
-  if s.names.len == 0; return fail(c, fmt "{s.path:s} has no columns that floe can read"); end
+  if s.names.len == 0; return fail(c, fmt "{s.path:s} has no columns that kinkajou can read"); end
   for i in 0..cf.fields.len
     f = cf.fields[i]
     x: PqElem = f.node

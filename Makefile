@@ -1,7 +1,7 @@
 ULTRA := .toolchain/ultra
 SRC := $(shell find lib cli -name '*.ultra')
 
-floe: $(ULTRA) $(SRC)
+kj: $(ULTRA) $(SRC)
 	@rm -f $@.new
 	$(ULTRA) build cli/main.ultra --lib-dir lib -o $@.new
 	@mv -f $@.new $@
@@ -11,7 +11,7 @@ $(ULTRA): toolchain/build.sh $(wildcard toolchain/*.patch)
 	@touch $@
 
 # The parts of `test`, `fuzz` and `formats` do not depend on each other: use make -j.
-UNIT := num_test floe_test formats_test
+UNIT := num_test kinkajou_test formats_test
 SHARDS := 1 2 3 4 5 6 7 8 9 10
 
 .PHONY: test modules model $(UNIT) fuzz-quick fuzz $(SHARDS:%=fuzz-%) formats format-fuzz geo-fuzz bench clean
@@ -24,24 +24,24 @@ modules: $(ULTRA)
 model: $(ULTRA)
 	$(ULTRA) check models/pool.ultra
 
-$(UNIT): floe
+$(UNIT): kj
 	$(ULTRA) test tests/$@.ultra
 
-fuzz-quick: floe
-	tests/fuzz.py ./floe --cases 300
+fuzz-quick: kj
+	tests/fuzz.py ./kj --cases 300
 
 fuzz: $(SHARDS:%=fuzz-%)
-$(SHARDS:%=fuzz-%): floe
-	tests/fuzz.py ./floe --cases 2000
+$(SHARDS:%=fuzz-%): kj
+	tests/fuzz.py ./kj --cases 2000
 
 # Against Arrow, Polars, DuckDB and GEOS, which uv fetches on the first run.
 formats: format-fuzz geo-fuzz
-format-fuzz geo-fuzz: floe
+format-fuzz geo-fuzz: kj
 	@command -v uv >/dev/null || { echo "make formats needs uv (https://docs.astral.sh/uv/)"; exit 1; }
-	tests/$(subst -,_,$@).py ./floe
+	tests/$(subst -,_,$@).py ./kj
 
-bench: floe
-	bench/run.py ./floe
+bench: kj
+	bench/run.py ./kj
 
 clean:
-	rm -f floe floe.new
+	rm -f kj kj.new

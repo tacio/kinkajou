@@ -1,21 +1,21 @@
 # Types, geometry and file formats through the library API. Comparisons with
 # other implementations live in tests/format_fuzz.py and tests/geo_fuzz.py.
 #   ultra test tests/formats_test.ultra
-use floe
+use kinkajou
 
 io temp (text: bytes, ext: bytes) -> bytes
-  path = fmt "/tmp/floe_formats_{clock_ns}{ext:s}"
+  path = fmt "/tmp/kinkajou_formats_{clock_ns}{ext:s}"
   file_write(path, text)
   path
 
 # The result of query q over a file with this text, as CSV, or the error.
 io ask (text: bytes, q: bytes) -> bytes
-  c = floe_new(1)
+  c = kj_new(1)
   path = temp(text, fmt ".txt")
-  fr = floe_query(c, fmt "{path:s} | {q:s}")
+  fr = kj_query(c, fmt "{path:s} | {q:s}")
   path_remove(path)
   if fr == 0; return fmt "error: {c.err:s}"; end
-  floe_csv(c, fr)
+  kj_csv(c, fr)
 
 io same (got: bytes, want: bytes) -> i64
   if str_eq(got, want); return 1; end
@@ -31,27 +31,27 @@ io refuses (text: bytes, what) -> i64
 
 # Save the result of a query in a format, read that back, and compare.
 io survives (text: bytes, q: bytes, ext: bytes) -> i64
-  c = floe_new(2)
+  c = kj_new(2)
   path = temp(text, fmt ".txt")
-  fr = floe_query(c, fmt "{path:s} | {q:s}")
+  fr = kj_query(c, fmt "{path:s} | {q:s}")
   path_remove(path)
   if fr == 0
     println "{c.err:s}"
     return 0
   end
-  want = floe_csv(c, fr)
+  want = kj_csv(c, fr)
   out = fmt "{path:s}{ext:s}"
-  if floe_save(c, fr, out) == 0
+  if kj_save(c, fr, out) == 0
     println "{c.err:s}"
     return 0
   end
-  back = floe_query(c, out)
+  back = kj_query(c, out)
   path_remove(out)
   if back == 0
     println "{c.err:s}"
     return 0
   end
-  same(floe_csv(c, back), want)
+  same(kj_csv(c, back), want)
 
 test floats_print_the_shortest_text_that_reads_back
   assert_eq(same(ask(fmt "a\n0.1\n1e300\n2.5\n", fmt "select f = float(a) * 3, g = float(str(a))"), fmt "f,g\n0.30000000000000004,0.1\n3e+300,1e+300\n7.5,2.5\n"), 1)
@@ -84,13 +84,13 @@ test distances_on_the_globe
 end
 
 test a_spatial_join_finds_the_area_around_each_point
-  c = floe_new(2)
+  c = kj_new(2)
   areas = temp(fmt "name,w\nleft,\"POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))\"\nright,\"POLYGON ((2 0, 4 0, 4 2, 2 2, 2 0))\"\n", fmt ".csv")
   pts = temp(fmt "id,x,y\n1,1,1\n2,3,1\n3,9,9\n4,2,1\n", fmt ".csv")
   q = fmt "{pts:s} | join left ({areas:s} | select name, g = geom(w)) on intersects(point(x, y), g) | select id, name"
-  fr = floe_query(c, q)
+  fr = kj_query(c, q)
   assert_eq(fr != 0, 1)
-  assert_eq(same(floe_csv(c, fr), fmt "id,name\n1,left\n2,right\n3,\n4,left\n4,right\n"), 1)
+  assert_eq(same(kj_csv(c, fr), fmt "id,name\n1,left\n2,right\n3,\n4,left\n4,right\n"), 1)
   path_remove(areas)
   path_remove(pts)
 end
@@ -115,16 +115,16 @@ test geojson_in_and_out
 end
 
 test coordinate_systems_are_kept_and_compared
-  c = floe_new(1)
+  c = kj_new(1)
   path = temp(fmt "{{\"type\":\"FeatureCollection\",\"crs\":{{\"type\":\"name\",\"properties\":{{\"name\":\"urn:ogc:def:crs:EPSG::31983\"}}}},\"features\":[{{\"type\":\"Feature\",\"properties\":{{}},\"geometry\":{{\"type\":\"Point\",\"coordinates\":[1,2]}}}}]}}", fmt ".geojson")
-  fr = floe_query(c, path)
+  fr = kj_query(c, path)
   assert_eq(same(fr.cols[0].crs, fmt "EPSG:31983"), 1)
   out = fmt "{path:s}.arrow"
-  assert_eq(floe_save(c, fr, out), 1)
-  back = floe_query(c, out)
+  assert_eq(kj_save(c, fr, out), 1)
+  back = kj_query(c, out)
   assert_eq(same(back.cols[0].crs, fmt "EPSG:31983"), 1)
   # Metres on the globe need longitudes and latitudes.
-  assert_eq(floe_query(c, fmt "{out:s} | select a = area_m2(geometry)"), 0)
+  assert_eq(kj_query(c, fmt "{out:s} | select a = area_m2(geometry)"), 0)
   path_remove(path)
   path_remove(out)
 end
@@ -133,13 +133,13 @@ test row_groups_that_cannot_match_are_skipped
   b = bytes_new(1 << 22)
   bytes_push(b, "i\n")
   for i in 0..600000; bytes_push(b, fmt "{i}\n"); end
-  c = floe_new(4)
+  c = kj_new(4)
   path = temp(b, fmt ".csv")
-  fr = floe_query(c, path)
+  fr = kj_query(c, path)
   out = fmt "{path:s}.parquet"
-  assert_eq(floe_save(c, fr, out), 1)
-  got = floe_query(c, fmt "{out:s} | filter i >= 599998 or i == 3 | agg s = sum(i)")
-  assert_eq(floe_int(got, 0, 0), 599998 + 599999 + 3)
+  assert_eq(kj_save(c, fr, out), 1)
+  got = kj_query(c, fmt "{out:s} | filter i >= 599998 or i == 3 | agg s = sum(i)")
+  assert_eq(kj_int(got, 0, 0), 599998 + 599999 + 3)
   assert_eq(c.groups, 3)
   assert_eq(c.groups_read, 2)
   path_remove(path)
@@ -147,12 +147,12 @@ test row_groups_that_cannot_match_are_skipped
 end
 
 test bounds_are_compared_with_every_digit_of_a_constant
-  c = floe_new(1)
+  c = kj_new(1)
   path = temp(fmt "a\n0.1\n0.1\n", fmt ".csv")
   out = fmt "{path:s}.parquet"
-  assert_eq(floe_save(c, floe_query(c, fmt "{path:s} | select f = float(a) / 3"), out), 1)
-  assert_eq(floe_query(c, fmt "{out:s} | filter f == 0.03333333333333333").n, 2)
-  assert_eq(floe_query(c, fmt "{out:s} | filter f <= 0.03333333333333333").n, 2)
+  assert_eq(kj_save(c, kj_query(c, fmt "{path:s} | select f = float(a) / 3"), out), 1)
+  assert_eq(kj_query(c, fmt "{out:s} | filter f == 0.03333333333333333").n, 2)
+  assert_eq(kj_query(c, fmt "{out:s} | filter f <= 0.03333333333333333").n, 2)
   path_remove(path)
   path_remove(out)
 end

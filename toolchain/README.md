@@ -1,6 +1,6 @@
 # The compiler
 
-floe builds with UltraLang at commit `75a9184` plus the patches in this directory. `build.sh` fetches the seed
+kinkajou builds with UltraLang at commit `75a9184` plus the patches in this directory. `build.sh` fetches the seed
 compiler of release v0.83.0 (checking its SHA-256) and the source, applies the patches, and bootstraps until the
 compiler reproduces itself. The result goes to `.toolchain/`; nothing is installed.
 
@@ -38,11 +38,14 @@ inside `thread_spawn`.
 `fn_call` cannot check the number of arguments: too few leave the rest of the parameters undefined. It has the same
 targets as the arithmetic above, and `tests/lang/fn_refs.ultra` tests it.
 
-## Before proposing it upstream
+## What upstream has now
 
-- **Rebase.** Later commits require functions to declare their effects, which changes the signatures these
-  functions would need, and floe's own code with them. That is why the commit is pinned.
-- **Other targets.** ARM64, WebAssembly, the C backend and the JIT need their versions of both patches.
-- **A design discussion.** Bit patterns in an `i64` were the smallest change that works. The author may well prefer
-  a real float type, and typed references such as `Ref<fn(i64, i64)>` that let the compiler count arguments.
-- **License.** The repository had none at this commit. Ask the author first.
+Upstream has since gone its own way, and mostly a better one. As of 2026-12-24 its main branch has a native `f64` type,
+`fn_ref` with `call_ind`, and the MIT license, which this commit is older than. What is left of the patches there:
+
+- `io_pread`, `umulh`, `clz` and `ctz`, for which there is no replacement yet.
+- `call_ind` takes four arguments and refuses functions that do I/O. We need five, and I/O.
+
+So the next step is to move to a newer commit and drop what it makes unnecessary, not to propose these patches. That
+changes every signature, because functions have to declare their effects now.
+[docs/ultra-notes.md](../docs/ultra-notes.md) has the details, and what else we would like to show the author.

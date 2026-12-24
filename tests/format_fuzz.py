@@ -3,14 +3,14 @@
 # requires-python = ">=3.9"
 # dependencies = ["pyarrow>=19", "polars>=1.0", "duckdb>=1.5", "geopandas>=1.0", "shapely>=2.0", "numpy"]
 # ///
-"""Check that floe reads and writes the same data as Arrow, Polars and DuckDB.
+"""Check that kinkajou reads and writes the same data as Arrow, Polars and DuckDB.
 
-    tests/format_fuzz.py ./floe [--cases N] [--seed S] [--only KIND]
+    tests/format_fuzz.py ./kj [--cases N] [--seed S] [--only KIND]
 
 parquet, arrow  random tables with columns of every type, written by Arrow in
                 random encodings, codecs, page formats and group sizes
 other           files written by Polars and DuckDB, which prefer other encodings
-write           the same through floe's own writers, read by the other three
+write           the same through kinkajou's own writers, read by the other three
 prune           filters on Parquet, which skips row groups by their statistics,
                 against the same on Arrow, which reads everything
 geo, geojson    GeoParquet, GeoArrow and GeoJSON, both ways
@@ -36,7 +36,7 @@ WORDS = ["", "a", "Zürich", "São Paulo", 'quo"te', "new\nline", "comma, here",
 
 
 def iso(v, digits, utc):
-    """An integer number of 10^-digits seconds, printed the way floe does."""
+    """An integer number of 10^-digits seconds, printed the way kinkajou does."""
     p = 10 ** digits
     s, f = divmod(v, p)
     days, s = divmod(s, 86400)
@@ -77,7 +77,7 @@ class Gen:
         return [self.r.randint(a, b) for _ in range(n)]
 
     def column(self, n, kinds):
-        """An Arrow array, and the values floe should show for it."""
+        """An Arrow array, and the values kinkajou should show for it."""
         r = self.r
         k = r.choice(kinds)
         big = 2 ** 62 - 1
@@ -93,7 +93,7 @@ class Gen:
             v = self.ints(n, -big, big)
             return pa.array(v, pa.int64()), v
         if k in ("wide", "uwide"):
-            # Some values need more than floe's 63 bits: the column becomes text.
+            # Some values need more than kinkajou's 63 bits: the column becomes text.
             v = self.ints(n, -(2 ** 63), 2 ** 63 - 1) if k == "wide" else self.ints(n, 0, 2 ** 64 - 1)
             want = v if all(abs(x) <= big for x in v) else [str(x) for x in v]
             return pa.array(v, pa.int64() if k == "wide" else pa.uint64()), ("wide", v)
@@ -205,7 +205,7 @@ def settle(want, coarse=None):
     return out
 
 
-def floe(exe, query, *opts, data=None):
+def kj(exe, query, *opts, data=None):
     p = subprocess.run([exe, *opts, query], input=data, capture_output=True)
     return p.returncode, p.stdout, p.stderr.decode()
 
@@ -214,7 +214,7 @@ def read(exe, path, r, data=None):
     opts = ["--json", "--threads", str(r.choice([1, 3, 8]))]
     if r.random() < 0.5:
         opts += ["--block", str(r.choice([7, 64, 1000]))]
-    rc, out, err = floe(exe, path, *opts, data=data)
+    rc, out, err = kj(exe, path, *opts, data=data)
     if rc:
         raise AssertionError(f"rc {rc}: {err}")
     return [json.loads(l, parse_float=str) for l in out.decode().splitlines()]
@@ -284,7 +284,7 @@ def parquet_case(exe, tmp, r):
     except (pa.ArrowException, NotImplementedError, OSError) as e:
         return None
     if opt.get("use_deprecated_int96_timestamps"):
-        # These carry no zone, and floe reads them to the microsecond.
+        # These carry no zone, and kinkajou reads them to the microsecond.
         want = {k: (*v[:3], False) if isinstance(v, tuple) else v for k, v in want.items()}
         coarse = lambda dg: 6
     else:
@@ -324,7 +324,7 @@ def arrow_case(exe, tmp, r):
 
 
 def shown(t):
-    """The columns of an Arrow table as floe would show them."""
+    """The columns of an Arrow table as kinkajou would show them."""
     out = {}
     for f, c in zip(t.schema, t.columns):
         y = f.type
@@ -380,7 +380,7 @@ def write_case(exe, tmp, r):
     path = os.path.join(tmp, "out." + kind)
     if os.path.exists(path):
         os.remove(path)
-    rc, out, err = floe(exe, src, *(["--arrow"] if kind == "stdout" else ["-o", path]), "--threads", str(r.choice([1, 4])), *(["--block", "7"] if r.random() < 0.3 else []))
+    rc, out, err = kj(exe, src, *(["--arrow"] if kind == "stdout" else ["-o", path]), "--threads", str(r.choice([1, 4])), *(["--block", "7"] if r.random() < 0.3 else []))
     assert rc == 0, err
     if kind == "stdout":
         open(path, "wb").write(out)
@@ -438,7 +438,7 @@ def other_case(exe, tmp, r):
 
 
 def literal(r, f, v):
-    """A constant of floe's language near one of the values of a column."""
+    """A constant of kinkajou's language near one of the values of a column."""
     y = f.type
     if pa.types.is_timestamp(y):
         return json.dumps(iso(v, 6, y.tz is not None))
@@ -501,8 +501,8 @@ def prune_case(exe, tmp, r):
         w.write_table(t)
     for _ in range(4):
         c = condition(r, t)
-        a = floe(exe, f"{p} | filter {c}", "--csv", "--time")
-        b = floe(exe, f"{q} | filter {c}", "--csv")
+        a = kj(exe, f"{p} | filter {c}", "--csv", "--time")
+        b = kj(exe, f"{q} | filter {c}", "--csv")
         assert a[0] == b[0], f"{c}: {a[2]} / {b[2]}"
         assert a[1] == b[1], f"filter {c}: {a[1].count(10)} lines, not {b[1].count(10)}"
         if a[0] == 0:
@@ -549,7 +549,7 @@ def same_shape(got, want):
 
 
 def geo_rows(exe, path, r, col="geometry"):
-    rc, out, err = floe(exe, path, "--json", "--threads", str(r.choice([1, 4])))
+    rc, out, err = kj(exe, path, "--json", "--threads", str(r.choice([1, 4])))
     assert rc == 0, err
     return [json.loads(l) for l in out.decode().splitlines()]
 
@@ -594,9 +594,9 @@ def geo_case(exe, tmp, r):
     for i, x in enumerate(want):
         y = rows[i]["geometry"]
         assert same_shape(y, x), f"{kind} row {i}: {y} not {x}"
-    # Through floe's writer and back into GeoPandas, coordinate system included.
+    # Through kinkajou's writer and back into GeoPandas, coordinate system included.
     out = os.path.join(tmp, "o.parquet")
-    rc, _, err = floe(exe, path, "-o", out)
+    rc, _, err = kj(exe, path, "-o", out)
     assert rc == 0, err
     d = geopandas.read_parquet(out)
     for i, x in enumerate(want):
@@ -612,7 +612,7 @@ def geo_case(exe, tmp, r):
     ok = [w is not None and w.geom_type != "GeometryCollection" for w in want]
     hits = [i for i, w in enumerate(want) if ok[i] and op(w, box)]
     for f in (path, out):
-        rc, got, err = floe(exe, f'{f} | {q}', "--csv", "--time")
+        rc, got, err = kj(exe, f'{f} | {q}', "--csv", "--time")
         if rc and "coordinate" in err:
             continue
         assert rc == 0, err
@@ -679,7 +679,7 @@ def geojson_case(exe, tmp, r):
     geo = "geometry_2" if any("geometry" in f["properties"] for f in feats) else "geometry"
     check(geo_rows(exe, path, r), geo)
     out = os.path.join(tmp, r.choice(["o.geojson", "o.geojsonl"]))
-    rc, _, err = floe(exe, path, "-o", out)
+    rc, _, err = kj(exe, path, "-o", out)
     assert rc == 0, err
     d = json.load(open(out))["features"] if out.endswith("n") else [json.loads(l) for l in open(out)]
     check([{**f["properties"], geo: f["geometry"]} for f in d], geo)
@@ -688,7 +688,7 @@ def geojson_case(exe, tmp, r):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("floe")
+    ap.add_argument("kj")
     ap.add_argument("--cases", type=int, default=100)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--only")
@@ -703,7 +703,7 @@ def main():
             for i in range(o.cases):
                 seed = f"{name}/{o.seed}/{i}"
                 try:
-                    done += job(o.floe, tmp, random.Random(seed)) is not None
+                    done += job(o.kj, tmp, random.Random(seed)) is not None
                 except (AssertionError, pa.ArrowException) as e:
                     bad += 1
                     if bad <= 8:

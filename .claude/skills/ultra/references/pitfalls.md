@@ -39,7 +39,7 @@ kept. Every `fmt` makes a new `bytes`, and nothing frees it. `{{` and `}}` print
 | overflow | wraps |
 | `1 << 64` | 1: only the low six bits of the count are used |
 | `>>` | keeps the sign; `ushr(a, n)` does not. `ult ule ugt uge` compare without sign |
-| `fn f (x: 0..10)` | the range is not enforced when `io` code calls it |
+| `fn f (x: 0..10) -> 0..5` | neither range is enforced, and `ultra check` does not notice a result outside |
 
 ## Structs, vectors, types
 
@@ -59,6 +59,15 @@ kept. Every `fmt` makes a new `bytes`, and nothing frees it. `{{` and `}}` print
 `alloc` and `buf_alloc` return zeroed memory. `mk().x` works, except after `fn_call(...)`: assign its result to a typed
 variable first.
 
+## Names
+
+| you write | what happens |
+|---|---|
+| `io min (a, b)`, also `max add sub mul div rem mod eq ne lt le gt ge and or xor shl shr` | silent: calls go to the built-in, never to yours |
+| `io abs`, `not`, `neg`, `sel`, `call`, `array`, `exit`, `clock_ns` | an error about the arguments of the built-in |
+| `io new`, `io alloc` | error, "unknown struct in alloc/new" |
+| any of these as a variable | fine, except `exit`, `end`, `if`, `match` and `use` |
+
 ## Modules
 
 - All names of a program share one space. Two modules that define the same name: "ambiguous symbol", where it is used.
@@ -73,8 +82,12 @@ variable first.
 
 - `fd_open(path, 1)` neither creates the file nor empties it. `file_write(path, fmt "")` first.
 - `arg_ptr(0)` is the first argument, not the program.
-- `sleep_us` is in the spec and does not compile. There is no futex. floe sleeps in an empty poll, see `idle` in
-  `lib/floe/core/pool.ultra`.
+- `sleep_us` is in the spec and does not compile. There is no futex. kinkajou sleeps in an empty poll, see `idle` in
+  `lib/kinkajou/core/pool.ultra`.
 - `thread_join` returns the result of the thread and unmaps its heap: `bytes`, structs and vectors made there are gone.
 - `ultra test` has no `--lib-dir`; it finds `./lib` of a parent directory, or set `ULTRA_LIB_PATH`.
-- A binary contains its source (`ultra pull`), so a changed comment changes its hash. The same source always gives the same file.
+- A binary contains its source (`ultra pull`) without the comments, and builds again from it to the same bytes. Changing the
+  text of a comment changes nothing; adding or removing a line does.
+- It also contains the paths given to the compiler. Use relative ones: absolute paths show who built it, and make the result
+  differ from folder to folder.
+- `ultra build` does not replace a file: "build destination already exists". Delete the old one first.

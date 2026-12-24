@@ -3,9 +3,9 @@
 # requires-python = ">=3.9"
 # dependencies = ["shapely>=2.0", "numpy"]
 # ///
-"""Check floe's geometry against Shapely (GEOS).
+"""Check kinkajou's geometry against Shapely (GEOS).
 
-    tests/geo_fuzz.py ./floe [--rows N] [--seed S]
+    tests/geo_fuzz.py ./kj [--rows N] [--seed S]
 
 Shapes live on a small integer grid, which makes shared corners, touching edges
 and points on borders the rule rather than the exception. A second set repeats
@@ -91,8 +91,8 @@ class Gen:
 
 # ---- an exact second opinion ----
 #
-# GEOS rounds here and there, so when it disagrees with floe the question is
-# settled in rational arithmetic, by a different method than floe's: polygons
+# GEOS rounds here and there, so when it disagrees with kinkajou the question is
+# settled in rational arithmetic, by a different method than kinkajou's: polygons
 # are cut into vertical slabs and compared by area.
 
 def edges(g):
@@ -193,10 +193,10 @@ def agree(got, says, exact, what, *info):
     check(got == says, f"{what}: shapely says {says}, exactly {exact()}", *info)
 
 
-def run(floe, query, *opts):
-    p = subprocess.run([floe, "--json", *opts, query], capture_output=True, text=True)
+def run(kj, query, *opts):
+    p = subprocess.run([kj, "--json", *opts, query], capture_output=True, text=True)
     if p.returncode:
-        sys.exit(f"floe failed: {p.stderr}\n{query}")
+        sys.exit(f"kinkajou failed: {p.stderr}\n{query}")
     return [json.loads(l) for l in p.stdout.splitlines()]
 
 
@@ -244,14 +244,14 @@ def check(ok, what, *info):
             print("MISMATCH", what, *info, sep="\n    ")
 
 
-def relations(floe, tmp, rnd, rows, scale, digits):
+def relations(kj, tmp, rnd, rows, scale, digits):
     """within, contains, intersects and distance for random pairs."""
     g = Gen(rnd, scale)
     pairs = [(g.any("pPlLmMmmce"), g.any("pPlLmMmmMce")) for _ in range(rows)]
     path = os.path.join(tmp, "pairs.csv")
     put = to_hex
     write(path, ["i", "a", "b"], [(i, put(a), put(b)) for i, (a, b) in enumerate(pairs)])
-    out = run(floe, f"{path} | with a = geom(a), b = geom(b) | select i, w = within(a, b), c = contains(a, b), "
+    out = run(kj, f"{path} | with a = geom(a), b = geom(b) | select i, w = within(a, b), c = contains(a, b), "
                     "s = intersects(a, b), d = distance(a, b)", "--threads", str(rnd.choice([1, 4])))
     n = 0
     for (a, b), r in zip(pairs, out):
@@ -273,14 +273,14 @@ def relations(floe, tmp, rnd, rows, scale, digits):
     return n
 
 
-def measures(floe, tmp, rnd, rows, scale):
+def measures(kj, tmp, rnd, rows, scale):
     g = Gen(rnd, scale)
     shapes = [g.any("pPlLmMce") for _ in range(rows)]
     path = os.path.join(tmp, "shapes.csv")
     write(path, ["i", "a", "h"], [(i, to_wkt(s),
                                   shapely.to_wkb(s, hex=True, byte_order=i % 2, include_srid=True)
                                   ) for i, s in enumerate(shapes)])
-    out = run(floe, f"{path} | with a = geom(a), h = geom(h) | select i, a, same = a == h, area = area(a), len = length(a), "
+    out = run(kj, f"{path} | with a = geom(a), h = geom(h) | select i, a, same = a == h, area = area(a), len = length(a), "
                     "c = centroid(a), x0 = xmin(a), y0 = ymin(a), x1 = xmax(a), y1 = ymax(a), "
                     "t = geom_type(a), n = n_points(a), txt = str(a)")
     for s, r in zip(shapes, out):
@@ -309,7 +309,7 @@ def haversine(ax, ay, bx, by):
     return 2 * R * np.arcsin(np.sqrt(h))
 
 
-def joins(floe, tmp, rnd, rows, scale):
+def joins(kj, tmp, rnd, rows, scale):
     g = Gen(rnd, scale)
     left = [g.any("ppppplm") for _ in range(rows)]
     right = [g.any("mmmmMMlpe") for _ in range(rnd.choice([1, 5, 60, 300]))]
@@ -323,7 +323,7 @@ def joins(floe, tmp, rnd, rows, scale):
         m = f(np.array(left)[:, None], np.array(right)[None, :])
         # Let the pairwise functions, checked above, point out what to settle.
         q = (f"{a} | with a = geom(a), k = 1 | join ({b} | with b = geom(b), k = 1) on k | select i, j, m = {op}(a, b)")
-        for r in run(floe, q):
+        for r in run(kj, q):
             i, j = r["i"], r["j"]
             if r["m"] != m[i, j]:
                 x, y = (right[j], left[i]) if op == "contains" else (left[i], right[j])
@@ -341,13 +341,13 @@ def joins(floe, tmp, rnd, rows, scale):
                     want.append((i,))
             cols = "i, j" if how in ("inner", "left") else "i"
             q = f"{a} | with a = geom(a) | join {how} ({b} | with b = geom(b)) on {op}(a, b) | select {cols}"
-            got = [tuple(r.values()) for r in run(floe, q, "--threads", str(rnd.choice([1, 5])), "--block", str(rnd.choice([64, 4096])))]
+            got = [tuple(r.values()) for r in run(kj, q, "--threads", str(rnd.choice([1, 5])), "--block", str(rnd.choice([64, 4096])))]
             check(got == want, f"{how} join on {op}", q, got[:5], want[:5], len(got), len(want))
             n += 1
     return n
 
 
-def near(floe, tmp, rnd, rows):
+def near(kj, tmp, rnd, rows):
     """Distance joins on the sphere, with plenty of points around the date line and the poles."""
     r = np.random.default_rng(rnd.randrange(1 << 30))
     def pts(k):
@@ -362,11 +362,11 @@ def near(floe, tmp, rnd, rows):
     for m in (0, 1000, 250000.5, 3000000, 25000000):
         want = [(int(i), int(j)) for i, j in zip(*np.nonzero(d <= m))]
         q = f"{a} | join ({b} | with p = point(u, v)) on near(point(x, y), p, {m}) | select i, j"
-        got = [tuple(z.values()) for z in run(floe, q)]
+        got = [tuple(z.values()) for z in run(kj, q)]
         check(got == want, f"near {m}", q, len(got), len(want), sorted(set(got) ^ set(want))[:5])
     k = min(rows, rows // 2)
     q = f"{a} | join {b} on i == j | select i, d = distance_m(point(x, y), point(u, v))"
-    for z in run(floe, q):
+    for z in run(kj, q):
         i = z["i"]
         check(close(z["d"], d[i, i], 1e-9, 1e-6), "distance_m", z, d[i, i], (ax[i], ay[i], bx[i], by[i]))
     return 5
@@ -374,21 +374,21 @@ def near(floe, tmp, rnd, rows):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("floe")
+    ap.add_argument("kj")
     ap.add_argument("--rows", type=int, default=3000)
     ap.add_argument("--seed", type=int, default=1)
     o = ap.parse_args()
     rnd = random.Random(o.seed)
     with tempfile.TemporaryDirectory() as tmp:
         for scale in (1, 0.1, 1 / 3):
-            n = relations(o.floe, tmp, rnd, o.rows, scale, 0)
-            k = measures(o.floe, tmp, rnd, o.rows // 3, scale)
-            j = joins(o.floe, tmp, rnd, 200, scale)
+            n = relations(o.kj, tmp, rnd, o.rows, scale, 0)
+            k = measures(o.kj, tmp, rnd, o.rows // 3, scale)
+            j = joins(o.kj, tmp, rnd, 200, scale)
             print(f"grid step {scale:.3g}: {n} pairs, {k} shapes, {j} joins")
-        near(o.floe, tmp, rnd, 600)
+        near(o.kj, tmp, rnd, 600)
     if bad:
         sys.exit(f"{bad} mismatches (seed {o.seed})")
-    print(f"ok (seed {o.seed}, GEOS {shapely.geos_version_string}; {settled} differences settled exactly in floe's favour)")
+    print(f"ok (seed {o.seed}, GEOS {shapely.geos_version_string}; {settled} differences settled exactly in kinkajou's favour)")
 
 
 main()
