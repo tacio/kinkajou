@@ -1,0 +1,166 @@
+diff --git a/lib/compiler/ir.ultra b/lib/compiler/ir.ultra
+index 5e7d53a..bd09394 100644
+--- a/lib/compiler/ir.ultra
++++ b/lib/compiler/ir.ultra
+@@ -4399,6 +4399,43 @@ io __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop)
+       c.last_expr_kind = 0; c.last_str_id = -1
+       return dst
+     end
++    # `fn_ref(f)`: the address of io function `f` as an i64 (OP_FN_ADDR 60), and
++    # `fn_call(r, a..)`: call it with up to five arguments (builtin 226). The
++    # number of arguments is not checked against the function's.
++    if (__u_tok_eq c pos "fn_ref" 6) != 0 && (__u_is_call_paren c (pos + 1) end_pos) != 0
++      close_fr = __u_find_matching c (pos + 1) end_pos 3 4
++      if close_fr < 0; __u_err c "unclosed '(' in fn_ref" 22; return 0; end
++      si_r = array i64 2
++      __u_resolve_sym_tok c c.fn_map (pos + 2) close_fr si_r
++      if c.had_err != 0; return 0; end
++      if si_r[0] < 0
++        __u_err c "fn_ref expects the name of a function" 37
++        return 0
++      end
++      if si_r[1] != close_fr
++        __u_err c "fn_ref takes one function name" 30
++        return 0
++      end
++      c.tpos = close_fr + 1
++      dst = __u_alloc_tmp c
++      __u_emit c 60 dst si_r[0] 0
++      c.last_expr_kind = 0; c.last_str_id = -1
++      return dst
++    end
++    if (__u_tok_eq c pos "fn_call" 7) != 0 && (__u_is_call_paren c (pos + 1) end_pos) != 0
++      args_fc = vec_new 8
++      kinds_fc = vec_new 8
++      sids_fc = vec_new 8
++      n_fc = __u_parse_paren_args c (pos + 1) end_pos args_fc kinds_fc sids_fc
++      if n_fc < 0 || c.had_err != 0; return 0; end
++      if n_fc < 1 || n_fc > 6
++        __u_err c "fn_call takes a function reference and up to 5 arguments" 56
++        return 0
++      end
++      dst = __u_emit_builtin c 226 args_fc n_fc
++      c.last_expr_kind = 0; c.last_str_id = -1
++      return dst
++    end
+     if (__u_tok_eq c pos "thread_spawn" 12) != 0
+       is_cp = __u_is_call_paren c (pos + 1) end_pos
+       close_ts = -1
+diff --git a/lib/compiler/targets.ultra b/lib/compiler/targets.ultra
+index 90c2424..fc76f1c 100644
+--- a/lib/compiler/targets.ultra
++++ b/lib/compiler/targets.ultra
+@@ -44,7 +44,7 @@ io native_target_suffix (id)
+   return out
+ end
+ 
+-# The hardware intrinsics exist for linux-x86_64, and all but io_pread for
++# The hardware intrinsics and fn_call exist for linux-x86_64, and all but io_pread for
+ # windows-x86_64. Anywhere else, refuse: the fallback would be silent zeros.
+ io native_target_supports (u:UltraEnv, id)
+   if id == 4; return 1; end
+@@ -53,7 +53,7 @@ io native_target_supports (u:UltraEnv, id)
+   while pc + 3 < (vec_len cv)
+     if cv[pc] == 45
+       bid = cv[pc + 2]
+-      if bid == 225 || (bid >= 210 && bid <= 224 && id != 6); return 0; end
++      if bid == 225 || ((bid == 226 || (bid >= 210 && bid <= 224)) && id != 6); return 0; end
+     end
+     pc += 4
+   end
+@@ -61,7 +61,7 @@ io native_target_supports (u:UltraEnv, id)
+ 
+ io native_target_emit (u:UltraEnv, id)
+   if (native_target_supports u id) == 0
+-    io_write_err "error: this program uses intrinsics (fadd.., umulh, clz, ctz, io_pread) that this target lacks\n"
++    io_write_err "error: this program uses intrinsics (fadd.., umulh, clz, ctz, io_pread, fn_call) that this target lacks\n"
+     return 0
+   end
+   if id == 0; return ultra_emit_native_arm64_os u 0; end
+diff --git a/lib/compiler/x86_64.ultra b/lib/compiler/x86_64.ultra
+index 288c46e..c1e458a 100644
+--- a/lib/compiler/x86_64.ultra
++++ b/lib/compiler/x86_64.ultra
+@@ -7890,6 +7890,17 @@ io __nx_emit_builtin (nx:__UX64, bid, argc, need_res_flags, arg_slots:i64[], cac
+     x64_cmovcc code (X64_CC_L) (X64_RAX) (X64_RCX)
+     return 0
+   end
++  if bid == 226
++    # fn_call: the reference arrived as the first argument; move the others up.
++    x64_mov_rr code (X64_RAX) (X64_RDI)
++    if argc > 1; x64_mov_rr code (X64_RDI) (X64_RSI); end
++    if argc > 2; x64_mov_rr code (X64_RSI) (X64_RDX); end
++    if argc > 3; x64_mov_rr code (X64_RDX) (X64_RCX); end
++    if argc > 4; x64_mov_rr code (X64_RCX) (X64_R8); end
++    if argc > 5; x64_mov_rr code (X64_R8) (X64_R9); end
++    x64_call_r code (X64_RAX)
++    return 0
++  end
+   if bid == 48; __nx_emit_call nx (-26); return 0; end
+   if bid == 49; __nx_emit_call nx (-27); return 0; end
+   if bid == 50; __nx_emit_call nx (-50); return 0; end
+diff --git a/tests/lang/fn_refs.ultra b/tests/lang/fn_refs.ultra
+new file mode 100644
+index 0000000..fd9cd66
+--- /dev/null
++++ b/tests/lang/fn_refs.ultra
+@@ -0,0 +1,59 @@
++# References to io functions (linux-x86_64).
++#   ultra test tests/lang/fn_refs.ultra
++
++struct Shape2 (area, side)
++
++io sum0 ()
++  42
++
++io sum1 (a)
++  a + 1
++
++io sum5 (a, b, c, d, e)
++  a + b * 10 + c * 100 + d * 1000 + e * 10000
++
++io square_area (s:Shape2)
++  s.side * s.side
++
++io twice (f, x)
++  fn_call(f, fn_call(f, x))
++
++io fib (self, n)
++  if n < 2; return n; end
++  fn_call(self, self, n - 1) + fn_call(self, self, n - 2)
++
++test arguments_arrive_in_order
++  assert_eq(fn_call(fn_ref(sum0)), 42)
++  assert_eq(fn_call(fn_ref(sum1), 6), 7)
++  assert_eq(fn_call(fn_ref(sum5), 1, 2, 3, 4, 5), 54321)
++  x = 9
++  y = 8
++  assert_eq(fn_call(fn_ref(sum5), y, x, y, x, y) + x, 89898 + 9)
++end
++
++test references_can_be_stored_and_passed_on
++  s = alloc Shape2
++  s.side = 7
++  s.area = fn_ref(square_area)
++  assert_eq(fn_call(s.area, s), 49)
++  assert_eq(twice(fn_ref(sum1), 5), 7)
++  table = vec_new(2)
++  vec_push(table, fn_ref(sum1))
++  vec_push(table, fn_ref(square_area))
++  assert_eq(fn_call(table[0], 1) + fn_call(table[1], s), 51)
++  assert_ne(table[0], table[1])
++end
++
++test values_survive_calls_through_references
++  total = 0
++  f = fn_ref(sum1)
++  a = 3
++  b = 5
++  c = 7
++  for i in 0..1000
++    total += fn_call(f, i) + a - b + c
++  end
++  assert_eq(total, 505500)
++  assert_eq(a * b * c, 105)
++  assert_eq(fib(fn_ref(fib), 20), 6765)
++end

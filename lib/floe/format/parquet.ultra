@@ -1,0 +1,101 @@
+# format/parquet: the Parquet reader.
+
+use ../base/mem
+use ../codec/scratch
+use ../core/ctx
+use ../core/source
+use ./columnar
+use ./convert
+use ./parquet_meta
+use ./parquet_page
+use ./parquet_prune
+use ./thrift
+
+# Read the footer. Returns 0 on error.
+io pq_open (c: Ctx, s: Src) -> i64
+  tail = buf_alloc(8 + PAD)
+  if s.size < 12 || src_pread(s, tail, 8, s.size - 8) == 0; return pq_bad(c, s); end
+  if ptr_read_i32(tail, 4) == 0x45524150; return fail(c, fmt "{s.path:s} is encrypted, which is not supported"); end
+  n = rd_u32(tail, 0)
+  if ptr_read_i32(tail, 4) != 0x31524150 || n > s.size - 12
+    return fail(c, fmt "{s.path:s} ends early: a Parquet file has its metadata at the end")
+  end
+  p = buf_alloc(n + PAD)
+  if src_pread(s, p, n, s.size - 8 - n) == 0; return pq_bad(c, s); end
+  pq = alloc Pq
+  pq.elems = vec_new(32)
+  pq.chunks = vec_new(64)
+  pq.skipped = bytes_new(16)
+  cf = cols_new(s, pq)
+  cf.fetch = fn_ref(pq_fetch)
+  cf.part = fn_ref(pq_part)
+  cf.matches = fn_ref(pq_matches)
+  a = arena_new(64)
+  t = th_new(p, n)
+  metas = map_new
+  k = 0
+  while 1
+    k = th_field(t, k)
+    match k
+      0 => break
+      2 =>
+        m = th_list(t)
+        for i in 0..m; vec_push(pq.elems, pq_elem(t)); end
+      4 =>
+        m = th_list(t)
+        for i in 0..m
+          rows = 0
+          j = 0
+          while 1
+            j = th_field(t, j)
+            if j == 0; break; end
+            if j == 1
+              nc = th_list(t)
+              if i > 0 && nc != pq.leaves; t.bad = 1; end
+              pq.leaves = nc
+              for q in 0..nc; vec_push(pq.chunks, pq_col(t, a)); end
+            elif j == 3; rows = th_int(t)
+            else th_skip(t, t.ty, 0)
+            end
+          end
+          if ugt(rows, MAX_GROUP); t.bad = 1; end
+          vec_push(cf.rows, rows)
+          if t.bad; break; end
+        end
+      5 =>
+        m = th_list(t)
+        for i in 0..m
+          key = fmt ""
+          val: bytes = 0
+          j = 0
+          while 1
+            j = th_field(t, j)
+            if j == 0; break; end
+            if j == 1; key = th_str(t)
+            elif j == 2; val = th_str(t)
+            else th_skip(t, t.ty, 0)
+            end
+          end
+          if val != 0; map_set_i64(metas, key, val); end
+        end
+      _ => th_skip(t, t.ty, 0)
+    end
+  end
+  if t.bad || pq.elems.len == 0; return pq_bad(c, s); end
+  pq.at = 1
+  names = map_new
+  for i in 0..pq.elems[0].kids; pq_field(s, cf, pq, fmt "", 0, 0, names); end
+  if pq.at != pq.elems.len || cf.rows.len > 0 && pq.leaves != names_left(names); return pq_bad(c, s); end
+  if pq.skipped.len > 0; bytes_push(c.note, fmt "lists and maps are not supported; left out {pq.skipped:s}\n"); end
+  if s.names.len == 0; return fail(c, fmt "{s.path:s} has no columns that floe can read"); end
+  for i in 0..cf.fields.len
+    f = cf.fields[i]
+    x: PqElem = f.node
+    if f.cv == Cv.Geom; s.crs[i] = pq_crs(x.crs, metas); end
+  end
+  geo: bytes = map_get_i64(metas, "geo", 0)
+  pq.cover = vec_new(s.names.len)
+  for i in 0..s.names.len; vec_push(pq.cover, 0); end
+  if geo != 0; geo_meta(s, cf, pq, geo); end
+  for i in 0..cf.fields.len; vec_push(s.tys, field_ty(cf.fields[i])); end
+  1

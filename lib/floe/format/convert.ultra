@@ -1,0 +1,279 @@
+# format/convert: from the values in a file to cells.
+#
+# Readers first lay down what the file has: numbers as they are, everything else
+# as views of its bytes. A Field then says how to turn those into cells.
+
+use ../base/cell
+use ../base/flt
+use ../base/mem
+use ../base/view
+use ../base/when
+use ../codec/scratch
+use ../geo/wkb
+use ../core/pool
+
+enum Cv { Bool, Int, U32, U64, Dec, DecBe, DecLe, F16, F32, F64, Text, Date, DateMs, Stamp, Clock, Int96, Uuid, Geom, Wkt, Null }
+
+struct Field
+  cv: i64
+  # decimals in the file; a cell keeps at most nine of them
+  scale: i64
+  # Parquet: column chunk number, physical type, its width, definition level
+  leaf: i64
+  phys: i64
+  width: i64
+  maxdef: i64
+  utc: i64
+  # Arrow: the field's node, see arrow
+  node: i64
+end
+
+# What can be wrong with the contents of a file.
+enum Fault { None, Corrupt, Range, Wkb, Codec, Encoding, Read }
+
+# Type code of the cells of a field.
+io field_ty (f: Field) -> i64
+  s = min(f.scale, MAX_SCALE)
+  match f.cv
+    Cv.Bool => return Ty.Bool
+    Cv.Int | Cv.U32 | Cv.U64 => return Ty.Int
+    Cv.Dec | Cv.DecBe | Cv.DecLe => return if s > 0 then ty_code(Ty.Dec, s) else Ty.Int end
+    Cv.F16 | Cv.F32 | Cv.F64 => return Ty.Float
+    Cv.Date | Cv.DateMs => return Ty.Date
+    Cv.Stamp => return ty_code(if f.utc then Ty.Utc else Ty.Time end, s)
+    Cv.Int96 => return ty_code(Ty.Time, 6)
+    Cv.Geom | Cv.Wkt => return Ty.Geom
+    Cv.Null => return Ty.Nil
+    _ => return Ty.Str
+  end
+  0
+
+# Unsigned 64-bit number in decimal.
+io put_unsigned (b: bytes, v)
+  if v < 0
+    q = ushr(v, 1) / 5
+    bytes_push_i64(b, q)
+    bytes_push_u8(b, '0' + v - q * 10)
+  else
+    bytes_push_i64(b, v)
+  end
+  0
+
+# A 128-bit integer divided by 10^k, rounding half away from zero, as a cell;
+# OVF when it does not fit.
+io dec128 (hi, lo, k) -> i64
+  neg = hi < 0
+  if neg
+    lo = -lo
+    hi = (hi ^ -1) + (lo == 0)
+  end
+  up = 0
+  while k > 0
+    # The last digit to go decides the rounding.
+    j = if k == 1 then 1 else min(9, k - 1) end
+    p = POW10[j]
+    a = ushr(hi, 32)
+    q3 = a / p
+    a = ((a - q3 * p) << 32) | (hi & 0xFFFFFFFF)
+    q2 = a / p
+    a = ((a - q2 * p) << 32) | ushr(lo, 32)
+    q1 = a / p
+    a = ((a - q1 * p) << 32) | (lo & 0xFFFFFFFF)
+    q0 = a / p
+    if k == 1; up = a - q0 * p >= 5; end
+    hi = (q3 << 32) | q2
+    lo = (q1 << 32) | q0
+    k -= j
+  end
+  if hi != 0 || lo < 0 || lo + up > MAXV; return OVF; end
+  lo += up
+  if neg then -lo else lo end
+
+io f16to64 (v) -> i64
+  s = (v & 0x8000) << 48
+  x = (v >> 10) & 31
+  m = v & 1023
+  if x == 31; return if m then F_NAN else s | F_INF end; end
+  # Subnormals are multiples of 2^-24.
+  if x == 0; return s | (if m then fdiv(i2f(m), 0x4170000000000000) else 0 end); end
+  s | ((x + 1008) << 52) | (m << 42)
+
+# What a worker needs to read column chunks. Text of the current wave goes to
+# `wave`; `page` holds one unpacked page, `lev` null flags, `pre` prefix lengths.
+struct Reader
+  w: Worker
+  wave: Arena
+  codec: Codec
+  page: i64
+  page_cap: i64
+  lev: i64
+  lev_cap: i64
+  pre: i64
+  pre_cap: i64
+  # bytes in the buffer that was just read
+  got: i64
+  # What went wrong, a Fault, and in which column, or -1 while that is unknown.
+  fault: i64
+  fault_f: i64
+  # Did a number not fit its cell, or lose decimals?
+  wide: i64
+  lossy: i64
+end
+
+io reader_of (w: Worker) -> Reader
+  if w.reader == 0
+    r = alloc Reader
+    r.w = w
+    r.wave = arena_ring(1048576)
+    r.codec = codec_new
+    r.fault_f = -1
+    w.reader = r
+  end
+  w.reader
+
+# Turn n raw values at d into cells of type ty, in place; text and geometry that
+# have to be written out go to `a`. Values too big for a number set r.wide.
+io convert (r: Reader, f: Field, d, n, ty, a: Arena)
+  t = r.w.text
+  match f.cv
+    Cv.Text | Cv.Bool => return 0
+    Cv.U32 =>
+      for i in 0..n; ptr_write_i64(d, i << 3, ptr_read_i64(d, i << 3) & 0xFFFFFFFF); end
+    Cv.Int | Cv.U64 | Cv.Stamp =>
+      if ty == Ty.Str
+        # Some values are too long for a number, so all of them became text.
+        for i in 0..n
+          x = ptr_read_i64(d, i << 3)
+          bytes_clear(t)
+          if f.cv == Cv.U64; put_unsigned(t, x)
+          elif f.cv == Cv.Int; bytes_push_i64(t, x)
+          else time_put(t, x, f.scale, f.utc)
+          end
+          ptr_write_i64(d, i << 3, sv_keep(a, t))
+        end
+        return 0
+      end
+      if f.cv != Cv.U64 && f.width == 4; return 0; end
+      bad = 0
+      for i in 0..n
+        x = ptr_read_i64(d, i << 3)
+        bad |= x ^ (x << 1)
+      end
+      if f.cv == Cv.U64
+        for i in 0..n; bad |= ptr_read_i64(d, i << 3); end
+      end
+      if bad < 0; r.wide = 1; end
+    Cv.Dec =>
+      if f.scale <= MAX_SCALE && f.width == 4; return 0; end
+      for i in 0..n
+        x = ptr_read_i64(d, i << 3)
+        x = dec128(x >> 63, x, max(0, f.scale - MAX_SCALE))
+        if x == OVF; r.fault = Fault.Range; end
+        ptr_write_i64(d, i << 3, x)
+      end
+      if f.scale > MAX_SCALE; r.lossy = 1; end
+    Cv.DecBe | Cv.DecLe =>
+      k = max(0, f.scale - MAX_SCALE)
+      for i in 0..n
+        x = ptr_read_i64(d, i << 3)
+        p = sv_ptr(x)
+        m = sv_len(x)
+        if f.cv == Cv.DecLe
+          lo = ptr_read_i64(p, 0)
+          hi = ptr_read_i64(p, 8)
+          if m > 16 && (ptr_read_i64(p, 16) != hi >> 63 || ptr_read_i64(p, 24) != hi >> 63); r.fault = Fault.Range; end
+        else
+          lo = if m > 0 && ptr_read_u8(p, 0) >= 128 then -1 else 0 end
+          hi = lo
+          for j in 0..m
+            if m - j > 16 && ptr_read_u8(p, j) != (lo & 255); r.fault = Fault.Range; end
+            hi = (hi << 8) | ushr(lo, 56)
+            lo = (lo << 8) | ptr_read_u8(p, j)
+          end
+        end
+        x = dec128(hi, lo, k)
+        if x == OVF; r.fault = Fault.Range; end
+        ptr_write_i64(d, i << 3, x)
+      end
+      if k > 0; r.lossy = 1; end
+    Cv.F16 =>
+      for i in 0..n
+        x = ptr_read_i64(d, i << 3)
+        if f.phys != 0; x = ptr_read_i32(sv_ptr(x), 0); end
+        ptr_write_i64(d, i << 3, f_norm(f16to64(x & 0xFFFF)))
+      end
+    Cv.F32 =>
+      for i in 0..n
+        x = f32to64(ptr_read_i64(d, i << 3) & 0xFFFFFFFF)
+        # f_norm, spelled out for speed.
+        if (x & F_ABS) == 0; x = 0; elif (x & F_ABS) > F_INF; x = F_NAN; end
+        ptr_write_i64(d, i << 3, x)
+      end
+    Cv.F64 =>
+      for i in 0..n
+        x = ptr_read_i64(d, i << 3)
+        if (x & F_ABS) < 2 || (x & F_ABS) > F_INF; ptr_write_i64(d, i << 3, f_norm(x)); end
+      end
+    Cv.DateMs =>
+      for i in 0..n; ptr_write_i64(d, i << 3, floor_div(ptr_read_i64(d, i << 3), 86400000)); end
+    Cv.Clock =>
+      p = POW10[f.scale]
+      for i in 0..n
+        x = ptr_read_i64(d, i << 3)
+        s = x / p
+        bytes_clear(t)
+        if x < 0 || s > DAY; bytes_push_i64(t, x); else clock_put(t, s, x - s * p, f.scale); end
+        ptr_write_i64(d, i << 3, sv_keep(a, t))
+      end
+    Cv.Int96 =>
+      for i in 0..n
+        p = sv_ptr(ptr_read_i64(d, i << 3))
+        # Nanoseconds of the day, then the Julian day.
+        x = ptr_read_i64(p, 0)
+        ptr_write_i64(d, i << 3, (ptr_read_i32(p, 8) - 2440588) * 86400000000 + floor_div(x, 1000))
+      end
+    Cv.Uuid =>
+      for i in 0..n
+        p = sv_ptr(ptr_read_i64(d, i << 3))
+        q = arena_alloc(a, 36)
+        at = 0
+        for j in 0..16
+          if j == 4 || j == 6 || j == 8 || j == 10
+            ptr_write_u8(q, at, '-')
+            at += 1
+          end
+          c = ptr_read_u8(p, j)
+          ptr_write_u8(q, at, ptr_read_u8("0123456789abcdef", c >> 4))
+          ptr_write_u8(q, at + 1, ptr_read_u8("0123456789abcdef", c & 15))
+          at += 2
+        end
+        ptr_write_i64(d, i << 3, (q << 16) | 36)
+      end
+    Cv.Geom | Cv.Wkt =>
+      for i in 0..n
+        x = ptr_read_i64(d, i << 3)
+        if x != NUL
+          x = if f.cv == Cv.Geom then geo_from_wkb(a, r.w.gin, r.w.wkb, sv_ptr(x), sv_len(x)) else geo_from_text(a, r.w.gin, r.w.wkb, sv_ptr(x), sv_len(x)) end
+          if x == NUL; r.fault = Fault.Wkb; end
+        end
+        ptr_write_i64(d, i << 3, x)
+      end
+    Cv.Null =>
+      for i in 0..n; ptr_write_i64(d, i << 3, NUL); end
+    _ => 0
+  end
+  0
+
+# Move m values at d apart to where `lev` is 1, with nulls in between.
+io spread (d, lev, m, n)
+  i = n - 1
+  while i >= 0
+    if ptr_read_i64(lev, i << 3)
+      m -= 1
+      ptr_write_i64(d, i << 3, ptr_read_i64(d, m << 3))
+    else
+      ptr_write_i64(d, i << 3, NUL)
+    end
+    i -= 1
+  end
+  0

@@ -36,10 +36,10 @@ pinned and patched compiler into `.toolchain/` (it needs `curl` and `git`, check
 and that the bootstrap reaches a fixed point).
 
 ```console
-$ make            # toolchain + ./floe
-$ make test       # unit tests, protocol model, 300 fuzz cases
-$ make formats    # files and geometry against Arrow, Polars, DuckDB and GEOS (needs uv)
-$ make fuzz       # 20,000 fuzz cases
+$ make               # toolchain + ./floe
+$ make -j test       # module structure, unit tests, protocol model, 300 fuzz cases
+$ make -j formats    # files and geometry against Arrow, Polars, DuckDB and GEOS (needs uv)
+$ make -j fuzz       # 20,000 fuzz cases
 ```
 
 ## The language
@@ -204,23 +204,41 @@ query text ─ parse ─ bind types ─ push filters down ─ prune columns ─ 
                                              merge in parallel ─► frame ┘
 ```
 
-| module | |
-|---|---|
-| `csv` | Workers take turns reading 256 KB blocks, cut at record boundaries by quote parity, and parse them in parallel. Memory does not grow with the file. |
-| `cols` | Columnar files, a few row groups at a time: fetch, decode pages in parallel, run the query over the result. |
-| `parquet`, `thrift`, `prune` | Pages and encodings, metadata, and which row groups can be skipped. |
-| `arrow` | Arrow IPC and just enough FlatBuffers. |
-| `convert` | From the types in the file to floe's. |
-| `codec`, `zstd` | Snappy (both ways), LZ4, DEFLATE and Zstandard decoders. |
-| `write`, `geojson`, `out` | The writers; Parquet and Arrow are encoded in parallel by group and column. |
-| `geo`, `shape`, `spatial` | WKB, WKT and GeoJSON; exact predicates and measures; the R-tree and the spatial join. |
-| `num`, `flt`, `when` | Decimals with 128-bit multiply and divide; floats, their text and trigonometry; the calendar. |
-| `plan` | Schema binding and the optimizer. |
-| `vec`, `stage` | Expressions compiled to a register program over column batches. |
-| `group` | Hash tables per worker, closed early when they do not reduce the data, then a merge partitioned by hash. |
-| `sort` | Runs sorted per worker, merged with merge-path splitting. `sort \| head K` is a streaming top-K. |
-| `join` | The right side is built once; the left side streams through it. |
-| `pool`, `exec` | Threads, stages, restarts, order-preserving output. |
+The code is cut into layers, each a directory of [lib/floe](lib/floe) that only uses itself and the ones above it in
+this table. `lib.ultra` on top of them is the public API, and the command line in [cli](cli) is one of its users.
+
+| layer | | modules |
+|---|---|---|
+| `base` | what a cell is, and what can be done with one | `cell` types and limits, `view` text, `num` decimals with 128-bit multiply and divide, `flt` floats, their text and trigonometry, `when` the calendar, `json`, `mem` |
+| `codec` | decompression | `snappy` (both ways), `lz4`, `inflate`, `zstd` |
+| `geo` | geometries | `wkb` WKB, WKT and GeoJSON, `shape` decoded edges and exact orientation, `relate` predicates, `measure` |
+| `core` | what the layers below share | `ctx` the session and its error, `pool` threads, `frame` tables in memory, `source` a file being read |
+| `query` | from text to a typed plan | `parse`, `ast`, `types` and `bind`, `optimize`, `explain` |
+| `engine` | running a plan | `run` cuts it into stages and restarts them when a type was wrong; `program` compiles a stage to code over registers, `stage` runs it, `kernels` do the work; `collect`, `group` and `topk` are the sinks, `join` and `geo_join` the probes, `sort` a parallel merge sort |
+| `format` | files | `open` finds the reader: `csv`, `parquet`, `arrow` or `geojson`; `columnar` is what Parquet and Arrow share, `convert` turns their types into floe's; `write` finds the writer, `encode` is what the binary ones share |
+
+- **CSV**: workers take turns reading 256 KB blocks, cut at record boundaries by quote parity, and parse them in
+  parallel. Memory does not grow with the file.
+- **Columnar files** are read a few row groups at a time: fetch, decode pages in parallel, run the query over the result.
+- **Grouping** uses hash tables per worker, closed early when they do not reduce the data, then a merge partitioned by hash.
+- **Sorting** merges runs sorted per worker with merge-path splitting. `sort | head K` is a streaming top-K.
+- **Joins** build the right side once, as a hash table or an R-tree; the left side streams through it.
+
+### Adding to it
+
+The layers meet in a few places where one side calls the other through a function reference, without knowing it:
+
+| to add | write | and hook it up in |
+|---|---|---|
+| a format to read | an `open` that fills in the columns of a `Src` and its `scan` ([source](lib/floe/core/source.ultra)); a columnar format calls `cols_new` instead, and gives a `ColFile` its `fetch` and `part` ([columnar](lib/floe/format/columnar.ultra)) | `sniff` and `src_open` in [open](lib/floe/format/open.ultra) |
+| a format to write | a function from a frame to an `Out`; with a `WriteJob` its columns are encoded in parallel ([encode](lib/floe/format/encode.ultra)) | `Of` in [write](lib/floe/format/write.ultra) |
+| an end for a stage | the three functions of `stage_sink`: `open`, `take`, `finish` ([program](lib/floe/engine/program.ultra)) | `exec_plan` in [run](lib/floe/engine/run.ultra) |
+| a kind of join | a function that finds the pairs, passed to `join_emit` ([join](lib/floe/engine/join.ultra)) | `node_add` in [run](lib/floe/engine/run.ultra) |
+| a function | a kernel in [kernels](lib/floe/engine/kernels.ultra) or [geo_kernels](lib/floe/engine/geo_kernels.ultra) | its name in [parse](lib/floe/query/parse.ultra), `Op` and its text in [ast](lib/floe/query/ast.ultra), its type in [types](lib/floe/query/types.ultra), the call in [stage](lib/floe/engine/stage.ultra), and [program](lib/floe/engine/program.ultra) if its results live in the memory of a batch |
+
+State that a worker keeps for one of these hangs off an untyped slot of `Worker`, which only the module that made it
+looks into. `tools/modules.py` checks the layers, that every module imports exactly what it uses and compiles on its
+own, and that nothing is left unused; `--fix` writes the imports. `make test` includes it.
 
 Every cell is an `i64`: a number, the bits of a double, a day, or for text and geometry a 48-bit address and
 a 16-bit length, pointing into the read buffer until something has to keep them.
@@ -229,7 +247,7 @@ a 16-bit length, pointing into the read buffer until something has to keep them.
 
 - `tests/fuzz.py` generates random CSVs and pipelines and compares floe byte for byte with a naive
   reference interpreter in Python, with block sizes down to one byte and 1 to 12 threads. The last
-  full run, 19,647 cases, had no mismatches.
+  full run, 19,625 cases, had no mismatches.
 - `tests/format_fuzz.py` writes random tables with PyArrow, Polars and DuckDB in random encodings, codecs and page
   layouts and compares what floe reads; then the other way round, with floe writing and the others reading.
   Filters on Parquet, where row groups are skipped, are compared with the same filters on Arrow, where none are.
@@ -310,7 +328,8 @@ redistributing anything built with it.
 
 Things that cost time while writing floe, all at that commit:
 
-- There are no hardware floats, no high half of a product, no bit counting and no positioned reads.
+- There are no hardware floats, no high half of a product, no bit counting, no positioned reads and no calls through a
+  function reference.
   floe adds them; see [toolchain/README.md](toolchain/README.md).
 - A slice such as `name[..n]` passed to a `bytes` parameter silently arrives empty; copy it first.
   A string literal passed there is worse: it is read as if it were the header of a `bytes`. It needs `fmt "..."`.

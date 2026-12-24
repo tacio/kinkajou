@@ -1,0 +1,80 @@
+# format/write: which writer a frame goes to.
+
+use ../base/cell
+use ../base/flt
+use ../base/view
+use ../core/ctx
+use ../core/frame
+use ./arrow_write
+use ./encode
+use ./geojson_write
+use ./out
+use ./parquet_write
+use ./text_write
+
+# Output formats. Arrow is the stream, ArrowFile the file with an index.
+enum Of { Table, Csv, Json, Arrow, ArrowFile, Parquet, GeoJson, GeoLines }
+
+io has_end (s: bytes, z: bytes) -> i64
+  s.len > z.len && mem_cmp_ci(bytes_ptr(s) + s.len - z.len, z.len, bytes_ptr(z), z.len) == 0
+
+io format_of (path: bytes) -> i64
+  if has_end(path, fmt ".parquet") || has_end(path, fmt ".pq") || has_end(path, fmt ".geoparquet"); return Of.Parquet; end
+  if has_end(path, fmt ".arrow") || has_end(path, fmt ".feather") || has_end(path, fmt ".ipc"); return Of.ArrowFile; end
+  if has_end(path, fmt ".arrows"); return Of.Arrow; end
+  if has_end(path, fmt ".geojson"); return Of.GeoJson; end
+  if has_end(path, fmt ".geojsonl") || has_end(path, fmt ".geojsons"); return Of.GeoLines; end
+  if has_end(path, fmt ".json") || has_end(path, fmt ".jsonl") || has_end(path, fmt ".ndjson"); return Of.Json; end
+  Of.Csv
+
+# Can the frame be written in this format? Called before the output is opened, so
+# that nothing gets overwritten in vain.
+io write_check (c: Ctx, fr: Frame, mode) -> i64
+  if mode == Of.Table || mode == Of.Csv || mode == Of.Json; return 1; end
+  if mode == Of.GeoJson || mode == Of.GeoLines
+    if geo_col(fr) < 0; return fail(c, fmt "cannot write GeoJSON: there is no geometry column (see point() and geom())"); end
+    return 1
+  end
+  if fr.cols.len == 0; return fail(c, fmt "cannot write a frame without columns"); end
+  for f in 0..fr.cols.len
+    k = fr.cols[f]
+    d = k.data
+    lim = 0
+    if k.ty == Ty.Dec && mode == Of.Parquet
+      lim = NUM_LIMIT - 1
+    elif k.ty == Ty.Time || k.ty == Ty.Utc
+      lim = F_ABS / POW10[stamp_scale(k.scale) - k.scale] - 1
+    end
+    if lim > 0
+      for i in 0..fr.n
+        v = ptr_read_i64(d, i << 3)
+        if v != NUL && (v > lim || v < -lim)
+          if k.ty == Ty.Dec; return fail(c, fmt "cannot write Parquet: `{k.name:s}` has numbers of more than 18 digits; round() them or convert them with float()"); end
+          return fail(c, fmt "`{k.name:s}` has a time that is out of range for the format")
+        end
+      end
+    end
+    if is_view(k.ty)
+      # Offsets and page sizes have 32 bits.
+      sum = 0
+      for i in 0..fr.n
+        if (i & (PQ_PAGE - 1)) == 0 && (mode == Of.Parquet || (i & (AR_GROUP - 1)) == 0); sum = 0; end
+        v = ptr_read_i64(d, i << 3)
+        if v != NUL; sum += sv_len(v) + 4; end
+        if sum > 0x60000000; return fail(c, fmt "`{k.name:s}` has more than 1.5 GB of text in one batch"); end
+      end
+    end
+  end
+  1
+
+# Returns 0 when the writing itself failed.
+io write_as (c: Ctx, fr: Frame, o: Out, mode, rows) -> i64
+  match mode
+    Of.Table => write_table(fr, o, rows)
+    Of.Csv => write_csv(fr, o)
+    Of.Json => write_json(fr, o)
+    Of.Parquet => write_parquet(c, fr, o)
+    Of.GeoJson | Of.GeoLines => write_geojson(c, fr, o, mode == Of.GeoLines)
+    _ => write_arrow(c, fr, o, mode == Of.ArrowFile)
+  end
+  o.bad == 0

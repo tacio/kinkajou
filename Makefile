@@ -1,5 +1,5 @@
 ULTRA := .toolchain/ultra
-SRC := $(wildcard lib/floe/*.ultra cli/*.ultra)
+SRC := $(shell find lib cli -name '*.ultra')
 
 floe: $(ULTRA) $(SRC)
 	@rm -f $@.new
@@ -10,22 +10,35 @@ $(ULTRA): toolchain/build.sh $(wildcard toolchain/*.patch)
 	toolchain/build.sh
 	@touch $@
 
-.PHONY: test fuzz formats bench clean
-test: floe
-	$(ULTRA) test tests/num_test.ultra
-	$(ULTRA) test tests/floe_test.ultra
-	$(ULTRA) test tests/formats_test.ultra
+# The parts of `test`, `fuzz` and `formats` do not depend on each other: use make -j.
+UNIT := num_test floe_test formats_test
+SHARDS := 1 2 3 4 5 6 7 8 9 10
+
+.PHONY: test modules model $(UNIT) fuzz-quick fuzz $(SHARDS:%=fuzz-%) formats format-fuzz geo-fuzz bench clean
+test: modules model $(UNIT) fuzz-quick
+
+# Layers, imports, and every module on its own.
+modules: $(ULTRA)
+	tools/modules.py
+
+model: $(ULTRA)
 	$(ULTRA) check models/pool.ultra
+
+$(UNIT): floe
+	$(ULTRA) test tests/$@.ultra
+
+fuzz-quick: floe
 	tests/fuzz.py ./floe --cases 300
 
-# Against Arrow, Polars, DuckDB and GEOS, which uv fetches on the first run.
-formats: floe
-	@command -v uv >/dev/null || { echo "make formats needs uv (https://docs.astral.sh/uv/)"; exit 1; }
-	tests/format_fuzz.py ./floe
-	tests/geo_fuzz.py ./floe
+fuzz: $(SHARDS:%=fuzz-%)
+$(SHARDS:%=fuzz-%): floe
+	tests/fuzz.py ./floe --cases 2000
 
-fuzz: floe
-	tests/fuzz.py ./floe --cases 20000
+# Against Arrow, Polars, DuckDB and GEOS, which uv fetches on the first run.
+formats: format-fuzz geo-fuzz
+format-fuzz geo-fuzz: floe
+	@command -v uv >/dev/null || { echo "make formats needs uv (https://docs.astral.sh/uv/)"; exit 1; }
+	tests/$(subst -,_,$@).py ./floe
 
 bench: floe
 	bench/run.py ./floe

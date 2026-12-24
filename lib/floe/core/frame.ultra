@@ -1,0 +1,51 @@
+# core/frame: tables in memory, column by column.
+
+use ../base/cell
+
+struct Col
+  name: bytes
+  ty: i64
+  scale: i64
+  data: i64
+  # The coordinate system of a Geom column as PROJJSON; 0 when unknown.
+  crs: bytes
+end
+
+struct Frame
+  n: i64
+  cols: Vec<Col>
+end
+
+io col_new (name: bytes, ty, scale) -> Col
+  k = alloc Col
+  k.name = name
+  k.ty = ty
+  k.scale = scale
+  k
+
+io cols_find (cols: Vec<Col>, name: bytes) -> Col
+  for i in 0..cols.len
+    if str_eq(cols[i].name, name); return cols[i]; end
+  end
+  0
+
+# The first column of geometries, or -1.
+io geo_col (fr: Frame) -> i64
+  for i in 0..fr.cols.len
+    if fr.cols[i].ty == Ty.Geom; return i; end
+  end
+  -1
+
+# Rows lo..lo + n of the columns named in `cols`, sharing their cells.
+io frame_pick (fr: Frame, cols: Vec<Col>, lo, n) -> Frame
+  out = alloc Frame
+  out.n = n
+  out.cols = vec_new(cols.len + 1)
+  for i in 0..cols.len
+    s = cols_find(fr.cols, cols[i].name)
+    k = col_new(s.name, s.ty, s.scale)
+    k.data = s.data + (lo << 3)
+    k.crs = cols[i].crs
+    vec_push(out.cols, k)
+  end
+  out

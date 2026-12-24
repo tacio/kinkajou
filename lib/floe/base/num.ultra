@@ -1,0 +1,266 @@
+# base/num: exact fixed-point numbers. Ultra has no hardware floats, and money
+# should not be a float anyway, so a decimal is an i64 plus a per-column scale.
+# Anything that cannot be represented reports OVF; nothing wraps silently.
+
+use ./cell
+
+struct Num
+  kind: i64
+  scale: i64
+  mant: i64
+  exp: i64
+  lossy: i64
+end
+
+# a / b rounded half away from zero, for b in 1..10^18.
+io div_round (a, b) -> i64
+  q = a / b
+  r = a - q * b
+  if r < 0
+    if -r * 2 >= b; q -= 1; end
+  elif r * 2 >= b
+    q += 1
+  end
+  q
+
+# Rescale the scanned number to `scale` digits; OVF past 10^18.
+io num_at (o: Num, scale) -> i64
+  k = o.exp + scale
+  m = o.mant
+  if m == 0; return 0; end
+  if k >= 0
+    if k > 18; return OVF; end
+    if abs(m) > NUM_LIMIT / POW10[k]; return OVF; end
+    return m * POW10[k]
+  end
+  if k < -18
+    o.lossy = 1
+    return 0
+  end
+  q = div_round(m, POW10[-k])
+  if q * POW10[-k] != m; o.lossy = 1; end
+  q
+
+# Classify p[0..n] and decode it into `o`. A leading zero ("00501") makes the
+# value text: those are zip codes and account ids, not numbers.
+io num_scan (p, n, o: Num) -> i64
+  o.kind = Ty.Str
+  o.scale = 0
+  o.mant = 0
+  o.exp = 0
+  o.lossy = 0
+  if n == 0
+    o.kind = Ty.Nil
+    return Ty.Nil
+  end
+  c = ptr_read_u8(p, 0)
+  if c > '9'
+    if str_eq(p, n, "true") || str_eq(p, n, "True") || str_eq(p, n, "TRUE")
+      o.mant = 1
+      o.kind = Ty.Bool
+    elif str_eq(p, n, "false") || str_eq(p, n, "False") || str_eq(p, n, "FALSE")
+      o.kind = Ty.Bool
+    end
+    return o.kind
+  end
+  neg = c == '-'
+  i = neg
+  v = 0
+  sig = 0
+  i0 = i
+  while i < n
+    d = ptr_read_u8(p, i) - '0'
+    if ugt(d, 9); break; end
+    if sig == 18; return Ty.Str; end
+    v = v * 10 + d
+    if v != 0; sig += 1; end
+    i += 1
+  end
+  nint = i - i0
+  if nint > 1 && ptr_read_u8(p, i0) == '0'; return Ty.Str; end
+  nfrac = 0
+  fdig = 0
+  if i < n && ptr_read_u8(p, i) == '.'
+    i += 1
+    f0 = i
+    while i < n
+      d = ptr_read_u8(p, i) - '0'
+      if ugt(d, 9); break; end
+      if sig < 18
+        v = v * 10 + d
+        if v != 0; sig += 1; end
+        nfrac += 1
+      elif d != 0
+        o.lossy = 1
+      end
+      i += 1
+    end
+    fdig = i - f0
+  end
+  if nint + fdig == 0; return Ty.Str; end
+  ex = 0
+  if i < n && (ptr_read_u8(p, i) | 32) == 'e'
+    i += 1
+    eneg = 0
+    if i < n
+      c = ptr_read_u8(p, i)
+      if c == '-' || c == '+'
+        eneg = c == '-'
+        i += 1
+      end
+    end
+    e0 = i
+    while i < n && i - e0 < 4
+      d = ptr_read_u8(p, i) - '0'
+      if ugt(d, 9); break; end
+      ex = ex * 10 + d
+      i += 1
+    end
+    if i == e0; return Ty.Str; end
+    if eneg; ex = -ex; end
+    e10 = ex - nfrac
+    while e10 < 0 && v != 0 && v % 10 == 0
+      v = v / 10
+      e10 += 1
+    end
+    if v == 0; e10 = 0; end
+    fdig = max(0, -e10)
+    nfrac = ex - e10
+  end
+  if i != n; return Ty.Str; end
+  o.mant = if neg then -v else v end
+  o.exp = ex - nfrac
+  o.scale = min(fdig, MAX_SCALE)
+  if num_at(o, o.scale) == OVF; return Ty.Str; end
+  o.kind = if o.scale > 0 then Ty.Dec else Ty.Int end
+  o.kind
+
+io num_put (b: bytes, v, scale)
+  if scale == 0
+    bytes_push_i64(b, v)
+    return 0
+  end
+  if v < 0
+    bytes_push_u8(b, '-')
+    v = -v
+  end
+  d = POW10[scale]
+  bytes_push_i64(b, v / d)
+  bytes_push_u8(b, '.')
+  f = v % d
+  k = scale - 1
+  while k >= 0
+    bytes_push_u8(b, '0' + (f / POW10[k]) % 10)
+    k -= 1
+  end
+  0
+
+# |x| * |y| / 10^k through 128 bits, for products that do not fit in an i64.
+io mul_wide (x, y, k) -> i64
+  neg = (x ^ y) < 0
+  x = abs(x)
+  y = abs(y)
+  m = 0xFFFFFFFF
+  x0 = x & m
+  x1 = ushr(x, 32)
+  y0 = y & m
+  y1 = ushr(y, 32)
+  p00 = x0 * y0
+  p01 = x0 * y1
+  p10 = x1 * y0
+  p11 = x1 * y1
+  d = POW10[k]
+  t = (p00 & m) + d / 2
+  l0 = t & m
+  t = ushr(t, 32) + ushr(p00, 32) + (p01 & m) + (p10 & m)
+  l1 = t & m
+  t = ushr(t, 32) + ushr(p01, 32) + ushr(p10, 32) + (p11 & m)
+  l2 = t & m
+  l3 = ushr(t, 32) + ushr(p11, 32)
+  r = l3 % d
+  q3 = l3 / d
+  t = (r << 32) | l2
+  q2 = t / d
+  t = ((t % d) << 32) | l1
+  q1 = t / d
+  t = ((t % d) << 32) | l0
+  q0 = t / d
+  if q3 != 0 || q2 != 0 || q1 >= 0x40000000; return OVF; end
+  q = (q1 << 32) | q0
+  if neg then -q else q end
+
+# (hi * 2^32 + lo) * mul / div, rounded; mul and div must fit in 32 bits.
+io wide_div (hi, lo, mul, div) -> i64
+  m = 0xFFFFFFFF
+  hi += ushr(lo, 32)
+  lo = lo & m
+  neg = hi < 0
+  if neg
+    hi = -hi
+    if lo != 0
+      hi -= 1
+      lo = (1 << 32) - lo
+    end
+  end
+  t = lo * mul
+  l0 = t & m
+  t = ushr(t, 32) + (hi & m) * mul
+  l1 = t & m
+  t = ushr(t, 32) + ushr(hi, 32) * mul
+  l2 = t & m
+  l3 = ushr(t, 32)
+  t = l0 + div / 2
+  l0 = t & m
+  t = l1 + ushr(t, 32)
+  l1 = t & m
+  t = l2 + ushr(t, 32)
+  l2 = t & m
+  l3 += ushr(t, 32)
+  q3 = l3 / div
+  t = ((l3 % div) << 32) | l2
+  q2 = t / div
+  t = ((t % div) << 32) | l1
+  q1 = t / div
+  t = ((t % div) << 32) | l0
+  q0 = t / div
+  if q3 != 0 || q2 != 0 || q1 >= 0x40000000; return OVF; end
+  q = (q1 << 32) | q0
+  if neg then -q else q end
+
+# a * 10^k / b, rounded half away from zero. b must be non-zero.
+io dec_div (a, b, k) -> i64
+  neg = (a ^ b) < 0
+  a = abs(a)
+  b = abs(b)
+  if a <= MAXV / POW10[k]
+    a = a * POW10[k]
+    q = a / b
+    r = a - q * b
+  else
+    # Long division, one decimal digit at a time.
+    q = a / b
+    r = a % b
+    for i in 0..k
+      if q > MAXV / 10; return OVF; end
+      if r <= MAXV / 10
+        r = r * 10
+        q = q * 10 + r / b
+        r = r % b
+      else
+        # r * 10 would not fit: add it up, taking out b as it fills.
+        s = 0
+        q = q * 10
+        for j in 0..10
+          s += r
+          if s >= b
+            s -= b
+            q += 1
+          end
+        end
+        r = s
+      end
+    end
+  end
+  if r >= b - r; q += 1; end
+  if q > MAXV; return OVF; end
+  if neg then -q else q end

@@ -1,0 +1,37 @@
+# codec/codec: block decompression for Parquet pages and Arrow buffers.
+#
+# Decoders take p[0..n] and write to d[0..cap], returning the size of the output
+# or -1 for corrupt input. They check every length and offset they are given, but
+# copy in steps of eight bytes: both buffers need PAD bytes of slack at the end.
+
+use ./inflate
+use ./lz4
+use ./scratch
+use ./snappy
+use ./zstd
+
+enum Cz { None, Snappy, Gzip, Lz4, Zstd, Lz4Frame, Hadoop }
+
+# The most that n compressed bytes can stand for. Zstandard goes furthest, with
+# 128 KB in a block of four bytes. Keeps damaged sizes from asking for the moon.
+io max_unpacked (n) -> i64
+  n * 32768 + 1024
+
+io decode (z: Codec, kind, p, n, d, cap) -> i64
+  match kind
+    Cz.Snappy => return snappy_dec(p, n, d, cap)
+    Cz.Gzip => return gzip_dec(z, p, n, d, cap)
+    Cz.Lz4 =>
+      e = lz4_dec(p, n, d, d, d + cap)
+      return if e < 0 then -1 else e - d end
+    Cz.Lz4Frame => return lz4_frame_dec(p, n, d, cap)
+    Cz.Hadoop =>
+      k = lz4_hadoop_dec(p, n, d, cap)
+      return if k == cap then k else decode(z, Cz.Lz4, p, n, d, cap) end
+    Cz.Zstd => return zstd_dec(z, p, n, d, cap)
+    _ =>
+      if n > cap; return -1; end
+      mem_copy(d, p, n)
+      return n
+  end
+  -1

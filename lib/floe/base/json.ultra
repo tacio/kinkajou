@@ -1,0 +1,179 @@
+# base/json: a cursor over JSON text, for file metadata and GeoJSON.
+
+use ./mem
+use ./view
+
+struct Js
+  p: i64
+  e: i64
+  bad: i64
+end
+
+io js_new (p, n) -> Js
+  j = alloc Js
+  j.p = p
+  j.e = p + n
+  j
+
+io js_fail (j: Js) -> i64
+  j.bad = 1
+  j.p = j.e
+  0
+
+# The next character that is not white space, without taking it; 0 at the end.
+io js_peek (j: Js) -> i64
+  p = j.p
+  e = j.e
+  while p < e && ptr_read_u8(p, 0) <= ' '; p += 1; end
+  j.p = p
+  if p < e then ptr_read_u8(p, 0) else 0 end
+
+# Take character c if it comes next.
+io js_eat (j: Js, c) -> i64
+  if js_peek(j) != c; return 0; end
+  j.p = j.p + 1
+  1
+
+io js_need (j: Js, c)
+  if js_eat(j, c) == 0; js_fail(j); end
+  0
+
+# Move past a string; its raw contents are then at the returned address and end
+# just before j.p - 1.
+io js_skip_str (j: Js) -> i64
+  js_need(j, '"')
+  p = j.p
+  from = p
+  while p < j.e && ptr_read_u8(p, 0) != '"'
+    p += if ptr_read_u8(p, 0) == '\\' then 2 else 1 end
+  end
+  if p >= j.e
+    # What callers then take for the contents is empty.
+    js_fail(j)
+    return j.e - 1
+  end
+  j.p = p + 1
+  from
+
+# Move past any value.
+io js_skip (j: Js)
+  c = js_peek(j)
+  if c == '"'; return js_skip_str(j); end
+  if c != '{' && c != '['
+    p = j.p
+    while p < j.e
+      c = ptr_read_u8(p, 0)
+      if c == ',' || c == '}' || c == ']' || c <= ' '; break; end
+      p += 1
+    end
+    if p == j.p; js_fail(j); end
+    j.p = p
+    return 0
+  end
+  depth = 0
+  while j.p < j.e
+    c = ptr_read_u8(j.p, 0)
+    if c == '"'
+      js_skip_str(j)
+      continue
+    end
+    j.p = j.p + 1
+    if c == '{' || c == '['; depth += 1
+    elif c == '}' || c == ']'
+      depth -= 1
+      if depth == 0; return 0; end
+    end
+  end
+  js_fail(j)
+
+io hex_digit (c) -> i64
+  if ule(c - '0', 9); return c - '0'; end
+  c = (c | 32) - 'a'
+  if ule(c, 5) then c + 10 else -1 end
+
+io hex4 (p) -> i64
+  v = 0
+  for i in 0..4
+    d = hex_digit(ptr_read_u8(p, i))
+    if d < 0; return -1; end
+    v = v * 16 + d
+  end
+  v
+
+io put_utf8 (b: bytes, c)
+  if c < 0x80; bytes_push_u8(b, c)
+  elif c < 0x800
+    bytes_push_u8(b, 0xC0 | (c >> 6))
+    bytes_push_u8(b, 0x80 | (c & 63))
+  elif c < 0x10000
+    bytes_push_u8(b, 0xE0 | (c >> 12))
+    bytes_push_u8(b, 0x80 | ((c >> 6) & 63))
+    bytes_push_u8(b, 0x80 | (c & 63))
+  else
+    bytes_push_u8(b, 0xF0 | (c >> 18))
+    bytes_push_u8(b, 0x80 | ((c >> 12) & 63))
+    bytes_push_u8(b, 0x80 | ((c >> 6) & 63))
+    bytes_push_u8(b, 0x80 | (c & 63))
+  end
+  0
+
+# Append the contents of a string literal, p[0..n] without its quotes.
+io js_unescape (b: bytes, p, n)
+  i = 0
+  while i < n
+    k = mem_find_u8(p + i, n - i, '\\')
+    if k < 0; k = n - i; end
+    if k > 0; bytes_push(b, p + i, k); end
+    i += k
+    if i + 1 >= n; break; end
+    c = ptr_read_u8(p, i + 1)
+    i += 2
+    if c == 'n'; bytes_push_u8(b, '\n')
+    elif c == 't'; bytes_push_u8(b, '\t')
+    elif c == 'r'; bytes_push_u8(b, '\r')
+    elif c == 'b'; bytes_push_u8(b, 8)
+    elif c == 'f'; bytes_push_u8(b, 12)
+    elif c != 'u'; bytes_push_u8(b, c)
+    else
+      v = if i + 4 <= n then hex4(p + i) else -1 end
+      i += 4
+      if v >= 0xD800 && v < 0xDC00 && i + 6 <= n && ptr_read_u8(p, i) == '\\' && ptr_read_u8(p, i + 1) == 'u'
+        lo = hex4(p + i + 2)
+        if lo >= 0xDC00 && lo < 0xE000
+          v = 0x10000 + ((v - 0xD800) << 10) + lo - 0xDC00
+          i += 6
+        end
+      end
+      # Half a surrogate pair is not a character.
+      if v < 0 || v >= 0xD800 && v < 0xE000; v = 0xFFFD; end
+      put_utf8(b, v)
+    end
+  end
+  0
+
+# The raw text of member `key`, a literal, of the object in p[0..n] as a view; 0
+# when there is none.
+io json_get (p, n, key) -> i64
+  json_find(p, n, key, str_len(key))
+
+io json_find (p, n, key, len) -> i64
+  j = js_new(p, n)
+  if js_eat(j, '{') == 0; return 0; end
+  while j.bad == 0 && js_peek(j) == '"'
+    k = js_skip_str(j)
+    hit = str_eq(k, j.p - 1 - k, key, len)
+    js_need(j, ':')
+    js_peek(j)
+    from = j.p
+    js_skip(j)
+    if hit && j.bad == 0; return sv_new(arena_new(16), from, j.p - from); end
+    if js_eat(j, ',') == 0; break; end
+  end
+  0
+
+# Append a value as plain text: a string without its quotes, others as they are.
+io json_text (b: bytes, v)
+  p = sv_ptr(v)
+  n = sv_len(v)
+  if n >= 2 && ptr_read_u8(p, 0) == '"'; js_unescape(b, p + 1, n - 2); else bytes_push(b, p, n); end
+  0

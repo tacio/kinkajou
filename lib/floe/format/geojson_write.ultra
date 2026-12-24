@@ -1,0 +1,56 @@
+# format/geojson_write: frames as GeoJSON.
+
+use ../geo/wkb
+use ../core/ctx
+use ../core/frame
+use ./out
+use ./text_write
+
+# A FeatureCollection, or with `lines` one feature per line. The first geometry
+# column is the geometry, everything else a property.
+io write_geojson (c: Ctx, fr: Frame, o: Out, lines) -> i64
+  b = o.b
+  cols = fr.cols
+  at = geo_col(fr)
+  crs = crs_id(cols[at].crs)
+  if crs != 0
+    if crs_lonlat(crs) == 0
+      bytes_push(c.note, fmt "GeoJSON should hold longitudes and latitudes, but `{cols[at].name:s}` is in {crs:s}; written as it is\n")
+    else
+      crs = 0
+    end
+  end
+  if lines == 0
+    bytes_push(b, "{\"type\":\"FeatureCollection\",")
+    if crs != 0
+      # The way to say so in the old version of the format, still widely read.
+      k = mem_find_u8(bytes_ptr(crs), crs.len, ':')
+      bytes_push(b, "\"crs\":{\"type\":\"name\",\"properties\":{\"name\":\"urn:ogc:def:crs:")
+      bytes_push(b, bytes_ptr(crs), k)
+      bytes_push(b, "::")
+      bytes_push(b, bytes_ptr(crs) + k + 1, crs.len - k - 1)
+      bytes_push(b, "\"}},")
+    end
+    bytes_push(b, "\"features\":[\n")
+  end
+  for i in 0..fr.n
+    bytes_push(b, "{\"type\":\"Feature\",\"properties\":{")
+    some = 0
+    for f in 0..cols.len
+      if f == at; continue; end
+      if some; bytes_push_u8(b, ','); end
+      some = 1
+      json_str(b, bytes_ptr(cols[f].name), cols[f].name.len)
+      bytes_push_u8(b, ':')
+      json_cell(o, b, cols[f], i)
+    end
+    bytes_push(b, "},\"geometry\":")
+    json_cell(o, b, cols[at], i)
+    bytes_push_u8(b, '}')
+    if lines == 0 && i + 1 < fr.n; bytes_push_u8(b, ','); end
+    bytes_push_u8(b, '\n')
+    if b.len > 65536; out_flush(o); end
+  end
+  if lines == 0; bytes_push(b, "]}\n"); end
+  out_flush(o)
+  1

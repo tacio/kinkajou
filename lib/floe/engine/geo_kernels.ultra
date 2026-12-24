@@ -1,0 +1,136 @@
+# engine/geo_kernels: geometry functions over batches.
+
+use ../base/cell
+use ../base/flt
+use ../base/view
+use ../geo/measure
+use ../geo/shape
+use ../geo/wkb
+use ../core/pool
+use ../query/ast
+use ./collections
+use ./program
+
+# Geometry from text or WKB; null when it cannot be read.
+io k_geo_in (w: Worker, a, d, n)
+  for i in 0..n
+    x = ptr_read_i64(a, i << 3)
+    if x != NUL; x = geo_from_text(w.tmp, w.gin, w.wkb, sv_ptr(x), sv_len(x)); end
+    ptr_write_i64(d, i << 3, x)
+  end
+  0
+
+io k_point (w: Worker, a, b, d, n)
+  for i in 0..n
+    x = ptr_read_i64(a, i << 3)
+    y = ptr_read_i64(b, i << 3)
+    r = NUL
+    if x != NUL && y != NUL; r = geo_point(w.tmp, x, y); end
+    ptr_write_i64(d, i << 3, r)
+  end
+  0
+
+io k_geohash (w: Worker, a, b, d, n)
+  t = w.text
+  for i in 0..n
+    x = ptr_read_i64(a, i << 3)
+    k = ptr_read_i64(b, i << 3)
+    r = NUL
+    if x != NUL && k != NUL && k > 0
+      p = sv_ptr(x)
+      if geo_type(p) == Gt.Point && geo_empty(p) == 0 && geo_on_globe(w.geo, p)
+        bytes_clear(t)
+        geohash_put(t, ptr_read_i64(p, 5), ptr_read_i64(p, 13), min(k, 12))
+        r = sv_keep(w.tmp, t)
+      end
+    end
+    ptr_write_i64(d, i << 3, r)
+  end
+  0
+
+# Functions of one geometry. Returns 2 when a lane could not be computed; it is
+# then marked OVF, see k_lift.
+io k_geo1 (w: Worker, i: Ins, a, d, n) -> i64
+  bad = 0
+  op = i.op
+  g = w.geo
+  s = g.sa
+  for at in 0..n
+    x = ptr_read_i64(a, at << 3)
+    if x == NUL
+      ptr_write_i64(d, at << 3, NUL)
+      continue
+    end
+    p = sv_ptr(x)
+    t = geo_type(p)
+    r = NUL
+    match op
+      Op.GeoX | Op.GeoY =>
+        if t == Gt.Point && geo_empty(p) == 0; r = f_norm(ptr_read_i64(p, if op == Op.GeoX then 5 else 13 end)); end
+      Op.XMin | Op.YMin | Op.XMax | Op.YMax =>
+        shape_read(s, p)
+        if s.n > 0; r = f_norm(if op == Op.XMin then s.x0 elif op == Op.YMin then s.y0 elif op == Op.XMax then s.x1 else s.y1 end); end
+      Op.GeoType =>
+        z = geo_name(t)
+        r = sv_new(w.tmp, z, str_len(z))
+      Op.NPoints => r = geo_count(p)
+      Op.Centroid =>
+        k = geo_dim(p)
+        # An empty polygon next to a line leaves the line to speak for both.
+        while k >= 0
+          if centroid(g, shape_dim(s, p, k))
+            r = geo_point(w.tmp, g.bx, g.by)
+            break
+          end
+          k -= 1
+        end
+      _ =>
+        sphere = op == Op.AreaM || op == Op.LengthM
+        shape_dim(s, p, if op == Op.Area || op == Op.AreaM then 2 else 1 end)
+        if sphere && on_globe(s) == 0
+          r = geo_err(w, i)
+          bad = 2
+        else
+          r = f_norm(if op == Op.Area || op == Op.AreaM then shape_area(s, sphere) else shape_length(s, sphere) end)
+        end
+    end
+    ptr_write_i64(d, at << 3, r)
+  end
+  bad
+
+# Coordinates that are not degrees. Only an error if the result gets used.
+io geo_err (w: Worker, i: Ins) -> i64
+  if w.err == 0 && i.lazy == 0
+    w.err = Er.Globe
+    w.err_ex = i.ex
+  end
+  OVF
+
+# Functions of two geometries. When b is a literal, i.prep holds it decoded.
+io k_geo2 (w: Worker, i: Ins, a, b, e, d, n) -> i64
+  bad = 0
+  op = i.op
+  g = w.geo
+  for at in 0..n
+    x = ptr_read_i64(a, at << 3)
+    y = ptr_read_i64(b, at << 3)
+    r = NUL
+    if x != NUL && y != NUL
+      p = sv_ptr(x)
+      q = sv_ptr(y)
+      if (op == Op.Near || op == Op.DistM) && (geo_on_globe(g, p) == 0 || geo_on_globe(g, q) == 0)
+        r = geo_err(w, i)
+        bad = 2
+      elif op == Op.Near
+        m = ptr_read_i64(e, at << 3)
+        if m != NUL; r = is_near(g, p, q, i.prep, m); end
+      else
+        r = relate(g, op, p, q, i.prep)
+        if op == Op.Within; r = r > 0
+        elif op != Op.Meets && r != NUL; r = f_norm(r)
+        end
+      end
+    end
+    ptr_write_i64(d, at << 3, r)
+  end
+  bad

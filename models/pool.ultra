@@ -1,4 +1,4 @@
-# The worker pool's hand-off (lib/floe/pool.ultra, pipe_reset in exec.ultra) as
+# The worker pool's hand-off (lib/floe/core/pool.ultra, pipe_reset in engine/run.ultra) as
 # a transition system: two sleeping workers, A and B, plus the coordinator.
 #
 #   ultra check models/pool.ultra

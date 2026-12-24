@@ -1,0 +1,730 @@
+# query/parse: the query language.
+#
+#   trips.csv | filter fare > 10 and city == "NYC"
+#             | group city agg n = count(), avg = mean(fare)
+#             | sort avg desc | head 10
+
+use ../base/cell
+use ../base/flt
+use ../base/mem
+use ../base/num
+use ../base/view
+use ../core/ctx
+use ./ast
+
+# ---- lexer ----------------------------------------------------------------
+
+enum Tk { End, Ident, Num, Str, Pipe, Comma, LParen, RParen, Assign, Eq, Ne, Lt, Le, Gt, Ge, Plus, Minus, Star, Slash, Percent, Bad }
+
+struct Lex
+  c: Ctx
+  p: i64
+  n: i64
+  pos: i64
+  tk: i64
+  at: i64
+  tp: i64
+  tl: i64
+  prev_end: i64
+  aggs: i64
+end
+
+io lex_space (l: Lex)
+  while l.pos < l.n
+    c = ptr_read_u8(l.p, l.pos)
+    if c == '#'
+      while l.pos < l.n && ptr_read_u8(l.p, l.pos) != '\n'; l.pos = l.pos + 1; end
+    elif c == ' ' || c == '\n' || c == '\t' || c == '\r'
+      l.pos = l.pos + 1
+    else
+      break
+    end
+  end
+  0
+
+io lex_quoted (l: Lex, q)
+  i = l.pos + 1
+  s = bytes_new(16)
+  while i < l.n && ptr_read_u8(l.p, i) != q
+    c = ptr_read_u8(l.p, i)
+    if c == '\\' && i + 1 < l.n
+      i += 1
+      c = ptr_read_u8(l.p, i)
+      if c == 'n'; c = '\n'; elif c == 't'; c = '\t'; end
+    end
+    bytes_push_u8(s, c)
+    i += 1
+  end
+  l.tp = bytes_ptr(s)
+  l.tl = s.len
+  if i >= l.n
+    near = str_dup(l.p + l.at, min(24, l.n - l.at))
+    fail(l.c, fmt "unterminated string at: {near:s}")
+    l.pos = l.n
+  else
+    l.pos = i + 1
+  end
+  0
+
+io is_word (c) -> i64
+  c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c >= 128
+
+io lex_next (l: Lex)
+  l.prev_end = l.pos
+  lex_space(l)
+  l.at = l.pos
+  l.tp = l.p + l.pos
+  l.tl = 1
+  if l.pos >= l.n
+    l.tk = Tk.End
+    l.tl = 0
+    return 0
+  end
+  c = ptr_read_u8(l.p, l.pos)
+  d = if l.pos + 1 < l.n then ptr_read_u8(l.p, l.pos + 1) else 0 end
+  i = l.pos
+  if is_word(c)
+    while i < l.n && (is_word(ptr_read_u8(l.p, i)) || ule(ptr_read_u8(l.p, i) - '0', 9)); i += 1; end
+    l.tk = Tk.Ident
+    l.tl = i - l.pos
+    l.pos = i
+    return 0
+  end
+  if ule(c - '0', 9) || c == '.' && ule(d - '0', 9)
+    while i < l.n
+      e = ptr_read_u8(l.p, i)
+      sgn = (e == '-' || e == '+') && (ptr_read_u8(l.p, i - 1) | 32) == 'e'
+      if ule(e - '0', 9) == 0 && e != '.' && (e | 32) != 'e' && sgn == 0; break; end
+      i += 1
+    end
+    l.tk = Tk.Num
+    l.tl = i - l.pos
+    l.pos = i
+    return 0
+  end
+  if c == '"' || c == 39
+    l.tk = Tk.Str
+    return lex_quoted(l, c)
+  end
+  if c == '`'
+    l.tk = Tk.Ident
+    return lex_quoted(l, c)
+  end
+  two = 1
+  if c == '=' && d == '='; l.tk = Tk.Eq
+  elif c == '!' && d == '='; l.tk = Tk.Ne
+  elif c == '<' && d == '>'; l.tk = Tk.Ne
+  elif c == '<' && d == '='; l.tk = Tk.Le
+  elif c == '>' && d == '='; l.tk = Tk.Ge
+  else
+    two = 0
+    tk = match c
+      '|' => Tk.Pipe
+      ',' => Tk.Comma
+      '(' => Tk.LParen
+      ')' => Tk.RParen
+      '=' => Tk.Assign
+      '<' => Tk.Lt
+      '>' => Tk.Gt
+      '+' => Tk.Plus
+      '-' => Tk.Minus
+      '*' => Tk.Star
+      '/' => Tk.Slash
+      '%' => Tk.Percent
+      _ => Tk.Bad
+    end
+    l.tk = tk
+  end
+  l.pos = l.pos + 1 + two
+  0
+
+# Is the current token the bare word `w`? (Backquoted names never are.)
+io lex_is (l: Lex, w: bytes) -> i64
+  l.tk == Tk.Ident && l.tp == l.p + l.at && str_eq(l.tp, l.tl, bytes_ptr(w), w.len)
+
+io syntax (l: Lex, want: bytes) -> i64
+  if l.tk == Tk.End; return fail(l.c, fmt "expected {want:s}, but the query ended"); end
+  near = str_dup(l.p + l.at, min(24, l.n - l.at))
+  fail(l.c, fmt "expected {want:s} at: {near:s}")
+
+io expect (l: Lex, tk, want: bytes) -> i64
+  if l.tk != tk; return syntax(l, want); end
+  lex_next(l)
+  1
+
+# ---- expressions ----------------------------------------------------------
+
+io ex_num (l: Lex, p, n, neg) -> Expr
+  o = alloc Num
+  num_scan(p, n, o)
+  e = ex_new(Ex.Lit, 0)
+  e.fval = f_parse(l.c.p10, p, n)
+  if e.fval == NUL
+    t = str_dup(p, n)
+    fail(l.c, fmt "not a number: {t:s}")
+    return e
+  end
+  if neg; e.fval = f_neg(e.fval); end
+  e.fval = f_norm(e.fval)
+  if o.kind == Ty.Int || o.kind == Ty.Dec
+    e.ty = o.kind
+    e.scale = o.scale
+    e.val = num_at(o, o.scale)
+    if neg; e.val = -e.val; end
+    return e
+  end
+  # Too large for an exact number, as in 1e300.
+  e.ty = Ty.Float
+  e.val = e.fval
+  e.name = str_dup(p, n)
+  if neg; e.name = fmt "-{e.name:s}"; end
+  e
+
+# Function name -> op | min args << 8 | max args << 16, or -1.
+io fn_lookup (p, n) -> i64
+  one = 0x010100
+  two = 0x020200
+  match p n
+    "abs" => return Op.Abs | one
+    "round" => return Op.Round | 0x020100
+    "floor" => return Op.Floor | one
+    "ceil" => return Op.Ceil | one
+    "int" => return Op.ToInt | one
+    "dec" => return Op.ToDec | two
+    "str" => return Op.ToStr | one
+    "len" => return Op.Len | one
+    "lower" => return Op.Lower | one
+    "upper" => return Op.Upper | one
+    "trim" => return Op.Trim | one
+    "contains" => return Op.Contains | two
+    "starts_with" => return Op.Starts | two
+    "ends_with" => return Op.Ends | two
+    "slice" => return Op.Slice | 0x030200
+    "coalesce" => return Op.Coalesce | 0x080200
+    "if" => return Op.If | 0x030300
+    "year" => return Op.Year | one
+    "month" => return Op.Month | one
+    "day" => return Op.Day | one
+    "hour" => return Op.Hour | one
+    "is_null" => return Op.IsNull | one
+    "float" => return Op.ToFloat | one
+    "date" => return Op.ToDate | one
+    "timestamp" => return Op.ToTime | 0x020100
+    "utc" => return Op.ToUtc | 0x020100
+    "sqrt" => return Op.Sqrt | one
+    "geom" => return Op.ToGeom | one
+    "point" => return Op.Point | two
+    "x" => return Op.GeoX | one
+    "y" => return Op.GeoY | one
+    "xmin" => return Op.XMin | one
+    "ymin" => return Op.YMin | one
+    "xmax" => return Op.XMax | one
+    "ymax" => return Op.YMax | one
+    "geom_type" => return Op.GeoType | one
+    "n_points" => return Op.NPoints | one
+    "centroid" => return Op.Centroid | one
+    "area" => return Op.Area | one
+    "area_m2" => return Op.AreaM | one
+    "length" => return Op.Length | one
+    "length_m" => return Op.LengthM | one
+    "geohash" => return Op.Geohash | two
+    "within" => return Op.Within | two
+    "intersects" => return Op.Meets | two
+    "distance" => return Op.Dist | two
+    "distance_m" => return Op.DistM | two
+    "near" => return Op.Near | 0x030300
+    _ => return -1
+  end
+  -1
+
+io ag_lookup (p, n) -> i64
+  match p n
+    "count" => return Ag.Count
+    "sum" => return Ag.Sum
+    "mean" | "avg" => return Ag.Mean
+    "min" => return Ag.Min
+    "max" => return Ag.Max
+    "first" => return Ag.First
+    "last" => return Ag.Last
+    "n_unique" => return Ag.Nunique
+    "median" => return Ag.Median
+    _ => return -1
+  end
+  -1
+
+io parse_args (l: Lex, e: Expr)
+  lex_next(l)
+  while l.tk != Tk.RParen
+    vec_push(e.args, parse_expr(l, 0))
+    if failed(l.c); return 0; end
+    if l.tk != Tk.Comma; break; end
+    lex_next(l)
+  end
+  expect(l, Tk.RParen, fmt "')'")
+
+io parse_call (l: Lex, p, n) -> Expr
+  name = str_dup(p, n)
+  ag = ag_lookup(p, n)
+  if ag >= 0
+    if l.aggs == 0; fail(l.c, fmt "{name:s}() is an aggregate; use it after `agg`"); end
+    if l.aggs == 2; fail(l.c, fmt "{name:s}() cannot be nested in another aggregate"); end
+    e = ex_new(Ex.Agg, ag)
+    keep = l.aggs
+    l.aggs = 2
+    parse_args(l, e)
+    l.aggs = keep
+    if e.args.len > 1 || e.args.len == 0 && ag != Ag.Count
+      fail(l.c, fmt "{name:s}() takes one argument")
+    end
+    return e
+  end
+  f = fn_lookup(p, n)
+  if f < 0
+    fail(l.c, fmt "unknown function {name:s}()")
+    return ex_new(Ex.Lit, 0)
+  end
+  e = ex_new(Ex.Op, f & 255)
+  parse_args(l, e)
+  if failed(l.c); return e; end
+  if e.args.len < ((f >> 8) & 255) || e.args.len > (f >> 16)
+    fail(l.c, fmt "wrong number of arguments to {name:s}()")
+  end
+  e
+
+io parse_atom (l: Lex) -> Expr
+  if l.tk == Tk.Num
+    e = ex_num(l, l.tp, l.tl, 0)
+    lex_next(l)
+    return e
+  end
+  if l.tk == Tk.Str
+    e = ex_new(Ex.Lit, 0)
+    e.ty = Ty.Str
+    e.name = str_dup(l.tp, l.tl)
+    e.val = sv_new(arena_new(16), bytes_ptr(e.name), e.name.len)
+    lex_next(l)
+    return e
+  end
+  if l.tk == Tk.LParen
+    lex_next(l)
+    e = parse_expr(l, 0)
+    if failed(l.c) == 0; expect(l, Tk.RParen, fmt "')'"); end
+    return e
+  end
+  if l.tk == Tk.Minus
+    lex_next(l)
+    if l.tk == Tk.Num
+      e = ex_num(l, l.tp, l.tl, 1)
+      lex_next(l)
+      return e
+    end
+    return ex_op(Op.Neg, parse_expr(l, 7), 0)
+  end
+  if l.tk == Tk.Ident
+    if lex_is(l, fmt "not")
+      lex_next(l)
+      return ex_op(Op.Not, parse_expr(l, 3), 0)
+    end
+    if lex_is(l, fmt "true") || lex_is(l, fmt "false")
+      e = ex_new(Ex.Lit, 0)
+      e.ty = Ty.Bool
+      e.val = l.tl == 4
+      lex_next(l)
+      return e
+    end
+    if lex_is(l, fmt "null")
+      e = ex_new(Ex.Lit, 0)
+      e.val = NUL
+      lex_next(l)
+      return e
+    end
+    p = l.tp
+    n = l.tl
+    bare = p == l.p + l.at
+    lex_next(l)
+    if bare && l.tk == Tk.LParen; return parse_call(l, p, n); end
+    return ex_col(str_dup(p, n))
+  end
+  syntax(l, fmt "an expression")
+  ex_new(Ex.Lit, 0)
+
+# x in (a, b, c)  =>  x == a or x == b or x == c
+io parse_in (l: Lex, x: Expr) -> Expr
+  lex_next(l)
+  e: Expr = 0
+  if expect(l, Tk.LParen, fmt "'(' after in") == 0; return x; end
+  while 1
+    t = ex_op(Op.Eq, x, parse_expr(l, 0))
+    if e == 0; e = t; else e = ex_op(Op.Or, e, t); end
+    if failed(l.c) || l.tk != Tk.Comma; break; end
+    lex_next(l)
+  end
+  if failed(l.c) == 0; expect(l, Tk.RParen, fmt "')'"); end
+  e
+
+# Precedence climbing: or 1, and 2, not 3, comparisons 4, + - 5, * / % 6, unary - 7.
+io parse_expr (l: Lex, minp) -> Expr
+  a = parse_atom(l)
+  while failed(l.c) == 0
+    op = -1
+    pr = 0
+    match l.tk
+      Tk.Star => op = Op.Mul; pr = 6
+      Tk.Slash => op = Op.Div; pr = 6
+      Tk.Percent => op = Op.Mod; pr = 6
+      Tk.Plus => op = Op.Add; pr = 5
+      Tk.Minus => op = Op.Sub; pr = 5
+      Tk.Eq | Tk.Assign => op = Op.Eq; pr = 4
+      Tk.Ne => op = Op.Ne; pr = 4
+      Tk.Lt => op = Op.Lt; pr = 4
+      Tk.Le => op = Op.Le; pr = 4
+      Tk.Gt => op = Op.Gt; pr = 4
+      Tk.Ge => op = Op.Ge; pr = 4
+      _ => pr = 0
+    end
+    if lex_is(l, fmt "and"); op = Op.And; pr = 2; end
+    if lex_is(l, fmt "or"); op = Op.Or; pr = 1; end
+    if op >= 0
+      if pr < minp; break; end
+      lex_next(l)
+      a = ex_op(op, a, parse_expr(l, pr + 1))
+      continue
+    end
+    if minp > 4; break; end
+    if lex_is(l, fmt "in")
+      a = parse_in(l, a)
+    elif lex_is(l, fmt "not")
+      lex_next(l)
+      if lex_is(l, fmt "in") == 0
+        syntax(l, fmt "in")
+        break
+      end
+      a = ex_op(Op.Not, parse_in(l, a), 0)
+    elif lex_is(l, fmt "is")
+      lex_next(l)
+      inv = lex_is(l, fmt "not")
+      if inv; lex_next(l); end
+      if lex_is(l, fmt "null") == 0
+        syntax(l, fmt "null")
+        break
+      end
+      lex_next(l)
+      a = ex_op(Op.IsNull, a, 0)
+      if inv; a = ex_op(Op.Not, a, 0); end
+    else
+      break
+    end
+  end
+  a
+
+# ---- pipeline verbs -------------------------------------------------------
+
+# [name =] expr. Unnamed expressions are called by their own source text.
+io parse_item (l: Lex) -> Item
+  start = l.at
+  if l.tk == Tk.Ident
+    nm = str_dup(l.tp, l.tl)
+    save_pos = l.pos
+    save_tp = l.tp
+    save_tl = l.tl
+    lex_next(l)
+    if l.tk == Tk.Assign
+      lex_next(l)
+      return item_new(nm, parse_expr(l, 0))
+    end
+    l.pos = save_pos
+    l.at = start
+    l.tp = save_tp
+    l.tl = save_tl
+    l.tk = Tk.Ident
+  end
+  e = parse_expr(l, 0)
+  if e.kind == Ex.Col; return item_new(e.name, e); end
+  item_new(str_dup(l.p + start, l.prev_end - start), e)
+
+io parse_items (l: Lex, out: Vec<Item>)
+  while failed(l.c) == 0
+    vec_push(out, parse_item(l))
+    if l.tk != Tk.Comma; break; end
+    lex_next(l)
+  end
+  0
+
+io parse_name (l: Lex) -> bytes
+  nm = str_dup(l.tp, l.tl)
+  expect(l, Tk.Ident, fmt "a column name")
+  nm
+
+io parse_count (l: Lex) -> i64
+  if l.tk != Tk.Num; return syntax(l, fmt "a row count"); end
+  e = ex_num(l, l.tp, l.tl, 0)
+  if e.ty != Ty.Int; return syntax(l, fmt "a whole number"); end
+  lex_next(l)
+  e.val
+
+# Swap each aggregate inside `e` for a hidden column computed by the group node.
+io lift_aggs (e: Expr, aggs: Vec<Item>) -> Expr
+  if e.kind == Ex.Agg
+    text = ex_text(e)
+    for i in 0..aggs.len
+      if str_eq(ex_text(aggs[i].ex), text); return ex_col(aggs[i].name); end
+    end
+    nm = fmt "#{aggs.len}"
+    vec_push(aggs, item_new(nm, e))
+    return ex_col(nm)
+  end
+  for i in 0..e.args.len
+    e.args[i] = lift_aggs(e.args[i], aggs)
+  end
+  e
+
+# First column of `e` that is neither aggregated nor a key, or 0.
+io loose_col (e: Expr, keys: Vec<Item>) -> bytes
+  if e.kind == Ex.Agg; return 0; end
+  if e.kind == Ex.Col
+    for i in 0..keys.len
+      if str_eq(keys[i].name, e.name); return 0; end
+    end
+    return e.name
+  end
+  for i in 0..e.args.len
+    nm = loose_col(e.args[i], keys)
+    if nm != 0; return nm; end
+  end
+  0
+
+# Append `group keys agg items`, desugaring computed keys into a `with` before
+# it and arithmetic over aggregates into a `select` after it.
+io plan_group (l: Lex, pl: Plan, keys: Vec<Item>, aggs: Vec<Item>)
+  pre = node_new(Pk.With)
+  g = node_new(Pk.Group)
+  for i in 0..keys.len
+    k = keys[i]
+    if k.ex.kind != Ex.Col || str_eq(k.name, k.ex.name) == 0; vec_push(pre.items, k); end
+    vec_push(g.keys, item_new(k.name, ex_col(k.name)))
+  end
+  if pre.items.len > 0; vec_push(pl.nodes, pre); end
+  plain = 1
+  for i in 0..aggs.len
+    if aggs[i].ex.kind != Ex.Agg; plain = 0; end
+  end
+  vec_push(pl.nodes, g)
+  if plain
+    g.items = aggs
+    return 0
+  end
+  post = node_new(Pk.Select)
+  for i in 0..keys.len; vec_push(post.items, item_new(keys[i].name, ex_col(keys[i].name))); end
+  for i in 0..aggs.len
+    a = aggs[i]
+    nm = loose_col(a.ex, keys)
+    if nm != 0; return fail(l.c, fmt "`{nm:s}` must be a group key or inside an aggregate, as in first({nm:s})"); end
+    vec_push(post.items, item_new(a.name, lift_aggs(a.ex, g.items)))
+  end
+  if g.items.len == 0 && keys.len == 0; fail(l.c, fmt "agg needs an aggregate such as count()"); end
+  vec_push(pl.nodes, post)
+  0
+
+io parse_group (l: Lex, pl: Plan, has_keys)
+  keys: Vec<Item> = vec_new(4)
+  aggs: Vec<Item> = vec_new(4)
+  if has_keys
+    parse_items(l, keys)
+    if failed(l.c); return 0; end
+    if lex_is(l, fmt "agg") == 0; return syntax(l, fmt "`agg` after the group keys"); end
+    lex_next(l)
+  end
+  l.aggs = 1
+  parse_items(l, aggs)
+  l.aggs = 0
+  if failed(l.c); return 0; end
+  plan_group(l, pl, keys, aggs)
+
+io parse_join (l: Lex, pl: Plan)
+  nd = node_new(Pk.Join)
+  if lex_is(l, fmt "left"); nd.how = Jk.Left
+  elif lex_is(l, fmt "semi"); nd.how = Jk.Semi
+  elif lex_is(l, fmt "anti"); nd.how = Jk.Anti
+  end
+  # The kind is a keyword only when a source follows it, not `join left on x`.
+  if nd.how != Jk.Inner || lex_is(l, fmt "inner")
+    c = l.pos
+    lex_space(l)
+    if l.pos + 3 <= l.n && str_eq(l.p + l.pos, 3, "on ", 3)
+      nd.how = Jk.Inner
+      l.pos = c
+    else
+      lex_next(l)
+    end
+  end
+  if l.tk == Tk.LParen
+    nd.right = parse_pipeline(l)
+    if failed(l.c); return 0; end
+    if expect(l, Tk.RParen, fmt "')' after the joined query") == 0; return 0; end
+  else
+    l.pos = l.at
+    nd.right = alloc Plan
+    nd.right.nodes = vec_new(4)
+    vec_push(nd.right.nodes, parse_source(l))
+  end
+  if failed(l.c); return 0; end
+  if lex_is(l, fmt "on") == 0; return syntax(l, fmt "`on` and the join keys"); end
+  lex_next(l)
+  if lex_is_call(l); return parse_on_geo(l, pl, nd); end
+  while failed(l.c) == 0
+    a = parse_name(l)
+    b = a
+    if l.tk == Tk.Eq || l.tk == Tk.Assign
+      lex_next(l)
+      b = parse_name(l)
+    end
+    vec_push(nd.keys, item_new(a, ex_col(b)))
+    if l.tk != Tk.Comma; break; end
+    lex_next(l)
+  end
+  vec_push(pl.nodes, nd)
+  0
+
+# Is the current token a word directly followed by a parenthesis?
+io lex_is_call (l: Lex) -> i64
+  if l.tk != Tk.Ident || l.tp != l.p + l.at; return 0; end
+  i = l.pos
+  while i < l.n && ptr_read_u8(l.p, i) == ' '; i += 1; end
+  i < l.n && ptr_read_u8(l.p, i) == '('
+
+# join FILE on within(LEFT, RIGHT). LEFT may be any expression of the left side;
+# it is then computed into a hidden column first.
+io parse_on_geo (l: Lex, pl: Plan, nd: Node)
+  e = parse_expr(l, 0)
+  if failed(l.c); return 0; end
+  if e.kind == Ex.Op && e.op == Op.Contains; e.op = Op.GeoContains; end
+  ok = e.kind == Ex.Op && (e.op == Op.Within || e.op == Op.GeoContains || e.op == Op.Meets || e.op == Op.Near)
+  if ok == 0; return fail(l.c, fmt "a spatial join is on within, contains, intersects or near, as in: on within(point(lon, lat), geometry)"); end
+  if e.args[1].kind != Ex.Col; return fail(l.c, fmt "the second argument in `{ex_text(e):s}` must be a column of the joined file"); end
+  if e.op == Op.Near
+    m = e.args[2]
+    if m.kind != Ex.Lit || m.ty != Ty.Int && m.ty != Ty.Dec && m.ty != Ty.Float || m.fval < 0
+      return fail(l.c, fmt "the distance in `{ex_text(e):s}` must be a number of metres")
+    end
+  end
+  a = e.args[0]
+  nm = a.name
+  if a.kind != Ex.Col
+    pre = node_new(Pk.With)
+    nm = fmt "#geo{pl.nodes.len}"
+    vec_push(pre.items, item_new(nm, a))
+    vec_push(pl.nodes, pre)
+  end
+  vec_push(nd.keys, item_new(nm, ex_col(e.args[1].name)))
+  nd.geo = e
+  vec_push(pl.nodes, nd)
+  0
+
+# A file path (quoted if it has spaces), `-` for stdin, or @name for a frame.
+io parse_source (l: Lex) -> Node
+  nd = node_new(Pk.Scan)
+  lex_space(l)
+  l.at = l.pos
+  c = if l.pos < l.n then ptr_read_u8(l.p, l.pos) else 0 end
+  if c == '"' || c == 39
+    lex_quoted(l, c)
+    nd.path = str_dup(l.tp, l.tl)
+  else
+    i = l.pos
+    while i < l.n
+      c = ptr_read_u8(l.p, i)
+      if c == ' ' || c == '|' || c == ')' || c == '\n' || c == '\t'; break; end
+      i += 1
+    end
+    nd.path = str_dup(l.p + l.pos, i - l.pos)
+    l.pos = i
+  end
+  if nd.path.len == 0; fail(l.c, fmt "expected a file to read"); end
+  lex_next(l)
+  nd
+
+io parse_verb (l: Lex, pl: Plan)
+  p = l.tp
+  n = l.tl
+  verb = str_dup(l.p + l.at, min(24, l.n - l.at))
+  if l.tk != Tk.Ident; return syntax(l, fmt "a verb such as filter, with, select, group, sort, head or join"); end
+  lex_next(l)
+  k = match p n
+    "filter" | "where" => Pk.Filter
+    "with" => Pk.With
+    "select" => Pk.Select
+    "drop" => Pk.Drop
+    "rename" => Pk.Rename
+    "sort" => Pk.Sort
+    "head" | "limit" => Pk.Head
+    "tail" => Pk.Tail
+    "group" => return parse_group(l, pl, 1)
+    "agg" => return parse_group(l, pl, 0)
+    "join" => return parse_join(l, pl)
+    "distinct" => Pk.Group
+    _ => -1
+  end
+  if k < 0
+    w = str_dup(p, n)
+    return fail(l.c, fmt "unknown verb `{w:s}` (try filter, with, select, drop, rename, group, agg, distinct, sort, head, tail, join)")
+  end
+  nd = node_new(k)
+  vec_push(pl.nodes, nd)
+  match k
+    Pk.Filter => nd.pred = parse_expr(l, 0)
+    Pk.With | Pk.Select => parse_items(l, nd.items)
+    Pk.Head | Pk.Tail => nd.n = parse_count(l)
+    Pk.Rename =>
+      parse_items(l, nd.items)
+      for i in 0..nd.items.len
+        if nd.items[i].ex.kind != Ex.Col; return fail(l.c, fmt "rename takes new = old pairs"); end
+      end
+    Pk.Group =>
+      # distinct: group with no aggregates; no names means every column.
+      nd.n = l.tk != Tk.Ident
+      while nd.n == 0
+        nm = parse_name(l)
+        vec_push(nd.keys, item_new(nm, ex_col(nm)))
+        if failed(l.c) || l.tk != Tk.Comma; break; end
+        lex_next(l)
+      end
+    _ =>
+      while failed(l.c) == 0
+        neg = k == Pk.Sort && l.tk == Tk.Minus
+        if neg; lex_next(l); end
+        nm = parse_name(l)
+        it = item_new(nm, ex_col(nm))
+        it.desc = neg
+        if k == Pk.Sort
+          if lex_is(l, fmt "desc")
+            it.desc = 1
+            lex_next(l)
+          elif lex_is(l, fmt "asc")
+            lex_next(l)
+          end
+        end
+        vec_push(nd.items, it)
+        if l.tk != Tk.Comma; break; end
+        lex_next(l)
+      end
+  end
+  0
+
+io parse_pipeline (l: Lex) -> Plan
+  pl = alloc Plan
+  pl.nodes = vec_new(8)
+  vec_push(pl.nodes, parse_source(l))
+  while failed(l.c) == 0 && l.tk == Tk.Pipe
+    lex_next(l)
+    parse_verb(l, pl)
+  end
+  pl
+
+io parse_query (c: Ctx, q: bytes) -> Plan
+  l = alloc Lex
+  l.c = c
+  l.p = bytes_ptr(q)
+  l.n = q.len
+  pl = parse_pipeline(l)
+  if failed(c) == 0 && l.tk != Tk.End; syntax(l, fmt "`|` or the end of the query"); end
+  pl

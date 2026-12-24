@@ -8,37 +8,31 @@
 #     for i in 0..df.n; println "{floe_text(fl, df, i, 0):s} {floe_int(df, i, 1)}"; end
 #
 # See README.md for the query language.
+#
+# This module is the public API. The layers below it, each of which only knows the
+# ones before:
+#
+#   base    cells, memory, numbers, dates, JSON
+#   codec   decompression
+#   geo     geometries
+#   core    the session, the worker pool, frames and sources
+#   query   from text to a plan with types
+#   engine  running a plan
+#   format  reading and writing files
 
-use ./base
-use ./num
-use ./flt
-use ./when
-use ./json
-use ./geo
-use ./shape
-use ./spatial
-use ./pool
-use ./csv
-use ./src
-use ./codec
-use ./zstd
-use ./thrift
-use ./convert
-use ./cols
-use ./parquet
-use ./prune
-use ./arrow
-use ./parse
-use ./plan
-use ./vec
-use ./stage
-use ./sort
-use ./group
-use ./join
-use ./exec
-use ./out
-use ./write
-use ./geojson
+use ./base/cell
+use ./base/flt
+use ./core/ctx
+use ./core/frame
+use ./core/pool
+use ./query/ast
+use ./query/explain
+use ./query/parse
+use ./engine/run
+use ./format/open
+use ./format/out
+use ./format/text_write
+use ./format/write
 
 # A session: options, the worker pool and registered frames. threads = 0 means
 # one per CPU.
@@ -49,9 +43,6 @@ io floe_new (threads) -> Ctx
   c.null_tok = bytes_new(16)
   c.threads = threads
   c.frames = map_new
-  c.stats = vec_new(4)
-  st = c.stats
-  for i in 0..3; vec_push(st, 0); end
   c.p10 = p10_new
   c.pool = pool_new(c)
   c
@@ -60,7 +51,7 @@ io floe_new (threads) -> Ctx
 # input, so that boundary and merge bugs show up on small cases. Odd sizes also
 # start a new hash table for every batch.
 io floe_stress (c: Ctx, block)
-  p = c.pool
+  p: Pool = c.pool
   p.block = max(1, block)
   p.morsel = max(1, block / 8)
   p.cutoff = 0
@@ -71,21 +62,27 @@ io floe_stress (c: Ctx, block)
 io floe_plan (c: Ctx, q: bytes) -> Plan
   bytes_clear(c.err)
   bytes_clear(c.note)
-  st = c.stats
-  for i in 0..3; st[i] = 0; end
+  c.restarts = 0
+  c.groups = 0
+  c.groups_read = 0
   pl = parse_query(c, q)
   if failed(c); return 0; end
-  c.root = pl
-  if plan_open(c, c.pool.workers[0], pl) == 0; return 0; end
-  if plan_rebind(c, pl) == 0; return 0; end
-  if plan_optimize(c, pl) == 0; return 0; end
+  p: Pool = c.pool
+  if plan_open(c, p.workers[0], pl) == 0; return 0; end
+  if plan_prepare(c, pl) == 0; return 0; end
   pl
+
+# The plan as text, a line per step.
+io floe_explain (pl: Plan) -> bytes
+  b = bytes_new(1024)
+  plan_explain(b, pl, 0)
+  b
 
 # Run a query. Returns 0 on error, with the message in c.err.
 io floe_query (c: Ctx, q: bytes) -> Frame
   pl = floe_plan(c, q)
   if pl == 0; return 0; end
-  fr = exec_plan(c, pl)
+  fr = exec_plan(c, pl, pl)
   if failed(c); return 0; end
   frame_pick(fr, pl.order, 0, fr.n)
 

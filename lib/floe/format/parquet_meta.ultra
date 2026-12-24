@@ -1,0 +1,382 @@
+# format/parquet_meta: what the footer of a Parquet file says.
+
+use ../base/json
+use ../base/mem
+use ../base/view
+use ../core/ctx
+use ../core/source
+use ./columnar
+use ./convert
+use ./thrift
+
+enum Pt { Bool, Int32, Int64, Int96, Float, Double, Bytes, Fixed }
+
+# One column of one row group, from the footer.
+struct PqChunk
+  codec: i64
+  off: i64
+  size: i64
+  # statistics: views of the encoded bounds or 0, and nulls or -1
+  lo: i64
+  hi: i64
+  nulls: i64
+  # bounds of geometries: address of xmin, xmax, ymin, ymax, or 0
+  box: i64
+end
+
+struct PqElem
+  name: bytes
+  phys: i64
+  width: i64
+  rep: i64
+  kids: i64
+  conv: i64
+  scale: i64
+  # logical type: its number, and the parameters of the ones that have any
+  logic: i64
+  utc: i64
+  unit: i64
+  bits: i64
+  signed: i64
+  crs: bytes
+end
+
+struct Pq
+  elems: Vec<PqElem>
+  at: i64
+  # chunks of group g are at g * leaves
+  leaves: i64
+  chunks: Vec<PqChunk>
+  # column names left out because they repeat
+  skipped: bytes
+  # per column: columns holding the bounds of its geometries, see geo_meta
+  cover: vec
+end
+
+# ---- thrift structures ----------------------------------------------------
+
+io pq_unit (t: Th) -> i64
+  # A union of empty structs: milliseconds, microseconds or nanoseconds.
+  id = th_field(t, 0)
+  if id > 0
+    th_skip(t, t.ty, 0)
+    th_field(t, id)
+  end
+  max(1, id) * 3
+
+io pq_logic (t: Th, x: PqElem)
+  id = th_field(t, 0)
+  x.logic = id
+  if id == 0; return 0; end
+  x.signed = 1
+  x.bits = 64
+  k = 0
+  while 1
+    k = th_field(t, k)
+    if k == 0; break; end
+    if id == 5 && k == 1; x.scale = th_int(t)
+    elif (id == 7 || id == 8) && k == 1; x.utc = t.ty == Tt.True
+    elif (id == 7 || id == 8) && k == 2; x.unit = pq_unit(t)
+    elif id == 10 && k == 1; x.bits = th_u8(t)
+    elif id == 10 && k == 2; x.signed = t.ty == Tt.True
+    elif (id == 17 || id == 18) && k == 1; x.crs = th_str(t)
+    else th_skip(t, t.ty, 0)
+    end
+  end
+  # End of the union itself.
+  th_field(t, id)
+  0
+
+io pq_elem (t: Th) -> PqElem
+  x = alloc PqElem
+  x.conv = -1
+  x.phys = -1
+  k = 0
+  while 1
+    k = th_field(t, k)
+    match k
+      0 => break
+      1 => x.phys = th_int(t)
+      2 => x.width = th_int(t)
+      3 => x.rep = th_int(t)
+      4 => x.name = th_str(t)
+      5 => x.kids = th_int(t)
+      6 => x.conv = th_int(t)
+      7 => x.scale = th_int(t)
+      10 => pq_logic(t, x)
+      _ => th_skip(t, t.ty, 0)
+    end
+  end
+  x
+
+io pq_stats (t: Th, ch: PqChunk, a: Arena)
+  old_lo = 0
+  old_hi = 0
+  k = 0
+  while 1
+    k = th_field(t, k)
+    if k == 0; break; end
+    if t.ty == Tt.Bin
+      p = th_bin(t)
+      v = sv_new(a, p, t.len)
+      if k == 1; old_hi = v
+      elif k == 2; old_lo = v
+      elif k == 5; ch.hi = v
+      elif k == 6; ch.lo = v
+      end
+    elif k == 3; ch.nulls = th_int(t)
+    else th_skip(t, t.ty, 0)
+    end
+  end
+  # The older pair was written with an unspecified order; it can only be trusted
+  # for signed numbers, which pq_bound checks.
+  if ch.lo == 0 && ch.hi == 0 && old_lo != 0 && old_hi != 0 && sv_len(old_lo) <= 8
+    ch.lo = -old_lo
+    ch.hi = -old_hi
+  end
+  0
+
+io pq_geo_stats (t: Th, ch: PqChunk)
+  k = 0
+  while 1
+    k = th_field(t, k)
+    if k == 0; break; end
+    if k != 1 || t.ty != Tt.Struct
+      th_skip(t, t.ty, 0)
+      continue
+    end
+    box = buf_alloc(32)
+    got = 0
+    j = 0
+    while 1
+      j = th_field(t, j)
+      if j == 0; break; end
+      if j <= 4 && t.ty == Tt.Double && t.e - t.p >= 8
+        ptr_write_i64(box, (j - 1) << 3, ptr_read_i64(t.p, 0))
+        got += 1
+      end
+      th_skip(t, t.ty, 0)
+    end
+    if got == 4; ch.box = box; end
+  end
+  0
+
+io pq_col (t: Th, a: Arena) -> PqChunk
+  ch = alloc PqChunk
+  ch.nulls = -1
+  data = 0
+  dict = 0
+  k = 0
+  while 1
+    k = th_field(t, k)
+    if k == 0; break; end
+    if k != 3 || t.ty != Tt.Struct
+      th_skip(t, t.ty, 0)
+      continue
+    end
+    j = 0
+    while 1
+      j = th_field(t, j)
+      match j
+        0 => break
+        4 => ch.codec = th_int(t)
+        7 => ch.size = th_int(t)
+        9 => data = th_int(t)
+        11 => dict = th_int(t)
+        12 => pq_stats(t, ch, a)
+        17 => pq_geo_stats(t, ch)
+        _ => th_skip(t, t.ty, 0)
+      end
+    end
+  end
+  # Some writers leave the offset of a missing dictionary at zero.
+  ch.off = if dict > 0 && dict < data then dict else data end
+  ch
+
+io pq_of (s: Src) -> Pq
+  cf: ColFile = s.file
+  cf.meta
+
+# The chunk of column f in row group g.
+io pq_chunk_of (s: Src, g, f) -> PqChunk
+  cf: ColFile = s.file
+  pq: Pq = cf.meta
+  pq.chunks[g * pq.leaves + cf.fields[f].leaf]
+
+io pq_bad (c: Ctx, s: Src) -> i64
+  fail(c, fmt "{s.path:s}: the Parquet metadata is damaged")
+
+# ---- columns --------------------------------------------------------------
+
+# Leaves are counted under a name no column can have.
+io names_left (names: map) -> i64
+  map_get_i64(names, "\n", 0)
+
+# Coordinate system of a GEOMETRY column as the format spells it.
+io pq_crs (s: bytes, metas: map) -> bytes
+  if s == 0; return fmt "OGC:CRS84"; end
+  if s.len == 0; return fmt "OGC:CRS84"; end
+  if s.len > 5 && str_eq(bytes_ptr(s), 5, "srid:", 5)
+    if s.len == 6 && s[5] == '0'; return 0; end
+    return fmt "EPSG:{(str_dup(bytes_ptr(s) + 5, s.len - 5)):s}"
+  end
+  if s.len > 9 && str_eq(bytes_ptr(s), 9, "projjson:", 9)
+    v: bytes = map_get_i64(metas, str_dup(bytes_ptr(s) + 9, s.len - 9), 0)
+    return v
+  end
+  s
+
+# Walk the schema depth first. Members of a struct become columns `a.b`; anything
+# below a repeated element is left out.
+io pq_field (s: Src, cf: ColFile, pq: Pq, prefix: bytes, maxdef, gone, names: map)
+  if pq.at >= pq.elems.len; return 0; end
+  x = pq.elems[pq.at]
+  pq.at = pq.at + 1
+  name = x.name
+  if prefix.len > 0; name = fmt "{prefix:s}.{x.name:s}"; end
+  maxdef += x.rep != 0
+  if x.rep == 2 && gone == 0
+    if pq.skipped.len > 0; bytes_push(pq.skipped, ", "); end
+    bytes_push(pq.skipped, if prefix.len > 0 then prefix else name end)
+    gone = 1
+  end
+  if x.kids > 0 || x.phys < 0
+    # Of a list or map only its own name is worth mentioning.
+    for i in 0..x.kids; pq_field(s, cf, pq, name, maxdef, gone, names); end
+    return 0
+  end
+  leaf = map_add_i64(names, "\n", 1) - 1
+  if gone; return 0; end
+  f = alloc Field
+  f.leaf = leaf
+  f.phys = x.phys
+  f.width = x.width
+  f.maxdef = maxdef
+  f.node = x
+  f.utc = x.utc
+  pq_conv(f, x)
+  k = 1
+  base = name
+  while map_has(names, name)
+    k += 1
+    name = fmt "{base:s}_{k}"
+  end
+  map_set_i64(names, name, 1)
+  vec_push(s.names, name)
+  vec_push(cf.fields, f)
+  vec_push(s.crs, 0)
+  0
+
+io pq_conv (f: Field, x: PqElem)
+  g = x.logic
+  v = x.conv
+  dec = g == 5 || v == 5
+  if dec; f.scale = x.scale; end
+  match x.phys
+    Pt.Bool => f.cv = Cv.Bool
+    Pt.Int32 =>
+      f.width = 4
+      f.cv = Cv.Int
+      if dec; f.cv = Cv.Dec
+      elif g == 6 || v == 6; f.cv = Cv.Date
+      elif g == 7 || v == 7
+        f.cv = Cv.Clock
+        f.scale = 3
+      elif g == 10 && x.signed == 0 && x.bits == 32 || g == 0 && v == 13; f.cv = Cv.U32
+      end
+    Pt.Int64 =>
+      f.width = 8
+      f.cv = Cv.Int
+      if dec; f.cv = Cv.Dec
+      elif g == 8 || g == 0 && (v == 9 || v == 10)
+        f.cv = Cv.Stamp
+        f.scale = if g == 8 then x.unit elif v == 9 then 3 else 6 end
+        if g == 0; f.utc = 1; end
+      elif g == 7 || v == 8
+        f.cv = Cv.Clock
+        f.scale = if g == 7 then x.unit else 6 end
+      elif g == 10 && x.signed == 0 || g == 0 && v == 14; f.cv = Cv.U64
+      end
+    Pt.Int96 =>
+      f.width = 12
+      f.cv = Cv.Int96
+    Pt.Float =>
+      f.width = 4
+      f.cv = Cv.F32
+    Pt.Double =>
+      f.width = 8
+      f.cv = Cv.F64
+    _ =>
+      f.cv = Cv.Text
+      if dec; f.cv = Cv.DecBe
+      elif g == 17 || g == 18; f.cv = Cv.Geom
+      elif g == 14 && x.width == 16; f.cv = Cv.Uuid
+      elif g == 15 && x.width == 2; f.cv = Cv.F16
+      end
+  end
+  0
+
+io is_bytes (f: Field) -> i64
+  f.phys == Pt.Bytes || f.phys == Pt.Fixed || f.phys == Pt.Int96
+
+# ---- GeoParquet -----------------------------------------------------------
+
+# The `geo` entry of GeoParquet: which columns are geometries, in which
+# coordinate system, and which other columns hold their bounds.
+io geo_meta (s: Src, cf: ColFile, pq: Pq, geo: bytes)
+  cols = json_get(bytes_ptr(geo), geo.len, "columns")
+  if cols == 0; return 0; end
+  for i in 0..s.names.len
+    v = json_find(sv_ptr(cols), sv_len(cols), bytes_ptr(s.names[i]), s.names[i].len)
+    f = cf.fields[i]
+    if v == 0 || f.phys != Pt.Bytes; continue; end
+    p = sv_ptr(v)
+    n = sv_len(v)
+    enc = json_get(p, n, "encoding")
+    if enc != 0
+      if str_eq(sv_ptr(enc), sv_len(enc), "\"WKB\"", 5) == 0; continue; end
+    end
+    f.cv = Cv.Geom
+    crs = json_get(p, n, "crs")
+    if crs == 0
+      s.crs[i] = fmt "OGC:CRS84"
+    elif ptr_read_u8(sv_ptr(crs), 0) == '{'
+      s.crs[i] = str_dup(sv_ptr(crs), sv_len(crs))
+    else
+      s.crs[i] = 0
+    end
+    vec_set(pq.cover, i, geo_cover(s, cf, p, n))
+  end
+  0
+
+# Column numbers of xmin, ymin, xmax and ymax, or 0.
+io geo_cover (s: Src, cf: ColFile, p, n) -> i64
+  v = json_get(p, n, "covering")
+  if v == 0; return 0; end
+  v = json_get(sv_ptr(v), sv_len(v), "bbox")
+  if v == 0; return 0; end
+  d = buf_alloc(32)
+  for i in 0..4
+    key = match i
+      0 => "xmin"
+      1 => "ymin"
+      2 => "xmax"
+      _ => "ymax"
+    end
+    path = json_get(sv_ptr(v), sv_len(v), key)
+    if path == 0; return 0; end
+    j = js_new(sv_ptr(path), sv_len(path))
+    js_need(j, '[')
+    name = bytes_new(16)
+    while j.bad == 0 && js_peek(j) == '"'
+      if name.len > 0; bytes_push_u8(name, '.'); end
+      q = js_skip_str(j)
+      js_unescape(name, q, j.p - 1 - q)
+      if js_eat(j, ',') == 0; break; end
+    end
+    f = src_field(s, name)
+    if f < 0; return 0; end
+    if cf.fields[f].cv != Cv.F32 && cf.fields[f].cv != Cv.F64; return 0; end
+    ptr_write_i64(d, i << 3, f)
+  end
+  d

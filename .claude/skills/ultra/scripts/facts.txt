@@ -1,0 +1,521 @@
+=== quotes_in_a_hole
+not x 3 y
+io len_of (b: bytes) -> i64
+  b.len
+io main ()
+  println "x {len_of(fmt "abc")} y"
+  exit(0)
+
+=== literal_for_bytes
+not 3
+io len_of (b: bytes) -> i64
+  b.len
+io main ()
+  n = len_of("abc")
+  println "{n}"
+  exit(0)
+
+=== fmt_for_bytes
+out 3
+io len_of (b: bytes) -> i64
+  b.len
+io main ()
+  n = len_of(fmt "abc")
+  println "{n}"
+  exit(0)
+
+=== slice_for_bytes
+not 5
+io len_of (b: bytes) -> i64
+  b.len
+io main ()
+  b = fmt "hello world"
+  n = len_of(b[..5])
+  println "{n}"
+  exit(0)
+
+=== slice_has_no_len
+error field access on non-struct variable
+io main ()
+  b = fmt "hello world"
+  c = b[..5]
+  println "{c.len}"
+  exit(0)
+
+=== bytes_compare_by_address
+out 0 1
+io main ()
+  a = fmt "x{1}"
+  b = fmt "x{1}"
+  println "{a == b} {str_eq(a, b)}"
+  exit(0)
+
+=== bytes_move_when_they_grow
+out 100000 0
+io main ()
+  b = bytes_new(4)
+  c: bytes = b
+  p = bytes_ptr(b)
+  for i in 0..100000; bytes_push_u8(b, 65); end
+  println "{c.len} {p == bytes_ptr(b)}"
+  exit(0)
+
+=== nul_in_a_literal
+out 3
+io main ()
+  b = bytes_new(8)
+  bytes_push(b, "a\0b")
+  println "{b.len}"
+  exit(0)
+
+=== braces
+out {x} 6 1
+io main ()
+  x = 5
+  println "{{x}} {x + 1} {if x > 3 then 1 else 0 end}"
+  exit(0)
+
+=== else_field_on_one_line
+error undefined identifier
+struct S
+  a: i64
+  b: bytes
+end
+io main ()
+  s = alloc S
+  if arg_count; s.a = 1; else s.a = 2; end
+  exit(0)
+
+=== else_variable_on_one_line
+out 2
+io main ()
+  if arg_count; a = 1; else a = 2; end
+  println "{a}"
+  exit(0)
+
+=== call_over_two_lines
+error unclosed '('
+io f (a, b) -> i64
+  a + b
+io main ()
+  x = f(1,
+    2)
+  exit(0)
+
+=== precedence
+out 0 1 8 1
+io main ()
+  x = 6
+  println "{x & 1 == 0} {(x & 1) == 0} {1 << 2 + 1} {1 | 2 == 2}"
+  exit(0)
+
+=== loop_bound_is_taken_once
+out 1
+io main ()
+  v = vec_new(4)
+  vec_push(v, 1)
+  k = 0
+  for i in 0..v.len
+    if v.len < 5; vec_push(v, 1); end
+    k += 1
+  end
+  println "{k}"
+  exit(0)
+
+=== loop_variable_can_change
+out 2
+io main ()
+  k = 0
+  for i in 0..10
+    i += 4
+    k += 1
+  end
+  println "{k}"
+  exit(0)
+
+=== variables_belong_to_the_function
+out 0 2 3
+io main ()
+  if arg_count > 5; zz = 7; end
+  for i in 0..3; last = i; end
+  println "{zz} {last} {i}"
+  exit(0)
+
+=== main_gives_the_exit_code
+exit 7
+io main ()
+  7
+
+=== last_if_and_match_give_the_result
+out 10 20 10 20
+io f (x) -> i64
+  if x; 10; else 20; end
+io h (x) -> i64
+  match x
+    1 => 10
+    _ => 20
+  end
+io main ()
+  println "{f(1)} {f(0)} {h(1)} {h(0)}"
+  exit(0)
+
+=== and_or_stop_early
+out side 0\nside 1\nyes
+io side (x) -> i64
+  println "side {x}"
+  x
+io main ()
+  if side(0) && side(1); println "no"; end
+  if side(1) || side(0); println "yes"; end
+  exit(0)
+
+=== division
+out -3 -1 -1 -4 15
+io main ()
+  a = -7
+  b = 2
+  println "{a / b} {a % b} {mod(a, b)} {a >> 1} {ushr(a, 60)}"
+  exit(0)
+
+=== division_by_zero
+out 0 0
+io main ()
+  z = arg_count
+  println "{5 / z} {5 % z}"
+  exit(0)
+
+=== overflow_and_shifts
+out 1 1 2 -1
+io main ()
+  n = 64
+  println "{0x7FFFFFFFFFFFFFFF + 1 < 0} {1 << n} {1 << 65} {-1 >> 70}"
+  exit(0)
+
+=== fn_ranges_are_not_enforced
+out 50
+fn f (x: 0..10) -> i64
+  max x 3
+io main ()
+  println "{f(50)}"
+  exit(0)
+
+=== unknown_type
+out 3
+io main ()
+  x: Nope = 3
+  println "{x}"
+  exit(0)
+
+=== unknown_type_with_field
+error field access on non-struct variable
+io main ()
+  x: Nope = 3
+  println "{x.a}"
+  exit(0)
+
+=== wrong_struct
+error type mismatch in assignment
+struct A
+  x: i64
+end
+struct B
+  y: i64
+end
+io main ()
+  a = alloc A
+  b: B = a
+  exit(0)
+
+=== wrong_struct_through_i64
+out 5
+struct A
+  x: i64
+end
+struct B
+  y: i64
+end
+io main ()
+  a = alloc A
+  a.x = 5
+  p: i64 = a
+  b: B = p
+  println "{b.y}"
+  exit(0)
+
+=== wrong_argument
+error argument type mismatch
+io f (v: vec) -> i64
+  v.len
+io main ()
+  b = fmt "abc"
+  f(b)
+  exit(0)
+
+=== element_of_an_untyped_vec
+error field access on non-struct variable
+struct S
+  a: i64
+  b: bytes
+end
+io main ()
+  v = vec_new(2)
+  vec_push(v, alloc S)
+  println "{v[0].a}"
+  exit(0)
+
+=== element_of_a_typed_vec
+out 4
+struct S
+  a: i64
+  b: bytes
+end
+io main ()
+  v: Vec<S> = vec_new(2)
+  s = alloc S
+  s.a = 4
+  vec_push(v, s)
+  println "{v[0].a}"
+  exit(0)
+
+=== out_of_range
+out 0 1 0 0
+io main ()
+  v = vec_new(2)
+  vec_push(v, 5)
+  v[1000000] = 7
+  b = fmt "abc"
+  println "{v[1000000]} {v.len} {b[10]} {T[7]}"
+  exit(0)
+const T = [3, 5, 8]
+
+=== array_fields_take_one_slot
+out 24 16
+struct J
+  n: i64
+  pad: [i64; 7]
+  m: i64
+end
+io main ()
+  println "{sizeof(J)} {offsetof(J, m)}"
+  exit(0)
+
+=== array_fields_in_repr_c
+out 72 64
+@repr(C)
+struct J
+  n: i64
+  pad: [i64; 7]
+  m: i64
+end
+io main ()
+  println "{sizeof(J)} {offsetof(J, m)}"
+  exit(0)
+
+=== memory_is_zeroed
+out 0 1 0
+struct S
+  a: i64
+  b: bytes
+end
+io main ()
+  s = alloc S
+  p = buf_alloc(64)
+  println "{s.a} {s.b == 0} {ptr_read_i64(p, 8)}"
+  exit(0)
+
+=== too_few_arguments
+error wrong number of arguments
+io f (a, b) -> i64
+  a + b
+io main ()
+  println "{f(1)}"
+  exit(0)
+
+=== field_of_a_call
+out 3
+struct S
+  a: i64
+  b: bytes
+end
+io mk () -> S
+  s = alloc S
+  s.a = 3
+  s
+io main ()
+  println "{mk().a}"
+  exit(0)
+
+=== nine_arguments
+out 987654321
+io f (a, b, c, d, e, g, h, i, j) -> i64
+  a + 10 * b + 100 * c + 1000 * d + 10000 * e + 100000 * g + 1000000 * h + 10000000 * i + 100000000 * j
+io main ()
+  println "{f(1, 2, 3, 4, 5, 6, 7, 8, 9)}"
+  exit(0)
+
+=== undefined_in_dead_code
+error undefined identifier
+io main ()
+  if 0; nosuch(1); end
+  exit(0)
+
+=== function_references
+out 5 9
+struct S
+  a: i64
+  b: bytes
+end
+io add (a, b) -> i64
+  a + b
+io main ()
+  s = alloc S
+  s.a = fn_ref(add)
+  x = fn_call(s.a, 2, 3)
+  println "{x} {fn_call(s.a, 4, 5)}"
+  exit(0)
+
+=== hardware
+out 25 1 63 3 2
+io main ()
+  x = fdiv(i2f(1), i2f(4))
+  println "{f2i(fmul(x, i2f(100)))} {flt(x, i2f(1))} {clz(1)} {ctz(8)} {umulh(1 << 63, 4)}"
+  exit(0)
+
+=== threads_share_memory
+out 200000 7
+struct J
+  n: i64
+end
+io work (j: J) -> i64
+  for i in 0..100000; atomic_fetch_add_i64(j, offsetof(J, n), 1); end
+  7
+io main ()
+  j = alloc J
+  a = thread_spawn(work, j)
+  b = thread_spawn(work, j)
+  r = thread_join(a)
+  thread_join(b)
+  println "{j.n} {r}"
+  exit(0)
+
+=== memory_of_a_joined_thread
+not from a thread
+io work (p) -> i64
+  b = bytes_new(64)
+  bytes_push(b, "from a thread")
+  b
+io main ()
+  b: bytes = thread_join(thread_spawn(work, 0))
+  println "{b:s}"
+  exit(0)
+
+=== opening_for_writing
+out -1 ab3456
+io main ()
+  fd = fd_open("w.tmp", 1)
+  file_write("w.tmp", fmt "123456")
+  w = fd_open("w.tmp", 1)
+  io_write(w, "ab")
+  io_close(w)
+  c = file_read("w.tmp")
+  println "{fd} {c:s}"
+  exit(0)
+
+=== sleep_us
+error undefined identifier
+io main ()
+  sleep_us(10)
+  exit(0)
+
+=== directory_module
+out 42 42
+use ./sub
+use ./sub as q
+io main ()
+  println "{sub_f()} {q.sub_f()}"
+  exit(0)
+@@ sub/lib.ultra
+io _hid () -> i64
+  1
+io sub_f () -> i64
+  _hid() + 41
+
+=== private_names
+error undefined identifier
+use ./b
+io main ()
+  _hid()
+  exit(0)
+@@ b.ultra
+io _hid () -> i64
+  1
+
+=== export_hides_the_rest
+error undefined identifier
+use ./b
+io main ()
+  g()
+  exit(0)
+@@ b.ultra
+export f
+io f () -> i64
+  1
+io g () -> i64
+  1
+
+=== missing_use_goes_unnoticed
+out 3
+use ./a
+use ./c
+io main ()
+  println "{fa()}"
+  exit(0)
+@@ a.ultra
+use ./b
+io fa () -> i64
+  fb() + 1
+@@ b.ultra
+io fb () -> i64
+  fc() + 1
+@@ c.ultra
+io fc () -> i64
+  1
+
+=== missing_use_alone
+error undefined identifier
+use ./b
+io main ()
+  println "{fb()}"
+  exit(0)
+@@ b.ultra
+io fb () -> i64
+  fc() + 1
+
+=== import_cycles
+error cycle
+use ./b
+io main ()
+  0
+  exit(0)
+@@ b.ultra
+use ./c
+io f () -> i64
+  1
+@@ c.ultra
+use ./b
+io g () -> i64
+  1
+
+=== same_name_twice
+error ambiguous symbol
+use ./b
+use ./c
+io main ()
+  f()
+  exit(0)
+@@ b.ultra
+io f () -> i64
+  1
+@@ c.ultra
+io f () -> i64
+  2

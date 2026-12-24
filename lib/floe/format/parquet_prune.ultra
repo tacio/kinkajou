@@ -1,0 +1,218 @@
+# format/parquet_prune: skipping row groups that cannot hold a match, judging by the
+# bounds stored in the file. "Unknown" always means the group is read.
+
+use ../base/cell
+use ../base/flt
+use ../base/view
+use ../codec/scratch
+use ../geo/shape
+use ../geo/wkb
+use ../core/ctx
+use ../core/pool
+use ../core/source
+use ../query/ast
+use ../engine/kernels
+use ./columnar
+use ./convert
+use ./parquet_meta
+
+# May group g hold a row for which all tests are true?
+io pq_matches (c: Ctx, s: Src, g, tests: Vec<Expr>) -> i64
+  for i in 0..tests.len
+    if may_match(c, s, g, tests[i]) == 0; return 0; end
+  end
+  1
+
+io rows_of (s: Src, g) -> i64
+  cf: ColFile = s.file
+  cf.rows[g]
+
+# Lower or upper bound of column f in group g as a cell, or OVF if unknown.
+io pq_bound (c: Ctx, s: Src, g, f, upper) -> i64
+  k = pq_chunk_of(s, g, f)
+  cf: ColFile = s.file
+  fld = cf.fields[f]
+  v = if upper then k.hi else k.lo end
+  if v == 0 || s.tys[f] != field_ty(fld) || fld.cv == Cv.Geom || fld.cv == Cv.Int96; return OVF; end
+  num = fld.cv == Cv.Int || fld.cv == Cv.Dec || fld.cv == Cv.F32 || fld.cv == Cv.F64 || fld.cv == Cv.Date || fld.cv == Cv.Stamp
+  if v < 0
+    if num == 0; return OVF; end
+    v = -v
+  end
+  p = sv_ptr(v)
+  n = sv_len(v)
+  cell = buf_alloc(8 + PAD)
+  if is_bytes(fld) == 0
+    want = match fld.phys
+      Pt.Bool => 1
+      Pt.Int32 | Pt.Float => 4
+      _ => 8
+    end
+    if n != want; return OVF; end
+    v = if n == 1 then ptr_read_u8(p, 0) elif n == 4 then ptr_read_i32(p, 0) else ptr_read_i64(p, 0) end
+  elif fld.phys == Pt.Fixed && n != fld.width
+    return OVF
+  end
+  ptr_write_i64(cell, 0, v)
+  pool: Pool = c.pool
+  r = reader_of(pool.workers[0])
+  convert(r, fld, cell, 1, s.tys[f] & 255, r.w.keep)
+  bad = r.wide || r.fault
+  r.wide = 0
+  r.fault = 0
+  r.lossy = 0
+  if bad then OVF else ptr_read_i64(cell, 0) end
+
+# One cell as a float.
+io cell_float (c: Ctx, v, ty, scale) -> i64
+  if ty == Ty.Float; return v; end
+  d = buf_alloc(16)
+  ptr_write_i64(d, 0, v)
+  k_to_f(c.p10, d, d, 1, scale)
+  ptr_read_i64(d, 0)
+
+# Compare two cells of types that the language lets you compare: -1, 0 or 1.
+io cell_cmp (c: Ctx, x, tx, sx, y, ty, sy) -> i64
+  if is_view(tx); return sv_cmp(x, y); end
+  if tx == Ty.Float || ty == Ty.Float
+    x = f_key(cell_float(c, x, tx, sx))
+    y = f_key(cell_float(c, y, ty, sy))
+  else
+    d = buf_alloc(16)
+    ptr_write_i64(d, 0, x)
+    ptr_write_i64(d, 8, y)
+    s = max(sx, sy)
+    if tx == Ty.Date && ty != Ty.Date; k_date_time(d, d, 1, s, 1); else k_up(d, d, 1, s - sx, 1); end
+    if ty == Ty.Date && tx != Ty.Date; k_date_time(d + 8, d + 8, 1, s, 1); else k_up(d + 8, d + 8, 1, s - sy, 1); end
+    x = ptr_read_i64(d, 0)
+    y = ptr_read_i64(d, 8)
+  end
+  if x < y then -1 else x > y end
+
+io may_match (c: Ctx, s: Src, g, e: Expr) -> i64
+  if e.kind != Ex.Op; return 1; end
+  op = e.op
+  a = e.args[0]
+  if op == Op.And; return may_match(c, s, g, a) && may_match(c, s, g, e.args[1]); end
+  if op == Op.Or; return may_match(c, s, g, a) || may_match(c, s, g, e.args[1]); end
+  if op == Op.IsNull && a.kind == Ex.Col; return pq_chunk_of(s, g, src_field(s, a.name)).nulls != 0; end
+  if op == Op.Not && a.kind == Ex.Op && a.op == Op.IsNull && a.args[0].kind == Ex.Col
+    return pq_chunk_of(s, g, src_field(s, a.args[0].name)).nulls != rows_of(s, g)
+  end
+  if op == Op.Within || op == Op.GeoContains || op == Op.Meets || op == Op.Near; return may_meet(c, s, g, e); end
+  if op < Op.Eq || op > Op.Ge || op == Op.Ne; return 1; end
+  b = e.args[1]
+  if a.kind == Ex.Lit
+    t = a
+    a = b
+    b = t
+    if op == Op.Lt; op = Op.Gt
+    elif op == Op.Le; op = Op.Ge
+    elif op == Op.Gt; op = Op.Lt
+    elif op == Op.Ge; op = Op.Le
+    end
+  end
+  if a.kind != Ex.Col || b.kind != Ex.Lit || b.val == NUL; return 1; end
+  f = src_field(s, a.name)
+  if pq_chunk_of(s, g, f).nulls == rows_of(s, g); return 0; end
+  # Next to a float a number counts as the nearest float, with all its digits.
+  y = b.val
+  ty = b.ty
+  if a.ty == Ty.Float && ty != Ty.Float
+    y = b.fval
+    ty = Ty.Float
+  end
+  # Bounds leave out NaN, which counts as greater than everything.
+  if a.ty == Ty.Float && (op >= Op.Gt || y == F_NAN); return 1; end
+  if op != Op.Gt && op != Op.Ge
+    v = pq_bound(c, s, g, f, 0)
+    if v != OVF
+      k = cell_cmp(c, v, a.ty, a.scale, y, ty, b.scale)
+      if k > 0 || k == 0 && op == Op.Lt; return 0; end
+    end
+  end
+  if op != Op.Lt && op != Op.Le
+    v = pq_bound(c, s, g, f, 1)
+    if v != OVF
+      k = cell_cmp(c, v, a.ty, a.scale, y, ty, b.scale)
+      if k < 0 || k == 0 && op == Op.Gt; return 0; end
+    end
+  end
+  1
+
+# ---- geometry -------------------------------------------------------------
+
+# Bounds of the geometries that `e` stands for in group g: x0, y0, x1, y1 at d.
+# Returns 0 when they are not known.
+io group_box (c: Ctx, s: Src, g, e: Expr, d) -> i64
+  if e.kind == Ex.Lit
+    if e.ty != Ty.Geom || e.val == NUL; return 0; end
+    pool: Pool = c.pool
+    w = pool.workers[0]
+    # A collection may mix dimensions; its box is that of all its members.
+    p = sv_ptr(e.val)
+    if geo_type(p) == Gt.Collection; return 0; end
+    sh = shape_read(w.geo.sa, p)
+    if sh.n == 0; return 0; end
+    ptr_write_i64(d, 0, sh.x0)
+    ptr_write_i64(d, 8, sh.y0)
+    ptr_write_i64(d, 16, sh.x1)
+    ptr_write_i64(d, 24, sh.y1)
+    return 1
+  end
+  if e.kind == Ex.Op && e.op == Op.Point
+    for i in 0..2
+      a = e.args[i]
+      if a.kind == Ex.Lit
+        if a.ty == Ty.Nil; return 0; end
+        ptr_write_i64(d, i << 3, a.fval)
+        ptr_write_i64(d, (i + 2) << 3, a.fval)
+        continue
+      end
+      if a.kind != Ex.Col; return 0; end
+      f = src_field(s, a.name)
+      lo = pq_bound(c, s, g, f, 0)
+      hi = pq_bound(c, s, g, f, 1)
+      if lo == OVF || hi == OVF; return 0; end
+      ptr_write_i64(d, i << 3, cell_float(c, lo, a.ty, a.scale))
+      ptr_write_i64(d, (i + 2) << 3, cell_float(c, hi, a.ty, a.scale))
+    end
+    return 1
+  end
+  if e.kind != Ex.Col || e.ty != Ty.Geom; return 0; end
+  f = src_field(s, e.name)
+  cover = pq_of(s).cover[f]
+  if cover != 0
+    for i in 0..4
+      v = pq_bound(c, s, g, ptr_read_i64(cover, i << 3), i > 1)
+      if v == OVF; return 0; end
+      # Bounds kept in single precision may have been rounded inwards.
+      m = fmul(v & F_ABS, 0x3E90000000000000)
+      ptr_write_i64(d, i << 3, if i < 2 then fsub(v, m) else fadd(v, m) end)
+    end
+    return 1
+  end
+  box = pq_chunk_of(s, g, f).box
+  if box == 0; return 0; end
+  ptr_write_i64(d, 0, ptr_read_i64(box, 0))
+  ptr_write_i64(d, 8, ptr_read_i64(box, 16))
+  ptr_write_i64(d, 16, ptr_read_i64(box, 8))
+  ptr_write_i64(d, 24, ptr_read_i64(box, 24))
+  1
+
+io may_meet (c: Ctx, s: Src, g, e: Expr) -> i64
+  a = buf_alloc(32)
+  b = buf_alloc(32)
+  if group_box(c, s, g, e.args[0], a) == 0 || group_box(c, s, g, e.args[1], b) == 0; return 1; end
+  # The other way round is how a box says it runs across the date line.
+  if fle(ptr_read_i64(a, 0), ptr_read_i64(a, 16)) == 0 || fle(ptr_read_i64(b, 0), ptr_read_i64(b, 16)) == 0; return 1; end
+  dy = 0
+  if e.op == Op.Near
+    m = e.args[2]
+    if m.kind != Ex.Lit || m.ty == Ty.Nil; return 1; end
+    # Only latitudes: they do not shrink or wrap around.
+    dy = fmul(fdiv(m.fval, fmul(EARTH, F_RAD)), 0x3FF0000010000000)
+  end
+  if flt(fadd(ptr_read_i64(a, 24), dy), ptr_read_i64(b, 8)) || flt(fadd(ptr_read_i64(b, 24), dy), ptr_read_i64(a, 8)); return 0; end
+  if e.op == Op.Near; return 1; end
+  (flt(ptr_read_i64(a, 16), ptr_read_i64(b, 0)) || flt(ptr_read_i64(b, 16), ptr_read_i64(a, 0))) == 0

@@ -1,0 +1,240 @@
+# format/text_write: frames as CSV, JSON lines, and tables for people.
+
+use ../base/cell
+use ../base/flt
+use ../base/mem
+use ../base/view
+use ../geo/wkb
+use ../core/frame
+use ../core/text
+use ./out
+
+io cell_put (o: Out, b: bytes, k: Col, i)
+  v = ptr_read_i64(k.data, i << 3)
+  if v != NUL; val_put(b, v, k.ty, k.scale, o.p10, o.num); end
+  0
+
+# ---- CSV ------------------------------------------------------------------
+
+io csv_quote (b: bytes, p, n, force)
+  need = force
+  for i in 0..n
+    c = ptr_read_u8(p, i)
+    if c == ',' || c == '"' || c == '\n' || c == '\r'; need = 1; end
+  end
+  if need == 0
+    bytes_push(b, p, n)
+    return 0
+  end
+  bytes_push_u8(b, '"')
+  for i in 0..n
+    c = ptr_read_u8(p, i)
+    if c == '"'; bytes_push_u8(b, '"'); end
+    bytes_push_u8(b, c)
+  end
+  bytes_push_u8(b, '"')
+  0
+
+io write_csv (fr: Frame, o: Out)
+  b = o.b
+  cols = fr.cols
+  for c in 0..cols.len
+    if c > 0; bytes_push_u8(b, ','); end
+    csv_quote(b, bytes_ptr(cols[c].name), cols[c].name.len, 0)
+  end
+  bytes_push_u8(b, '\n')
+  for i in 0..fr.n
+    for c in 0..cols.len
+      if c > 0; bytes_push_u8(b, ','); end
+      k = cols[c]
+      v = ptr_read_i64(k.data, i << 3)
+      if k.ty == Ty.Str && v != NUL
+        # Quote "" so it reads back as text, not as a missing value.
+        csv_quote(b, sv_ptr(v), sv_len(v), sv_len(v) == 0)
+      elif v == NUL && cols.len == 1
+        # A bare empty line would be skipped as blank.
+        bytes_push(b, "\"\"")
+      elif k.ty == Ty.Geom && v != NUL
+        push_z(b, "\"")
+        cell_put(o, b, k, i)
+        push_z(b, "\"")
+      else
+        cell_put(o, b, k, i)
+      end
+    end
+    bytes_push_u8(b, '\n')
+    if b.len > 65536; out_flush(o); end
+  end
+  out_flush(o)
+
+# ---- JSON lines -----------------------------------------------------------
+
+io json_str (b: bytes, p, n)
+  bytes_push_u8(b, '"')
+  for i in 0..n
+    c = ptr_read_u8(p, i)
+    if c == '"' || c == '\\'
+      bytes_push_u8(b, '\\')
+      bytes_push_u8(b, c)
+    elif c == '\n'
+      bytes_push(b, "\\n")
+    elif c == '\t'
+      bytes_push(b, "\\t")
+    elif c < 32
+      bytes_push(b, "\\u00")
+      bytes_push_u8(b, '0' + (c >> 4))
+      d = c & 15
+      bytes_push_u8(b, if d < 10 then '0' + d else 'a' + d - 10 end)
+    else
+      bytes_push_u8(b, c)
+    end
+  end
+  bytes_push_u8(b, '"')
+  0
+
+io json_cell (o: Out, b: bytes, k: Col, i)
+  v = ptr_read_i64(k.data, i << 3)
+  if v == NUL
+    bytes_push(b, "null")
+  elif k.ty == Ty.Str
+    json_str(b, sv_ptr(v), sv_len(v))
+  elif k.ty == Ty.Geom
+    geojson_put(b, o.p10, sv_ptr(v), o.num)
+  elif k.ty == Ty.Float && (v & F_ABS) >= F_INF
+    # JSON has no way to write these.
+    bytes_push(b, "null")
+  elif k.ty >= Ty.Date
+    bytes_push_u8(b, '"')
+    cell_put(o, b, k, i)
+    bytes_push_u8(b, '"')
+  else
+    cell_put(o, b, k, i)
+  end
+  0
+
+io write_json (fr: Frame, o: Out)
+  b = o.b
+  cols = fr.cols
+  for i in 0..fr.n
+    bytes_push_u8(b, '{')
+    for c in 0..cols.len
+      if c > 0; bytes_push_u8(b, ','); end
+      k = cols[c]
+      json_str(b, bytes_ptr(k.name), k.name.len)
+      bytes_push_u8(b, ':')
+      json_cell(o, b, k, i)
+    end
+    bytes_push(b, "}\n")
+    if b.len > 65536; out_flush(o); end
+  end
+  out_flush(o)
+
+# ---- table ----------------------------------------------------------------
+
+# Do values of this type line up on the right in a table?
+io is_right (k: Col) -> i64
+  k.ty == Ty.Int || k.ty == Ty.Dec || k.ty == Ty.Float
+
+# Display width: code points, which is right for everything but wide CJK.
+io text_width (p, n) -> i64
+  w = 0
+  for i in 0..n; w += (ptr_read_u8(p, i) & 0xC0) != 0x80; end
+  w
+
+io put_pad (b: bytes, n)
+  for i in 0..n; bytes_push_u8(b, ' '); end
+  0
+
+const MAX_CELL = 40
+
+# One cell as shown: control characters blanked, long text cut with an ellipsis.
+io table_cell (o: Out, t: bytes, k: Col, i)
+  bytes_clear(t)
+  if ptr_read_i64(k.data, i << 3) == NUL
+    bytes_push(t, "null")
+    return 0
+  end
+  cell_put(o, t, k, i)
+  if is_view(k.ty) == 0; return 0; end
+  for j in 0..t.len
+    if t[j] < 32; t[j] = ' '; end
+  end
+  if text_width(bytes_ptr(t), t.len) <= MAX_CELL; return 0; end
+  at = 0
+  w = 0
+  while w < MAX_CELL
+    w += (t[at] & 0xC0) != 0x80
+    at += 1
+  end
+  s = str_dup(bytes_ptr(t), at - 1)
+  bytes_clear(t)
+  bytes_push(t, s)
+  bytes_push(t, "…")
+  0
+
+io put_cell (b: bytes, p, n, w, right)
+  k = w - text_width(p, n)
+  if right; put_pad(b, k); end
+  bytes_push(b, p, n)
+  if right == 0; put_pad(b, k); end
+  bytes_push(b, "  ")
+  0
+
+io write_table (fr: Frame, o: Out, limit)
+  b = o.b
+  cols = fr.cols
+  # Long results show both ends.
+  head = fr.n
+  tail = fr.n
+  if limit > 0 && fr.n > limit
+    head = limit - limit / 4
+    tail = fr.n - limit / 4
+  end
+  wid = vec_new(cols.len + 1)
+  t = bytes_new(64)
+  for c in 0..cols.len
+    k = cols[c]
+    w = text_width(bytes_ptr(k.name), k.name.len)
+    w = max(w, ty_name(k.ty, k.scale).len)
+    i = 0
+    while i < fr.n
+      if i == head; i = tail; end
+      if i >= fr.n; break; end
+      table_cell(o, t, k, i)
+      w = max(w, text_width(bytes_ptr(t), t.len))
+      i += 1
+    end
+    vec_push(wid, w)
+  end
+  for row in 0..3
+    for c in 0..cols.len
+      k = cols[c]
+      right = is_right(k)
+      if row == 2
+        for j in 0..wid[c]; bytes_push(b, "─"); end
+        bytes_push(b, "  ")
+      else
+        s = if row == 0 then k.name else ty_name(k.ty, k.scale) end
+        put_cell(b, bytes_ptr(s), s.len, wid[c], right)
+      end
+    end
+    bytes_push_u8(b, '\n')
+  end
+  i = 0
+  while i < fr.n
+    if i == head
+      bytes_push(b, fmt "… {tail - head} more rows …\n")
+      i = tail
+    end
+    if i >= fr.n; break; end
+    for c in 0..cols.len
+      k = cols[c]
+      table_cell(o, t, k, i)
+      put_cell(b, bytes_ptr(t), t.len, wid[c], is_right(k))
+    end
+    bytes_push_u8(b, '\n')
+    if b.len > 65536; out_flush(o); end
+    i += 1
+  end
+  bytes_push(b, fmt "[{fr.n} rows x {cols.len} columns]\n")
+  out_flush(o)

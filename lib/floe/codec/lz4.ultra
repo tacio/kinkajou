@@ -1,0 +1,97 @@
+# codec/lz4: LZ4 blocks, frames, and the way Hadoop wraps them.
+
+use ../base/mem
+use ./scratch
+
+# Decode one block to o, with everything from d on as history. Returns the end of
+# the output or -1.
+io lz4_dec (p, n, d, o, oe) -> i64
+  e = p + n
+  while p < e
+    t = ptr_read_u8(p, 0)
+    p += 1
+    m = t >> 4
+    if m == 15
+      while p < e
+        c = ptr_read_u8(p, 0)
+        p += 1
+        m += c
+        if c != 255; break; end
+      end
+    end
+    if m > e - p || m > oe - o; return -1; end
+    if m <= 16
+      ptr_write_i64(o, 0, ptr_read_i64(p, 0))
+      ptr_write_i64(o, 8, ptr_read_i64(p, 8))
+    else
+      mem_copy(o, p, m)
+    end
+    p += m
+    o += m
+    # The last sequence is literals only.
+    if p == e; return o; end
+    off = ptr_read_i32(p, 0) & 0xFFFF
+    p += 2
+    m = (t & 15) + 4
+    if m == 19
+      while p < e
+        c = ptr_read_u8(p, 0)
+        p += 1
+        m += c
+        if c != 255; break; end
+      end
+    end
+    if p > e || off == 0 || off > o - d || m > oe - o; return -1; end
+    if off >= 8
+      i = 0
+      while i < m
+        ptr_write_i64(o, i, ptr_read_i64(o, i - off))
+        i += 8
+      end
+    else
+      copy_back(o, off, m)
+    end
+    o += m
+  end
+  if n == 0 then o else -1 end
+
+io lz4_frame_dec (p, n, d, cap) -> i64
+  e = p + n
+  if n < 7 || (ptr_read_i32(p, 0) & 0xFFFFFFFF) != 0x184D2204; return -1; end
+  f = ptr_read_u8(p, 4)
+  if (f >> 6) != 1; return -1; end
+  p += 7 + 8 * ((f >> 3) & 1) + 4 * (f & 1)
+  o = d
+  while p + 4 <= e
+    k = ptr_read_i32(p, 0) & 0xFFFFFFFF
+    p += 4
+    if k == 0; return o - d; end
+    m = k & 0x7FFFFFFF
+    if m > e - p; return -1; end
+    if k >> 31
+      if m > d + cap - o; return -1; end
+      mem_copy(o, p, m)
+      o += m
+    else
+      o = lz4_dec(p, m, d, o, d + cap)
+      if o < 0; return -1; end
+    end
+    p += m + 4 * ((f >> 4) & 1)
+  end
+  -1
+
+# What Parquet used to call LZ4: blocks preceded by their sizes, output first, as
+# big-endian numbers. Some writers left those out.
+io lz4_hadoop_dec (p, n, d, cap) -> i64
+  e = p + n
+  o = d
+  while e - p >= 8
+    u = ushr(bswap(ptr_read_i64(p, 0)), 32)
+    m = bswap(ptr_read_i64(p, 0)) & 0xFFFFFFFF
+    p += 8
+    if m > e - p || u > d + cap - o; return -1; end
+    if lz4_dec(p, m, o, o, o + u) != o + u; return -1; end
+    p += m
+    o += u
+  end
+  if p == e then o - d else -1 end

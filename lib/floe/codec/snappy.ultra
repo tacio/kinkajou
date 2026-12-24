@@ -1,0 +1,145 @@
+# codec/snappy: Snappy, both ways.
+
+use ./scratch
+
+io snappy_dec (p, n, d, cap) -> i64
+  e = p + n
+  len = 0
+  sh = 0
+  while 1
+    if p >= e || sh > 35; return -1; end
+    c = ptr_read_u8(p, 0)
+    p += 1
+    len |= (c & 127) << sh
+    if c < 128; break; end
+    sh += 7
+  end
+  if len > cap; return -1; end
+  o = d
+  oe = d + len
+  while p < e
+    t = ptr_read_u8(p, 0)
+    p += 1
+    k = t & 3
+    if k == 0
+      m = (t >> 2) + 1
+      if m > 60
+        k = m - 60
+        m = (ptr_read_i64(p, 0) & ((1 << (k << 3)) - 1)) + 1
+        p += k
+      end
+      if m > e - p || m > oe - o; return -1; end
+      if m <= 16
+        ptr_write_i64(o, 0, ptr_read_i64(p, 0))
+        ptr_write_i64(o, 8, ptr_read_i64(p, 8))
+      else
+        mem_copy(o, p, m)
+      end
+      p += m
+      o += m
+      continue
+    end
+    if k == 1
+      m = ((t >> 2) & 7) + 4
+      off = ((t >> 5) << 8) | ptr_read_u8(p, 0)
+      p += 1
+    elif k == 2
+      m = (t >> 2) + 1
+      off = ptr_read_i32(p, 0) & 0xFFFF
+      p += 2
+    else
+      m = (t >> 2) + 1
+      off = ptr_read_i32(p, 0) & 0xFFFFFFFF
+      p += 4
+    end
+    if p > e || off == 0 || off > o - d || m > oe - o; return -1; end
+    if off >= 8
+      i = 0
+      while i < m
+        ptr_write_i64(o, i, ptr_read_i64(o, i - off))
+        i += 8
+      end
+    else
+      copy_back(o, off, m)
+    end
+    o += m
+  end
+  if o == oe then len else -1 end
+
+# ---- compression ----------------------------------------------------------
+
+const SNAP_BITS = 14
+
+# Room that compressing n bytes may take.
+io snappy_bound (n) -> i64
+  32 + n + n / 6
+
+io snappy_lit (o, p, m) -> i64
+  k = m - 1
+  if k < 60
+    ptr_write_u8(o, 0, k << 2)
+    o += 1
+  else
+    b = if k < 256 then 1 elif k < 65536 then 2 elif k < 16777216 then 3 else 4 end
+    ptr_write_u8(o, 0, (59 + b) << 2)
+    for i in 0..b; ptr_write_u8(o, 1 + i, (k >> (i << 3)) & 255); end
+    o += 1 + b
+  end
+  mem_copy(o, p, m)
+  o + m
+
+# Greedy matching of four-byte groups through a hash table, as in the original.
+io snappy_enc (z: Codec, p, n, d) -> i64
+  if z.hash == 0; z.hash = buf_alloc(8 << SNAP_BITS); end
+  tab = z.hash
+  mem_set(tab, 0, 8 << SNAP_BITS)
+  o = d
+  v = n
+  while v >= 128
+    ptr_write_u8(o, 0, (v & 127) | 128)
+    o += 1
+    v = v >> 7
+  end
+  ptr_write_u8(o, 0, v)
+  o += 1
+  lit = 0
+  i = 1
+  skip = 32
+  while i + 12 < n
+    v = ptr_read_i32(p, i) & 0xFFFFFFFF
+    h = ((v * 0x1E35A7BD) & 0xFFFFFFFF) >> (32 - SNAP_BITS)
+    c = ptr_read_i64(tab, h << 3)
+    ptr_write_i64(tab, h << 3, i)
+    if i - c > 65535 || (ptr_read_i32(p, c) & 0xFFFFFFFF) != v
+      # Look less and less closely at data that does not compress.
+      i += skip >> 5
+      skip += 1
+      continue
+    end
+    skip = 32
+    if i > lit; o = snappy_lit(o, p + lit, i - lit); end
+    off = i - c
+    m = 4
+    while i + m + 8 <= n
+      x = ptr_read_i64(p, i + m) ^ ptr_read_i64(p, c + m)
+      if x != 0
+        m += ctz(x) >> 3
+        break
+      end
+      m += 8
+    end
+    i += m
+    lit = i
+    while m > 0
+      k = if m > 64 then (if m < 68 then 60 else 64 end) else m end
+      ptr_write_i32(o, 0, ((k - 1) << 2) | 2 | (off << 8))
+      o += 3
+      m -= k
+    end
+    if i + 12 < n
+      v = ptr_read_i32(p, i - 1) & 0xFFFFFFFF
+      ptr_write_i64(tab, (((v * 0x1E35A7BD) & 0xFFFFFFFF) >> (32 - SNAP_BITS)) << 3, i - 1)
+    end
+  end
+  if n > lit; o = snappy_lit(o, p + lit, n - lit); end
+  o - d

@@ -1,0 +1,163 @@
+# engine/topk: the sink of `sort | head k`.
+
+use ../base/cell
+use ../base/view
+use ../core/ctx
+use ../core/frame
+use ../core/pool
+use ../query/ast
+use ./program
+use ./sort
+
+# What to keep: k rows of the columns in `cols`, sorted like `items` say, and in the
+# end only the columns in `out`. Of `by`, the keys are positions in `cols`; `kreg` is
+# the register of the first one.
+struct TopSpec
+  k: i64
+  by: SortSpec
+  kreg: i64
+  cols: Vec<Slot>
+  items: Vec<Item>
+  out: Vec<Col>
+end
+
+# Each worker buffers rows and, when full, sorts and keeps the best k. Once it
+# has k rows, anything worse than the k-th is dropped on its first key alone.
+struct Top
+  n: i64
+  cap: i64
+  cols: vec
+  alt: vec
+  pairs: i64
+  tmp: i64
+  full: i64
+  worst: i64
+end
+
+io top_open (w: Worker, st: Stage)
+  g: TopSpec = st.sink
+  t = alloc Top
+  t.cap = g.k * 2 + 1024
+  nc = g.cols.len + 1
+  t.cols = vec_new(nc)
+  t.alt = vec_new(nc)
+  for i in 0..nc
+    vec_push(t.cols, buf_alloc(t.cap * 8))
+    vec_push(t.alt, buf_alloc(t.cap * 8))
+  end
+  t.pairs = buf_alloc(t.cap * 16)
+  t.tmp = buf_alloc(t.cap * 16)
+  w.sink = t
+  0
+
+# A private view of the shared spec, keyed by this worker's own columns.
+io top_prune (g: TopSpec, t: Top)
+  sp = alloc SortSpec
+  sp.nk = g.by.nk
+  sp.tys = g.by.tys
+  sp.desc = g.by.desc
+  sp.tie = g.by.tie
+  sp.keys = vec_new(sp.nk)
+  for i in 0..sp.nk; vec_push(sp.keys, t.cols[g.by.keys[i]]); end
+  p = sp.keys[0]
+  for i in 0..t.n
+    ptr_write_i64(t.pairs, i << 4, sort_prefix(ptr_read_i64(p, i << 3), sp.tys[0], sp.desc[0]))
+    ptr_write_i64(t.pairs, (i << 4) + 8, i)
+  end
+  sort_run(sp, t.pairs, t.tmp, t.n)
+  m = min(t.n, g.k)
+  for c in 0..t.cols.len
+    s = t.cols[c]
+    d = t.alt[c]
+    for i in 0..m; ptr_write_i64(d, i << 3, ptr_read_i64(s, ptr_read_i64(t.pairs, (i << 4) + 8) << 3)); end
+  end
+  x = t.cols
+  t.cols = t.alt
+  t.alt = x
+  t.n = m
+  if m == g.k
+    t.full = 1
+    t.worst = ptr_read_i64(t.pairs, (m - 1) << 4)
+  end
+  0
+
+io top_take (w: Worker, st: Stage, n)
+  t: Top = w.sink
+  g: TopSpec = st.sink
+  ty = g.by.tys[0]
+  desc = g.by.desc[0]
+  key = w.regs[g.kreg]
+  base = (w.morsel << 32) + w.seq
+  nc = g.cols.len
+  for i in 0..n
+    if t.full
+      if sort_prefix(ptr_read_i64(key, i << 3), ty, desc) > t.worst; continue; end
+    end
+    if t.n == t.cap; top_prune(g, t); end
+    for c in 0..nc
+      s = g.cols[c]
+      v = ptr_read_i64(w.regs[s.reg], i << 3)
+      if s.vol && is_view(s.ty); v = sv_dup(w.keep, v); end
+      ptr_write_i64(t.cols[c], t.n << 3, v)
+    end
+    ptr_write_i64(t.cols[nc], t.n << 3, base + i)
+    t.n = t.n + 1
+  end
+  w.seq = w.seq + n
+  0
+
+# Merge the workers' candidates. The arrival order is the last sort key, which
+# makes ties come out exactly as a stable full sort would leave them.
+io top_finish (c: Ctx, p: Pool, st: Stage) -> Frame
+  g: TopSpec = st.sink
+  fr = alloc Frame
+  fr.cols = vec_new(8)
+  ts: Vec<Top> = vec_new(p.nw)
+  for i in 0..p.nw
+    t: Top = p.workers[i].sink
+    if t != 0
+      vec_push(ts, t)
+      fr.n = fr.n + t.n
+    end
+  end
+  for m in 0..g.cols.len + 1
+    k = if m < g.cols.len then col_new(g.cols[m].name, g.cols[m].ty, g.cols[m].scale) else col_new(fmt "#ord", Ty.Int, 0) end
+    k.data = buf_alloc(fr.n * 8 + 8)
+    at = 0
+    for i in 0..ts.len
+      mem_copy(k.data + (at << 3), ts[i].cols[m], ts[i].n << 3)
+      at += ts[i].n
+    end
+    vec_push(fr.cols, k)
+  end
+  by: Vec<Item> = vec_new(g.items.len + 1)
+  for i in 0..g.items.len; vec_push(by, g.items[i]); end
+  vec_push(by, item_new(fmt "#ord", 0))
+  sp = sort_spec(fr.cols, by)
+  frame_gather(p, fr, g.out, sort_pairs(p, sp, sort_keys(sp, fr.n), fr.n), min(fr.n, g.k))
+
+# Compile the sink for `sort nd.items | head k`.
+io top_add (st: Stage, nd: Node, k)
+  g = alloc TopSpec
+  g.k = k
+  g.cols = st.env
+  g.items = nd.items
+  g.out = nd.out
+  by = alloc SortSpec
+  by.nk = nd.items.len
+  by.keys = vec_new(4)
+  by.tys = vec_new(4)
+  by.desc = vec_new(4)
+  for i in 0..nd.items.len
+    for c in 0..st.env.len
+      if str_eq(st.env[c].name, nd.items[i].name)
+        if i == 0; g.kreg = st.env[c].reg; end
+        vec_push(by.keys, c)
+        vec_push(by.tys, st.env[c].ty)
+      end
+    end
+    vec_push(by.desc, nd.items[i].desc)
+  end
+  by.tie = by.nk > 1 || is_view(by.tys[0])
+  g.by = by
+  stage_sink(st, g, fn_ref(top_open), fn_ref(top_take), fn_ref(top_finish))

@@ -1,0 +1,449 @@
+# format/parquet_page: the pages of a column chunk, and their encodings.
+
+use ../base/mem
+use ../base/view
+use ../codec/codec
+use ../codec/scratch
+use ../core/source
+use ../engine/kernels
+use ./columnar
+use ./convert
+use ./parquet_meta
+use ./thrift
+
+# ---- pages ----------------------------------------------------------------
+
+struct Page
+  # values, nulls included
+  n: i64
+  v2: i64
+  # the bytes, and how many they are packed and unpacked
+  p: i64
+  clen: i64
+  ulen: i64
+  enc: i64
+  # v2: the length of the definition levels, which are never packed
+  deflen: i64
+  packed: i64
+end
+
+io pq_codec (k) -> i64
+  match k
+    0 => return Cz.None
+    1 => return Cz.Snappy
+    2 => return Cz.Gzip
+    5 => return Cz.Hadoop
+    6 => return Cz.Zstd
+    7 => return Cz.Lz4
+    _ => return -1
+  end
+  -1
+
+io chunk_corrupt (r: Reader, ch: Chunk)
+  col_fault(r, ch.f, Fault.Corrupt)
+
+# Fetch a chunk, list its pages and decode the dictionary.
+io pq_fetch (r: Reader, ch: Chunk)
+  s = ch.src
+  k = pq_chunk_of(s, ch.group, ch.f)
+  codec = pq_codec(k.codec)
+  if codec < 0; return col_fault(r, ch.f, Fault.Codec); end
+  if k.size < 0 || k.off < 4 || k.off + k.size > s.size; return chunk_corrupt(r, ch); end
+  if k.size + PAD > ch.cap
+    ch.cap = k.size + k.size / 4 + PAD
+    ch.buf = buf_alloc(ch.cap)
+  end
+  if src_pread(s, ch.buf, k.size, k.off) == 0; return col_fault(r, ch.f, Fault.Read); end
+  t = th_new(ch.buf, k.size)
+  row = 0
+  while row < ch.n
+    if t.p >= t.e; return chunk_corrupt(r, ch); end
+    ty = -1
+    pg = alloc Page
+    nd = 0
+    replen = 0
+    pg.packed = 1
+    id = 0
+    while 1
+      id = th_field(t, id)
+      if id == 0; break; end
+      if id == 1; ty = th_int(t)
+      elif id == 2; pg.ulen = th_int(t)
+      elif id == 3; pg.clen = th_int(t)
+      elif id == 5 || id == 7 || id == 8
+        j = 0
+        while 1
+          j = th_field(t, j)
+          if j == 0; break; end
+          if j == 1; pg.n = th_int(t)
+          elif j == 2 && id != 8 || j == 4 && id == 8; pg.enc = th_int(t)
+          elif j == 3 && id == 5
+            if th_int(t) != 3 && ch.fld.maxdef > 0; return col_fault(r, ch.f, Fault.Encoding); end
+          elif j == 5 && id == 8; pg.deflen = th_int(t)
+          elif j == 6 && id == 8; replen = th_int(t)
+          elif j == 7 && id == 8; pg.packed = t.ty == Tt.True
+          else th_skip(t, t.ty, 0)
+          end
+        end
+      else th_skip(t, t.ty, 0)
+      end
+    end
+    if t.bad || pg.clen < 0 || pg.ulen < 0 || pg.clen > t.e - t.p || pg.n < 0 || pg.ulen > max_unpacked(pg.clen); return chunk_corrupt(r, ch); end
+    pg.p = t.p
+    t.p = t.p + pg.clen
+    if codec == Cz.None; pg.packed = 0; end
+    if ty == 2
+      if pq_dict(r, ch, pg, codec) == 0; return 0; end
+    elif ty == 0 || ty == 3
+      pg.v2 = ty == 3
+      if pg.n > ch.n - row || replen < 0 || pg.deflen < 0 || replen + pg.deflen > pg.clen; return chunk_corrupt(r, ch); end
+      # Without lists there are no repetition levels to speak of.
+      pg.p = pg.p + replen
+      pg.clen = pg.clen - replen
+      pg.ulen = pg.ulen - replen
+      if pg.n > 0; part_add(ch, row, pg.n, pg); end
+      row += pg.n
+    end
+  end
+  0
+
+# Decompress n bytes at p, of which `u` should come out; 0 if they do not. What
+# text will point to is kept for the length of the wave.
+io unpack (r: Reader, ch: Chunk, codec, p, n, u, keep) -> i64
+  if keep
+    d = arena_alloc(r.wave, u + PAD)
+  else
+    if u + PAD > r.page_cap
+      r.page_cap = u + u / 4 + PAD
+      r.page = buf_alloc(r.page_cap)
+    end
+    d = r.page
+  end
+  if decode(r.codec, codec, p, n, d, u) != u
+    chunk_corrupt(r, ch)
+    return 0
+  end
+  d
+
+io pq_dict (r: Reader, ch: Chunk, pg: Page, codec) -> i64
+  f = ch.fld
+  p = pg.p
+  n = pg.clen
+  if pg.packed
+    p = unpack(r, ch, codec, p, n, pg.ulen, 1)
+    if p == 0; return 0; end
+    n = pg.ulen
+  end
+  if pg.n > ch.dcap
+    ch.dcap = pg.n + pg.n / 4
+    ch.dict = buf_alloc(ch.dcap * 8 + PAD)
+  end
+  if plain(r, f, p, p + n, pg.n, ch.dict) == 0
+    chunk_corrupt(r, ch)
+    return 0
+  end
+  convert(r, f, ch.dict, pg.n, ch.ty, r.wave)
+  ch.ndict = pg.n
+  1
+
+# Decode one page.
+io pq_part (r: Reader, ch: Chunk, pt: Part)
+  pg: Page = pt.own
+  f = ch.fld
+  d = ch.out + (pt.first << 3)
+  p = pg.p
+  e = p + pg.clen
+  codec = pq_codec(pq_chunk_of(ch.src, ch.group, ch.f).codec)
+  lev = p
+  if pg.v2; p += pg.deflen; end
+  lev_e = p
+  if pg.packed
+    u = pg.ulen - (p - pg.p)
+    if u < 0; return chunk_corrupt(r, ch); end
+    # An empty v2 page may have nothing to decompress.
+    if u > 0
+      p = unpack(r, ch, codec, p, e - p, u, is_bytes(f))
+      if p == 0; return 0; end
+    end
+    e = p + u
+  end
+  n = pt.n
+  m = n
+  if f.maxdef > 0
+    if pg.v2 == 0
+      if e - p < 4; return chunk_corrupt(r, ch); end
+      lev = p + 4
+      lev_e = lev + rd_u32(p, 0)
+      if lev_e > e; return chunk_corrupt(r, ch); end
+      p = lev_e
+    end
+    if n * 8 > r.lev_cap
+      r.lev_cap = n * 10
+      r.lev = buf_alloc(r.lev_cap + PAD)
+    end
+    m = levels(lev, lev_e, n, f.maxdef, r.lev)
+    if m < 0; return chunk_corrupt(r, ch); end
+  end
+  if m > 0
+    ok = 1
+    match pg.enc
+      0 => ok = plain(r, f, p, e, m, d)
+      2 | 8 =>
+        if p >= e; return chunk_corrupt(r, ch); end
+        ok = dict_cells(p + 1, e, ptr_read_u8(p, 0), m, d, ch.dict, ch.ndict)
+      3 =>
+        if f.phys != Pt.Bool || e - p < 4; return chunk_corrupt(r, ch); end
+        ok = rle_ints(p + 4, e, 1, m, d)
+      5 => ok = delta_ints(p, e, m, d, f.width == 4) != 0
+      6 => ok = delta_lengths(r, p, e, m, d) != 0
+      7 => ok = delta_strings(r, p, e, m, d)
+      9 => ok = split_bytes(r, f, p, e, m, d)
+      _ => return col_fault(r, ch.f, Fault.Encoding)
+    end
+    if ok == 0; return chunk_corrupt(r, ch); end
+    if pg.enc != 2 && pg.enc != 8; convert(r, f, d, m, ch.ty, r.wave); end
+  end
+  if m < n
+    ch.nulls = 1
+    spread(d, r.lev, m, n)
+  end
+  0
+
+# ---- encodings ------------------------------------------------------------
+
+# Each decodes n values from p..e to d and returns 0 when the bytes do not add up.
+
+io plain (r: Reader, f: Field, p, e, n, d) -> i64
+  match f.phys
+    Pt.Bool =>
+      if (n + 7) >> 3 > e - p; return 0; end
+      for i in 0..n; ptr_write_i64(d, i << 3, (ptr_read_u8(p, i >> 3) >> (i & 7)) & 1); end
+    Pt.Int32 | Pt.Float =>
+      if n > (e - p) >> 2; return 0; end
+      for i in 0..n; ptr_write_i64(d, i << 3, ptr_read_i32(p, i << 2)); end
+    Pt.Int64 | Pt.Double =>
+      if n > (e - p) >> 3; return 0; end
+      mem_copy(d, p, n << 3)
+    Pt.Bytes =>
+      for i in 0..n
+        if e - p < 4; return 0; end
+        m = ptr_read_i32(p, 0) & 0xFFFFFFFF
+        p += 4
+        if m > e - p; return 0; end
+        ptr_write_i64(d, i << 3, if m < 0xFFFF then (p << 16) | m else sv_new(r.wave, p, m) end)
+        p += m
+      end
+    _ =>
+      m = f.width
+      if m <= 0 || n > (e - p) / m; return 0; end
+      for i in 0..n; ptr_write_i64(d, i << 3, sv_new(r.wave, p + i * m, m)); end
+  end
+  1
+
+# Runs of either one repeated value or groups of eight bit-packed ones. This and
+# the next two differ in what they do with a value.
+io dict_cells (p, e, bw, n, d, dict, nd) -> i64
+  if bw > 32; return 0; end
+  mask = (1 << bw) - 1
+  i = 0
+  while i < n
+    h = 0
+    sh = 0
+    while 1
+      if p >= e || sh > 35; return 0; end
+      c = ptr_read_u8(p, 0)
+      p += 1
+      h |= (c & 127) << sh
+      if c < 128; break; end
+      sh += 7
+    end
+    k = min(h >> 1, n - i)
+    if h & 1
+      k = min((h >> 1) << 3, n - i)
+      if (k * bw + 7) >> 3 > e - p; return 0; end
+      top = 0
+      at = 0
+      q = d + (i << 3)
+      for j in 0..k
+        v = ushr(ptr_read_i64(p, at >> 3), at & 7) & mask
+        at += bw
+        if v >= nd; return 0; end
+        ptr_write_i64(q, j << 3, ptr_read_i64(dict, v << 3))
+      end
+      p += (h >> 1) * bw
+    else
+      m = (bw + 7) >> 3
+      if m > e - p || k == 0; return 0; end
+      v = ptr_read_i64(p, 0) & ((1 << (m << 3)) - 1)
+      if v >= nd; return 0; end
+      p += m
+      k_fill(d + (i << 3), ptr_read_i64(dict, v << 3), k)
+    end
+    i += k
+  end
+  1
+
+io rle_ints (p, e, bw, n, d) -> i64
+  mask = (1 << bw) - 1
+  i = 0
+  while i < n
+    h = 0
+    sh = 0
+    while 1
+      if p >= e || sh > 35; return 0; end
+      c = ptr_read_u8(p, 0)
+      p += 1
+      h |= (c & 127) << sh
+      if c < 128; break; end
+      sh += 7
+    end
+    k = min(h >> 1, n - i)
+    if h & 1
+      k = min((h >> 1) << 3, n - i)
+      if (k * bw + 7) >> 3 > e - p; return 0; end
+      for j in 0..k
+        at = j * bw
+        ptr_write_i64(d, (i + j) << 3, ushr(ptr_read_i64(p, at >> 3), at & 7) & mask)
+      end
+      p += (h >> 1) * bw
+    else
+      m = (bw + 7) >> 3
+      if m > e - p || k == 0; return 0; end
+      k_fill(d + (i << 3), ptr_read_i64(p, 0) & ((1 << (m << 3)) - 1), k)
+      p += m
+    end
+    i += k
+  end
+  1
+
+# Definition levels: 1 in d where the value is there, 0 where it is null. Returns
+# how many are there, or -1. When none is missing d may be left alone.
+io levels (p, e, n, top, d) -> i64
+  bw = 64 - clz(top)
+  if p < e && (ptr_read_u8(p, 0) & 1) == 0
+    # The usual case of a single run.
+    q = p
+    h = 0
+    sh = 0
+    while q < e && sh < 35
+      c = ptr_read_u8(q, 0)
+      q += 1
+      h |= (c & 127) << sh
+      if c < 128; break; end
+      sh += 7
+    end
+    if h >> 1 >= n && q < e && ptr_read_u8(q, 0) == top; return n; end
+  end
+  if rle_ints(p, e, bw, n, d) == 0; return -1; end
+  m = 0
+  for i in 0..n
+    v = ptr_read_i64(d, i << 3) == top
+    m += v
+    ptr_write_i64(d, i << 3, v)
+  end
+  m
+
+# DELTA_BINARY_PACKED; returns the end of the data.
+io delta_ints (p, e, n, d, narrow) -> i64
+  t = th_new(p, e - p)
+  block = th_varint(t)
+  minis = th_varint(t)
+  total = th_varint(t)
+  v = th_int(t)
+  if t.bad || minis <= 0 || minis > 4096 || block <= 0 || block > 1 << 24 || total < n; return 0; end
+  per = block / minis
+  if per == 0 || (per & 7) != 0; return 0; end
+  i = 0
+  if total > 0
+    if i < n; ptr_write_i64(d, 0, v); end
+    i = 1
+  end
+  while i < total
+    low = th_int(t)
+    bws = t.p
+    t.p = t.p + minis
+    if t.bad || t.p > e; return 0; end
+    for m in 0..minis
+      if i >= total; break; end
+      bw = ptr_read_u8(bws, m)
+      size = (per * bw) >> 3
+      if bw > 64 || size > e - t.p; return 0; end
+      p = t.p
+      mask = if bw == 64 then -1 else (1 << bw) - 1 end
+      k = min(per, total - i)
+      for j in 0..k
+        at = j * bw
+        x = ushr(ptr_read_i64(p, at >> 3), at & 7)
+        # More than 57 bits may reach into a ninth byte.
+        if bw > 57 && (at & 7) != 0; x |= ptr_read_u8(p, (at >> 3) + 8) << (64 - (at & 7)); end
+        v += low + (x & mask)
+        if narrow; v = (v << 32) >> 32; end
+        if i + j < n; ptr_write_i64(d, (i + j) << 3, v); end
+      end
+      i += k
+      t.p = p + size
+    end
+  end
+  t.p
+
+# DELTA_LENGTH_BYTE_ARRAY: all lengths, then all bytes. Returns the end.
+io delta_lengths (r: Reader, p, e, n, d) -> i64
+  p = delta_ints(p, e, n, d, 1)
+  if p == 0; return 0; end
+  for i in 0..n
+    m = ptr_read_i64(d, i << 3)
+    if m < 0 || m > e - p; return 0; end
+    ptr_write_i64(d, i << 3, sv_new(r.wave, p, m))
+    p += m
+  end
+  p
+
+# DELTA_BYTE_ARRAY: each value as the length it shares with the one before it,
+# and the rest.
+io delta_strings (r: Reader, p, e, n, d) -> i64
+  if n << 3 > r.pre_cap
+    r.pre_cap = n * 10
+    r.pre = buf_alloc(r.pre_cap + PAD)
+  end
+  p = delta_ints(p, e, n, r.pre, 1)
+  if p == 0; return 0; end
+  if delta_lengths(r, p, e, n, d) == 0; return 0; end
+  last = 0
+  ln = 0
+  for i in 0..n
+    k = ptr_read_i64(r.pre, i << 3)
+    v = ptr_read_i64(d, i << 3)
+    if k < 0 || k > ln; return 0; end
+    m = sv_len(v)
+    if k > 0
+      q = arena_alloc(r.wave, k + m)
+      mem_copy(q, last, k)
+      mem_copy(q + k, sv_ptr(v), m)
+      v = sv_new(r.wave, q, k + m)
+      ptr_write_i64(d, i << 3, v)
+    end
+    last = sv_ptr(v)
+    ln = k + m
+  end
+  1
+
+# BYTE_STREAM_SPLIT: first bytes of all values, then all second bytes, and so on.
+io split_bytes (r: Reader, f: Field, p, e, n, d) -> i64
+  m = f.width
+  if m <= 0 || n * m > e - p; return 0; end
+  # The stream may hold more values than there are, so use its own length.
+  n0 = (e - p) / m
+  if is_bytes(f)
+    q = arena_alloc(r.wave, n * m)
+    for j in 0..m
+      for i in 0..n; ptr_write_u8(q, i * m + j, ptr_read_u8(p, j * n0 + i)); end
+    end
+    for i in 0..n; ptr_write_i64(d, i << 3, sv_new(r.wave, q + i * m, m)); end
+    return 1
+  end
+  for i in 0..n
+    v = 0
+    for j in 0..m; v |= ptr_read_u8(p, j * n0 + i) << (j << 3); end
+    ptr_write_i64(d, i << 3, if m == 4 then (v << 32) >> 32 else v end)
+  end
+  1

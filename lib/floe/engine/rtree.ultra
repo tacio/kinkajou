@@ -1,0 +1,105 @@
+# engine/rtree: a packed tree over boxes.
+
+use ../base/flt
+use ../core/pool
+use ./sort
+
+# A packed tree over boxes, sixteen to a node: sorted into vertical slices by x,
+# then by y within each slice. Level 0 holds the items.
+struct RTree
+  n: i64
+  levels: i64
+  at: vec
+  cnt: vec
+  box: i64
+  ids: i64
+  # while building
+  pairs: i64
+  tmp: i64
+  slice: i64
+  boxes: i64
+end
+
+const FAN = 16
+
+io box_mid (box, i, off) -> i64
+  f_key(fadd(ptr_read_i64(box, (i << 5) + off), ptr_read_i64(box, (i << 5) + off + 16)))
+
+io job_tree_slice (w: Worker, t: RTree)
+  by = alloc SortSpec
+  while 1
+    lo = claim(w) * t.slice
+    if lo >= t.n; break; end
+    m = min(t.slice, t.n - lo)
+    a = t.pairs + (lo << 4)
+    for i in 0..m; ptr_write_i64(a, i << 4, box_mid(t.boxes, ptr_read_i64(a, (i << 4) + 8), 8)); end
+    sort_run(by, a, t.tmp + (lo << 4), m)
+  end
+  0
+
+# Build a tree over n boxes (x0 y0 x1 y1); an empty box has x0 > x1.
+io tree_build (p: Pool, boxes, n) -> RTree
+  t = alloc RTree
+  t.boxes = boxes
+  t.at = vec_new(12)
+  t.cnt = vec_new(12)
+  a = buf_alloc(n * 16 + 16)
+  for i in 0..n
+    if fle(ptr_read_i64(boxes, i << 5), ptr_read_i64(boxes, (i << 5) + 16))
+      ptr_write_i64(a, t.n << 4, box_mid(boxes, i, 0))
+      ptr_write_i64(a, (t.n << 4) + 8, i)
+      t.n = t.n + 1
+    end
+  end
+  if t.n == 0; return t; end
+  by = alloc SortSpec
+  t.pairs = sort_pairs(p, by, a, t.n)
+  t.tmp = buf_alloc(t.n * 16 + 16)
+  s = 1
+  while s * s * FAN < t.n; s += 1; end
+  t.slice = s * FAN
+  par_run(p, fn_ref(job_tree_slice), t, t.n < p.cutoff)
+  m = t.n
+  total = 0
+  while 1
+    vec_push(t.at, total)
+    vec_push(t.cnt, m)
+    total += m
+    t.levels = t.levels + 1
+    if m <= FAN; break; end
+    m = (m + FAN - 1) / FAN
+  end
+  t.box = buf_alloc(total * 32)
+  t.ids = buf_alloc(t.n * 8)
+  for i in 0..t.n
+    id = ptr_read_i64(t.pairs, (i << 4) + 8)
+    ptr_write_i64(t.ids, i << 3, id)
+    mem_copy(t.box + (i << 5), boxes + (id << 5), 32)
+  end
+  for l in 1..t.levels
+    for i in 0..t.cnt[l]
+      q = t.box + ((t.at[l] + i) << 5)
+      lo = i * FAN
+      mem_copy(q, t.box + ((t.at[l - 1] + lo) << 5), 32)
+      for j in lo + 1..min(lo + FAN, t.cnt[l - 1])
+        c = t.box + ((t.at[l - 1] + j) << 5)
+        ptr_write_i64(q, 0, f_min(ptr_read_i64(q, 0), ptr_read_i64(c, 0)))
+        ptr_write_i64(q, 8, f_min(ptr_read_i64(q, 8), ptr_read_i64(c, 8)))
+        ptr_write_i64(q, 16, f_max(ptr_read_i64(q, 16), ptr_read_i64(c, 16)))
+        ptr_write_i64(q, 24, f_max(ptr_read_i64(q, 24), ptr_read_i64(c, 24)))
+      end
+    end
+  end
+  t
+
+# Append the ids of all boxes in nodes lo..hi of level l that meet the box.
+io tree_find (t: RTree, l, lo, hi, x0, y0, x1, y1, hits: vec)
+  base = t.box + (t.at[l] << 5)
+  for i in lo..hi
+    q = base + (i << 5)
+    if flt(x1, ptr_read_i64(q, 0)) || flt(ptr_read_i64(q, 16), x0) || flt(y1, ptr_read_i64(q, 8)) || flt(ptr_read_i64(q, 24), y0); continue; end
+    if l == 0; vec_push(hits, ptr_read_i64(t.ids, i << 3))
+    else tree_find(t, l - 1, i * FAN, min((i + 1) * FAN, t.cnt[l - 1]), x0, y0, x1, y1, hits)
+    end
+  end
+  0

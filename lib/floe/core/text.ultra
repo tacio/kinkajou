@@ -1,0 +1,22 @@
+# core/text: any value as text.
+
+use ../base/cell
+use ../base/flt
+use ../base/mem
+use ../base/num
+use ../base/view
+use ../base/when
+use ../geo/wkb
+
+# Any value but null as text.
+io val_put (b: bytes, v, ty, scale, p10, o: Num)
+  match ty
+    Ty.Str => bytes_push(b, sv_ptr(v), sv_len(v))
+    Ty.Bool => push_z(b, if v then "true" else "false" end)
+    Ty.Float => f_put(b, p10, v, o)
+    Ty.Date => date_put(b, v)
+    Ty.Time | Ty.Utc => time_put(b, v, scale, ty == Ty.Utc)
+    Ty.Geom => wkt_put(b, p10, sv_ptr(v), o)
+    _ => num_put(b, v, scale)
+  end
+  0

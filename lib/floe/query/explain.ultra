@@ -1,0 +1,88 @@
+# query/explain: a plan as text.
+
+use ../base/cell
+use ../base/mem
+use ../core/frame
+use ./ast
+
+io put_items (b: bytes, items: Vec<Item>)
+  for i in 0..items.len
+    it = items[i]
+    if i > 0; bytes_push(b, ", "); end
+    if it.ex.kind != Ex.Col || str_eq(it.ex.name, it.name) == 0
+      bytes_push(b, it.name)
+      bytes_push(b, " = ")
+    end
+    ex_put(b, it.ex, 0)
+  end
+  0
+
+io put_schema (b: bytes, cols: Vec<Col>)
+  for i in 0..cols.len
+    if i > 0; bytes_push(b, ", "); end
+    bytes_push(b, cols[i].name)
+    bytes_push_u8(b, ' ')
+    ty_put(b, cols[i].ty, cols[i].scale)
+  end
+  0
+
+io plan_explain (b: bytes, pl: Plan, depth)
+  for i in 0..pl.nodes.len
+    nd = pl.nodes[i]
+    for j in 0..depth; bytes_push(b, "  "); end
+    match nd.kind
+      Pk.Scan =>
+        total = if nd.frame != 0 then nd.frame.cols.len else nd.src.names.len end
+        bytes_push(b, fmt "scan {nd.path:s}  [{nd.out.len} of {total} columns: ")
+        put_schema(b, nd.out)
+        bytes_push_u8(b, ']')
+      Pk.Filter =>
+        bytes_push(b, "filter ")
+        ex_put(b, nd.pred, 0)
+      Pk.With =>
+        bytes_push(b, "with ")
+        put_items(b, nd.items)
+      Pk.Select =>
+        bytes_push(b, "select ")
+        put_items(b, nd.items)
+      Pk.Group =>
+        push_z(b, if nd.keys.len > 0 then "group " else "agg " end)
+        put_items(b, nd.keys)
+        if nd.keys.len > 0 && nd.items.len > 0; bytes_push(b, " agg "); end
+        put_items(b, nd.items)
+      Pk.Sort =>
+        if topk_of(pl, i) > 0; bytes_push(b, fmt "top {topk_of(pl, i)} by "); else bytes_push(b, "sort "); end
+        for j in 0..nd.items.len
+          if j > 0; bytes_push(b, ", "); end
+          bytes_push(b, nd.items[j].name)
+          if nd.items[j].desc; bytes_push(b, " desc"); end
+        end
+      Pk.Join =>
+        k = match nd.how
+          Jk.Inner => "inner"
+          Jk.Left => "left"
+          Jk.Semi => "semi"
+          _ => "anti"
+        end
+        bytes_push(b, "join ")
+        push_z(b, k)
+        bytes_push(b, " on ")
+        if nd.geo != 0; ex_put(b, nd.geo, 0); end
+        for j in 0..nd.keys.len
+          if nd.geo != 0; break; end
+          if j > 0; bytes_push(b, ", "); end
+          bytes_push(b, nd.keys[j].name)
+          if str_eq(nd.keys[j].name, nd.keys[j].ex.name) == 0
+            bytes_push(b, " == ")
+            bytes_push(b, nd.keys[j].ex.name)
+          end
+        end
+        bytes_push_u8(b, '\n')
+        plan_explain(b, nd.right, depth + 2)
+        continue
+      Pk.Head => bytes_push(b, fmt "head {nd.n}")
+      _ => bytes_push(b, fmt "tail {nd.n}")
+    end
+    bytes_push_u8(b, '\n')
+  end
+  0

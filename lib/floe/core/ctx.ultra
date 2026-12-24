@@ -1,0 +1,31 @@
+# core/ctx: a session, and its sticky error.
+
+struct Ctx
+  err: bytes
+  note: bytes
+  # How to read CSV: the separator, 0 to detect it, and what else means null.
+  sep: i64
+  null_tok: bytes
+  threads: i64
+  # The Pool, which knows its session and so cannot be named here.
+  pool: i64
+  # Registered frames by name.
+  frames: map
+  # About the last query: scans started again with wider types, row groups seen,
+  # and row groups read.
+  restarts: i64
+  groups: i64
+  groups_read: i64
+  # Set when the error was about types, which a longer look at the data may fix.
+  type_err: i64
+  # Powers of ten for reading and printing floats, see base/flt.
+  p10: i64
+end
+
+# Record the first error; later ones are usually consequences of it. Returns 0.
+io fail (c: Ctx, msg: bytes) -> i64
+  if c.err.len == 0; bytes_push(c.err, msg); end
+  0
+
+io failed (c: Ctx) -> i64
+  c.err.len > 0

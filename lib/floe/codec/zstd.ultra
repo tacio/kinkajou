@@ -1,0 +1,513 @@
+# codec/zstd: a Zstandard decoder, after RFC 8878. Dictionaries are not supported
+# and checksums are not verified.
+#
+# Huffman and FSE streams are read backwards. A position counts the bits still
+# unread, so reading k of them means stepping back by k and taking what is there.
+
+use ./scratch
+
+io zstd_tables (z: Codec)
+  if z.huf != 0; return 0; end
+  z.huf = buf_alloc(4096 * 8)
+  z.ll = buf_alloc(512 * 8)
+  z.of = buf_alloc(512 * 8)
+  z.ml = buf_alloc(512 * 8)
+  z.norm = buf_alloc(256 * 8)
+  z.next = buf_alloc(256 * 8)
+  z.wt = buf_alloc(256 * 8)
+  z.lits = buf_alloc(131072 + PAD)
+  z.rep = buf_alloc(24)
+  0
+
+const LL_BASE = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 40, 48, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536]
+const LL_XTRA = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+const ML_BASE = [35, 37, 39, 41, 43, 47, 51, 59, 67, 83, 99, 131, 259, 515, 1027, 2051, 4099, 8195, 16387, 32771, 65539]
+const ML_XTRA = [1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+const LL_NORM = [4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1, -1, -1, -1, -1]
+const ML_NORM = [1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1]
+const OF_NORM = [1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1]
+
+# What a table is for decides how its symbols are written into the entries.
+enum Ft { Weights, Lit, Off, Match }
+
+io zstd_dec (z: Codec, p, n, d, cap) -> i64
+  zstd_tables(z)
+  e = p + n
+  o = d
+  oe = d + cap
+  while p < e
+    if e - p < 5; return -1; end
+    magic = ptr_read_i32(p, 0) & 0xFFFFFFFF
+    p += 4
+    if (magic & 0xFFFFFFF0) == 0x184D2A50
+      # Skippable frame.
+      p += 4 + (ptr_read_i32(p, 0) & 0xFFFFFFFF)
+      if p > e; return -1; end
+      continue
+    end
+    if magic != 0xFD2FB528; return -1; end
+    f = ptr_read_u8(p, 0)
+    single = (f >> 5) & 1
+    p += 1 + 1 - single
+    if f & 3; return -1; end
+    fcs = f >> 6
+    p += if fcs == 0 then single else 1 << fcs end
+    rep = z.rep
+    ptr_write_i64(rep, 0, 1)
+    ptr_write_i64(rep, 8, 4)
+    ptr_write_i64(rep, 16, 8)
+    z.hbits = 0
+    z.llb = -1
+    z.ofb = -1
+    z.mlb = -1
+    from = o
+    last = 0
+    while last == 0
+      if e - p < 3; return -1; end
+      h = ptr_read_i32(p, 0) & 0xFFFFFF
+      p += 3
+      last = h & 1
+      ty = (h >> 1) & 3
+      m = h >> 3
+      if ty == 1
+        if p >= e || m > oe - o; return -1; end
+        mem_set(o, ptr_read_u8(p, 0), m)
+        o += m
+        p += 1
+        continue
+      end
+      if m > e - p || ty == 3; return -1; end
+      if ty == 0
+        if m > oe - o; return -1; end
+        mem_copy(o, p, m)
+        o += m
+      else
+        o = zstd_block(z, p, p + m, from, o, oe)
+        if o < 0; return -1; end
+      end
+      p += m
+    end
+    if f & 4; p += 4; end
+  end
+  if p > e; return -1; end
+  o - d
+
+# Index of the highest set bit of v > 0.
+io top_bit (v) -> i64
+  63 - clz(v)
+
+# Bits in the backward stream p..e, not counting the end marker; -1 if there is
+# no marker.
+io back_bits (p, e) -> i64
+  if e <= p; return -1; end
+  c = ptr_read_u8(e, -1)
+  if c == 0; return -1; end
+  ((e - p - 1) << 3) + top_bit(c)
+
+# The k bits before position `at`; bits before the start of the stream are zero.
+io back_read (p, at, k) -> i64
+  at -= k
+  if at >= 0; return ushr(ptr_read_i64(p, at >> 3), at & 7) & ((1 << k) - 1); end
+  if at + k <= 0; return 0; end
+  (ptr_read_i64(p, 0) & ((1 << (at + k)) - 1)) << -at
+
+# Read the symbol probabilities at p into z.norm and build a table from them.
+# Returns the bytes used, or -1. The accuracy ends up in z.next[255].
+io fse_read (z: Codec, p, e, tab, kind, max_al, max_sym) -> i64
+  if p >= e; return -1; end
+  nb = 4
+  al = (ptr_read_u8(p, 0) & 15) + 5
+  if al > max_al; return -1; end
+  end_bit = (e - p) << 3
+  left = 1 << al
+  norm = z.norm
+  s = 0
+  while left > 0
+    if s > max_sym || nb >= end_bit; return -1; end
+    bits = top_bit(left + 1) + 1
+    v = ushr(ptr_read_i64(p, nb >> 3), nb & 7) & ((1 << bits) - 1)
+    low = (1 << (bits - 1)) - 1
+    t = (1 << bits) - 1 - (left + 1)
+    nb += bits
+    if (v & low) < t
+      nb -= 1
+      v = v & low
+    elif v > low
+      v -= t
+    end
+    v -= 1
+    left -= abs(v)
+    ptr_write_i64(norm, s << 3, v)
+    s += 1
+    if v == 0
+      k = 3
+      while k == 3
+        k = ushr(ptr_read_i64(p, nb >> 3), nb & 7) & 3
+        nb += 2
+        if s + k > max_sym + 1 || nb > end_bit; return -1; end
+        for i in 0..k; ptr_write_i64(norm, (s + i) << 3, 0); end
+        s += k
+      end
+    end
+  end
+  if left != 0 || nb > end_bit; return -1; end
+  if fse_build(z, tab, al, s, kind) == 0; return -1; end
+  ptr_write_i64(z.next, 2040, al)
+  (nb + 7) >> 3
+
+# Entry: value of the symbol << 32 | extra bits << 24 | state bits << 16 | base
+# of the next state.
+io fse_entry (kind, s) -> i64
+  match kind
+    Ft.Lit => return (LL_BASE[s] << 32) | (LL_XTRA[s] << 24)
+    Ft.Off => return (1 << (s + 32)) | (s << 24)
+    Ft.Match => return if s < 32 then (s + 3) << 32 else (ML_BASE[s - 32] << 32) | (ML_XTRA[s - 32] << 24) end
+    _ => return s << 32
+  end
+  0
+
+io fse_build (z: Codec, tab, al, ns, kind) -> i64
+  norm = z.norm
+  next = z.next
+  size = 1 << al
+  high = size
+  for s in 0..ns
+    k = ptr_read_i64(norm, s << 3)
+    if k == -1
+      high -= 1
+      ptr_write_i64(tab, high << 3, s)
+      k = 1
+    end
+    ptr_write_i64(next, s << 3, k)
+  end
+  step = (size >> 1) + (size >> 3) + 3
+  at = 0
+  for s in 0..ns
+    for i in 0..max(0, ptr_read_i64(norm, s << 3))
+      ptr_write_i64(tab, at << 3, s)
+      at = (at + step) & (size - 1)
+      while at >= high; at = (at + step) & (size - 1); end
+    end
+  end
+  if at != 0; return 0; end
+  for i in 0..size
+    s = ptr_read_i64(tab, i << 3)
+    k = ptr_read_i64(next, s << 3)
+    ptr_write_i64(next, s << 3, k + 1)
+    bits = al - top_bit(k)
+    ptr_write_i64(tab, i << 3, fse_entry(kind, s) | (bits << 16) | ((k << bits) - size))
+  end
+  1
+
+# Read a Huffman tree at p and build z.huf; returns the bytes used, or -1.
+io huf_read (z: Codec, p, e) -> i64
+  if p >= e; return -1; end
+  wt = z.wt
+  h = ptr_read_u8(p, 0)
+  p += 1
+  n = 0
+  if h >= 128
+    n = h - 127
+    used = (n + 1) / 2
+    if used > e - p; return -1; end
+    for i in 0..n
+      c = ptr_read_u8(p, i / 2)
+      ptr_write_i64(wt, i << 3, if i & 1 then c & 15 else c >> 4 end)
+    end
+  else
+    used = h
+    if used > e - p; return -1; end
+    q = p + used
+    # The sequence tables are not needed at this point, but may be repeated
+    # later; the weights get a table of their own at the end of z.huf.
+    tab = z.huf + 3072 * 8
+    k = fse_read(z, p, q, tab, Ft.Weights, 6, 255)
+    if k < 0; return -1; end
+    al = ptr_read_i64(z.next, 2040)
+    s = p + k
+    at = back_bits(s, q)
+    if at < 2 * al; return -1; end
+    a = ptr_read_i64(tab, back_read(s, at, al) << 3)
+    at -= al
+    b = ptr_read_i64(tab, back_read(s, at, al) << 3)
+    at -= al
+    # Two states take turns until the bits run out.
+    while 1
+      if n >= 254; return -1; end
+      ptr_write_i64(wt, n << 3, a >> 32)
+      n += 1
+      k = (a >> 16) & 255
+      if at < k
+        ptr_write_i64(wt, n << 3, b >> 32)
+        n += 1
+        break
+      end
+      t = ptr_read_i64(tab, ((a & 0xFFFF) + back_read(s, at, k)) << 3)
+      at -= k
+      a = b
+      b = t
+    end
+  end
+  sum = 0
+  for i in 0..n
+    w = ptr_read_i64(wt, i << 3)
+    if w > 11; return -1; end
+    if w > 0; sum += 1 << (w - 1); end
+  end
+  if sum == 0; return -1; end
+  hb = top_bit(sum) + 1
+  left = (1 << hb) - sum
+  if hb > 11 || (left & (left - 1)) != 0; return -1; end
+  ptr_write_i64(wt, n << 3, top_bit(left) + 1)
+  n += 1
+  at = 0
+  for w in 1..hb + 1
+    for i in 0..n
+      if ptr_read_i64(wt, i << 3) != w; continue; end
+      v = (i << 8) | (hb + 1 - w)
+      for j in 0..1 << (w - 1); ptr_write_i64(z.huf, (at + j) << 3, v); end
+      at += 1 << (w - 1)
+    end
+  end
+  z.hbits = hb
+  used + 1
+
+# Decode n literals from the stream p..e to o.
+io huf_stream (z: Codec, p, e, o, n) -> i64
+  at = back_bits(p, e)
+  if at < 0; return 0; end
+  tab = z.huf
+  hb = z.hbits
+  sh = 64 - hb
+  oe = o + n
+  while at >= 64 && oe - o >= 5
+    b = (at - 56) >> 3
+    v = ptr_read_i64(p, b) << (64 - at + (b << 3))
+    at0 = at
+    for i in 0..5
+      c = ptr_read_i64(tab, ushr(v, sh) << 3)
+      ptr_write_u8(o, i, c >> 8)
+      c = c & 255
+      v = v << c
+      at -= c
+    end
+    o += 5
+  end
+  while o < oe
+    c = ptr_read_i64(tab, back_read(p, at, hb) << 3)
+    ptr_write_u8(o, 0, c >> 8)
+    at -= c & 255
+    if at < 0; return 0; end
+    o += 1
+  end
+  at == 0
+
+# One of the three sequence tables. Returns the bytes used, or -1.
+io seq_table (z: Codec, mode, p, e, kind) -> i64
+  tab = if kind == Ft.Lit then z.ll elif kind == Ft.Off then z.of else z.ml end
+  al = 0
+  used = 0
+  top = if kind == Ft.Lit then 35 elif kind == Ft.Off then 31 else 52 end
+  match mode
+    0 =>
+      norm = z.norm
+      n = if kind == Ft.Off then 29 else top + 1 end
+      for i in 0..n
+        ptr_write_i64(norm, i << 3, if kind == Ft.Lit then LL_NORM[i] elif kind == Ft.Off then OF_NORM[i] else ML_NORM[i] end)
+      end
+      al = if kind == Ft.Off then 5 else 6 end
+      fse_build(z, tab, al, n, kind)
+    1 =>
+      if p >= e; return -1; end
+      if ptr_read_u8(p, 0) > top; return -1; end
+      ptr_write_i64(tab, 0, fse_entry(kind, ptr_read_u8(p, 0)))
+      used = 1
+    2 =>
+      used = fse_read(z, p, e, tab, kind, if kind == Ft.Off then 8 else 9 end, top)
+      if used < 0; return -1; end
+      al = ptr_read_i64(z.next, 2040)
+    _ =>
+      al = if kind == Ft.Lit then z.llb elif kind == Ft.Off then z.ofb else z.mlb end
+      return if al < 0 then -1 else 0 end
+  end
+  if kind == Ft.Lit
+    z.llb = al
+  elif kind == Ft.Off
+    z.ofb = al
+  else
+    z.mlb = al
+  end
+  used
+
+# Decode the compressed block p..e to o; matches may reach back to d. Returns the
+# end of the output, or -1.
+io zstd_block (z: Codec, p, e, d, o, oe) -> i64
+  if e - p < 2; return -1; end
+  # Literals.
+  h = ptr_read_i64(p, 0)
+  ty = h & 3
+  sf = (h >> 2) & 3
+  lits = z.lits
+  if ty < 2
+    if (sf & 1) == 0
+      nl = (h >> 3) & 31
+      p += 1
+    elif sf == 1
+      nl = (h >> 4) & 0xFFF
+      p += 2
+    else
+      nl = (h >> 4) & 0xFFFFF
+      p += 3
+    end
+    if nl > 131072; return -1; end
+    if ty == 0
+      if nl > e - p; return -1; end
+      lits = p
+      p += nl
+    else
+      if p >= e; return -1; end
+      mem_set(lits, ptr_read_u8(p, 0), nl)
+      p += 1
+    end
+  else
+    k = if sf < 2 then 10 elif sf == 2 then 14 else 18 end
+    nl = (h >> 4) & ((1 << k) - 1)
+    m = (h >> (4 + k)) & ((1 << k) - 1)
+    p += if sf < 2 then 3 else sf + 2 end
+    if nl > 131072 || m > e - p; return -1; end
+    q = p + m
+    if ty == 2
+      k = huf_read(z, p, q)
+      if k < 0; return -1; end
+      p += k
+    end
+    if z.hbits == 0; return -1; end
+    if sf == 0
+      if huf_stream(z, p, q, lits, nl) == 0; return -1; end
+    else
+      if q - p < 6; return -1; end
+      j = ptr_read_i64(p, 0)
+      a = p + 6
+      s = (nl + 3) / 4
+      if s * 3 > nl; return -1; end
+      for i in 0..4
+        b = if i == 3 then q else a + ((j >> (16 * i)) & 0xFFFF) end
+        if b > q; return -1; end
+        if huf_stream(z, a, b, lits + s * i, if i == 3 then nl - 3 * s else s end) == 0; return -1; end
+        a = b
+      end
+    end
+    p = q
+  end
+  # Sequences.
+  if p >= e; return -1; end
+  ns = ptr_read_u8(p, 0)
+  p += 1
+  if ns == 255
+    ns = (ptr_read_i32(p, 0) & 0xFFFF) + 0x7F00
+    p += 2
+  elif ns > 127
+    ns = ((ns - 128) << 8) + ptr_read_u8(p, 0)
+    p += 1
+  end
+  le = lits + nl
+  if ns > 0
+    modes = ptr_read_u8(p, 0)
+    p += 1
+    if modes & 3; return -1; end
+    for i in 0..3
+      k = seq_table(z, (modes >> (6 - 2 * i)) & 3, p, e, Ft.Lit + i)
+      if k < 0; return -1; end
+      p += k
+    end
+    at = back_bits(p, e)
+    if at < z.llb + z.ofb + z.mlb; return -1; end
+    ll = z.ll
+    of = z.of
+    ml = z.ml
+    a = ptr_read_i64(ll, back_read(p, at, z.llb) << 3)
+    at -= z.llb
+    f = ptr_read_i64(of, back_read(p, at, z.ofb) << 3)
+    at -= z.ofb
+    b = ptr_read_i64(ml, back_read(p, at, z.mlb) << 3)
+    at -= z.mlb
+    rep = z.rep
+    r1 = ptr_read_i64(rep, 0)
+    r2 = ptr_read_i64(rep, 8)
+    r3 = ptr_read_i64(rep, 16)
+    while ns > 0
+      ns -= 1
+      k = (f >> 24) & 255
+      at -= k
+      if at < 0; return -1; end
+      off = ushr(f, 32) + (ushr(ptr_read_i64(p, at >> 3), at & 7) & ((1 << k) - 1))
+      k = (a >> 24) & 255
+      m = (b >> 24) & 255
+      at -= k + m
+      if at < 0; return -1; end
+      x = ushr(ptr_read_i64(p, at >> 3), at & 7)
+      n = (a >> 32) + (x & ((1 << k) - 1))
+      m = (b >> 32) + ((x >> k) & ((1 << m) - 1))
+      if off > 3
+        off -= 3
+        r3 = r2
+        r2 = r1
+        r1 = off
+      else
+        if n == 0; off += 1; end
+        if off == 1
+          off = r1
+        elif off == 2
+          off = r2
+          r2 = r1
+          r1 = off
+        else
+          off = if off == 3 then r3 else r1 - 1 end
+          r3 = r2
+          r2 = r1
+          r1 = off
+        end
+      end
+      if n > le - lits || n + m > oe - o; return -1; end
+      if n <= 16
+        ptr_write_i64(o, 0, ptr_read_i64(lits, 0))
+        ptr_write_i64(o, 8, ptr_read_i64(lits, 8))
+      else
+        mem_copy(o, lits, n)
+      end
+      lits += n
+      o += n
+      if off <= 0 || off > o - d; return -1; end
+      if off >= 8
+        i = 0
+        while i < m
+          ptr_write_i64(o, i, ptr_read_i64(o, i - off))
+          i += 8
+        end
+      else
+        copy_back(o, off, m)
+      end
+      o += m
+      if ns > 0
+        k = (a >> 16) & 255
+        i = (b >> 16) & 255
+        m = (f >> 16) & 255
+        at -= k + i + m
+        if at < 0; return -1; end
+        x = ushr(ptr_read_i64(p, at >> 3), at & 7)
+        f = ptr_read_i64(of, ((f & 0xFFFF) + (x & ((1 << m) - 1))) << 3)
+        x = x >> m
+        b = ptr_read_i64(ml, ((b & 0xFFFF) + (x & ((1 << i) - 1))) << 3)
+        x = x >> i
+        a = ptr_read_i64(ll, ((a & 0xFFFF) + (x & ((1 << k) - 1))) << 3)
+      end
+    end
+    if at != 0; return -1; end
+    ptr_write_i64(rep, 0, r1)
+    ptr_write_i64(rep, 8, r2)
+    ptr_write_i64(rep, 16, r3)
+  end
+  n = le - lits
+  if n > oe - o; return -1; end
+  mem_copy(o, lits, n)
+  o + n

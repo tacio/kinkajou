@@ -1,0 +1,480 @@
+# geo/wkb: geometry values and their formats.
+#
+# A Geom cell is a view of standard WKB: little-endian, two-dimensional, with
+# IEEE doubles. Input that already looks like that is checked and used in place;
+# big-endian, EWKB (SRID) and Z/M variants are rewritten on the way in. After
+# that the rest of the engine can trust every count and length it reads.
+
+use ../base/cell
+use ../base/flt
+use ../base/json
+use ../base/mem
+use ../base/num
+use ../base/view
+
+enum Gt { None, Point, Line, Polygon, MultiPoint, MultiLine, MultiPolygon, Collection }
+
+const GEO_DEPTH = 16
+
+# Cursor for the readers below. `drop` notes that a Z or M was left out.
+struct GeoIn
+  p: i64
+  e: i64
+  bad: i64
+  drop: i64
+  p10: i64
+end
+
+io geo_type (p) -> i64
+  rd_u32(p, 1)
+
+io geo_empty (p) -> i64
+  if rd_u32(p, 1) == Gt.Point; return (ptr_read_i64(p, 5) & F_ABS) > F_INF && (ptr_read_i64(p, 13) & F_ABS) > F_INF; end
+  rd_u32(p, 5) == 0
+
+io geo_name (t) -> i64
+  match t
+    Gt.Point => return "POINT"
+    Gt.Line => return "LINESTRING"
+    Gt.Polygon => return "POLYGON"
+    Gt.MultiPoint => return "MULTIPOINT"
+    Gt.MultiLine => return "MULTILINESTRING"
+    Gt.MultiPolygon => return "MULTIPOLYGON"
+    _ => return "GEOMETRYCOLLECTION"
+  end
+  ""
+
+# The same in the spelling of GeoJSON.
+io geo_label (t) -> i64
+  match t
+    Gt.Point => return "Point"
+    Gt.Line => return "LineString"
+    Gt.Polygon => return "Polygon"
+    Gt.MultiPoint => return "MultiPoint"
+    Gt.MultiLine => return "MultiLineString"
+    Gt.MultiPolygon => return "MultiPolygon"
+    _ => return "GeometryCollection"
+  end
+  ""
+
+# ---- WKB in ---------------------------------------------------------------
+
+# Bytes taken by the geometry at p when it is well-formed little-endian 2D WKB
+# within n bytes, else -1. `want` restricts the type (0 for any).
+io wkb_size (p, n, want, depth) -> i64
+  if n < 9 || ptr_read_u8(p, 0) != 1 || depth > GEO_DEPTH; return -1; end
+  t = rd_u32(p, 1)
+  if t < 1 || t > 7 || want != 0 && t != want; return -1; end
+  if t == Gt.Point; return if n >= 21 then 21 else -1 end; end
+  k = rd_u32(p, 5)
+  if t == Gt.Line; return if k <= (n - 9) >> 4 then 9 + (k << 4) else -1 end; end
+  at = 9
+  for i in 0..k
+    if t == Gt.Polygon
+      if n - at < 4; return -1; end
+      m = rd_u32(p, at)
+      if m > (n - at - 4) >> 4; return -1; end
+      at += 4 + (m << 4)
+    else
+      m = wkb_size(p + at, n - at, if t == Gt.Collection then 0 else t - 3 end, depth + 1)
+      if m < 0; return -1; end
+      at += m
+    end
+  end
+  at
+
+io in_u32 (r: GeoIn, le) -> i64
+  if r.e - r.p < 4
+    r.bad = 1
+    return 0
+  end
+  v = rd_u32(r.p, 0)
+  r.p = r.p + 4
+  if le then v else ushr(bswap(v), 32) end
+
+# Copy k points, leaving out all but the first two of `dims` coordinates.
+io in_points (r: GeoIn, b: bytes, k, dims, le)
+  if k > (r.e - r.p) / (dims << 3)
+    r.bad = 1
+    return 0
+  end
+  for i in 0..k
+    for j in 0..2
+      v = ptr_read_i64(r.p, j << 3)
+      put_u64(b, if le then v else bswap(v) end)
+    end
+    r.p = r.p + (dims << 3)
+  end
+  0
+
+# Rewrite any flavour of WKB at the cursor into b as the canonical one.
+io wkb_in (r: GeoIn, b: bytes, want, depth)
+  if r.e - r.p < 5 || depth > GEO_DEPTH || ptr_read_u8(r.p, 0) > 1
+    r.bad = 1
+    return 0
+  end
+  le = ptr_read_u8(r.p, 0)
+  r.p = r.p + 1
+  t = in_u32(r, le)
+  dims = 2 + (ushr(t, 31) & 1) + ((t >> 30) & 1)
+  if (t >> 29) & 1; in_u32(r, le); end
+  t = t & 0x1FFFFFFF
+  z = t / 1000
+  if z > 3
+    r.bad = 1
+    return 0
+  end
+  if z > 0; dims = if z == 3 then 4 else 3 end; end
+  t = t % 1000
+  if dims > 2; r.drop = 1; end
+  if t < 1 || t > 7 || want != 0 && t != want
+    r.bad = 1
+    return 0
+  end
+  bytes_push_u8(b, 1)
+  put_u32(b, t)
+  if t == Gt.Point; return in_points(r, b, 1, dims, le); end
+  k = in_u32(r, le)
+  put_u32(b, k)
+  if t == Gt.Line; return in_points(r, b, k, dims, le); end
+  for i in 0..k
+    if r.bad; return 0; end
+    if t == Gt.Polygon
+      m = in_u32(r, le)
+      put_u32(b, m)
+      in_points(r, b, m, dims, le)
+    else
+      wkb_in(r, b, if t == Gt.Collection then 0 else t - 3 end, depth + 1)
+    end
+  end
+  0
+
+# The cell for the WKB at p[0..n], or NUL when it is not valid.
+io geo_from_wkb (a: Arena, r: GeoIn, b: bytes, p, n) -> i64
+  if wkb_size(p, n, 0, 0) == n; return sv_new(a, p, n); end
+  r.p = p
+  r.e = p + n
+  r.bad = 0
+  bytes_clear(b)
+  wkb_in(r, b, 0, 0)
+  if r.bad || r.p != r.e; return NUL; end
+  sv_keep(a, b)
+
+io geo_point (a: Arena, x, y) -> i64
+  q = arena_alloc(a, 21)
+  ptr_write_u8(q, 0, 1)
+  ptr_write_i32(q, 1, Gt.Point)
+  ptr_write_i64(q, 5, x)
+  ptr_write_i64(q, 13, y)
+  (q << 16) | 21
+
+# ---- WKT in ---------------------------------------------------------------
+
+io wkt_space (r: GeoIn)
+  while r.p < r.e && ptr_read_u8(r.p, 0) <= ' '; r.p = r.p + 1; end
+  0
+
+# Take character c if it comes next.
+io wkt_eat (r: GeoIn, c) -> i64
+  wkt_space(r)
+  if r.p >= r.e || ptr_read_u8(r.p, 0) != c; return 0; end
+  r.p = r.p + 1
+  1
+
+# Length of the word at the cursor.
+io wkt_word (r: GeoIn) -> i64
+  wkt_space(r)
+  n = 0
+  while r.p + n < r.e && ule((ptr_read_u8(r.p, n) | 32) - 'a', 25); n += 1; end
+  n
+
+io wkt_is (r: GeoIn, n, z) -> i64
+  n == str_len(z) && mem_cmp_ci(r.p, n, z, n) == 0
+
+io wkt_empty (r: GeoIn) -> i64
+  n = wkt_word(r)
+  if wkt_is(r, n, "empty") == 0; return 0; end
+  r.p = r.p + n
+  1
+
+# "x y", with any further numbers dropped.
+io wkt_xy (r: GeoIn, b: bytes)
+  for i in 0..4
+    wkt_space(r)
+    n = 0
+    while r.p + n < r.e
+      c = ptr_read_u8(r.p, n)
+      if c == ',' || c == ')' || c <= ' '; break; end
+      n += 1
+    end
+    if n == 0
+      if i < 2
+        r.bad = 1
+      else
+        r.drop = 1
+      end
+      return 0
+    end
+    v = f_parse(r.p10, r.p, n)
+    if v == NUL; r.bad = 1; end
+    if i < 2; put_u64(b, v); end
+    r.p = r.p + n
+    wkt_space(r)
+    if i >= 1 && (r.p >= r.e || ptr_read_u8(r.p, 0) == ',' || ptr_read_u8(r.p, 0) == ')')
+      if i > 1; r.drop = 1; end
+      return 0
+    end
+  end
+  r.bad = 1
+  0
+
+# Leave room for a count and return where it goes.
+io count_open (b: bytes) -> i64
+  put_u32(b, 0)
+  b.len - 4
+
+io count_close (b: bytes, at, k)
+  ptr_write_i32(bytes_ptr(b), at, k)
+  0
+
+# "(x y, x y, ...)" as a count and points.
+io wkt_path (r: GeoIn, b: bytes)
+  at = count_open(b)
+  if wkt_empty(r); return 0; end
+  if wkt_eat(r, '(') == 0
+    r.bad = 1
+    return 0
+  end
+  k = 0
+  while r.bad == 0
+    wkt_xy(r, b)
+    k += 1
+    if wkt_eat(r, ',') == 0; break; end
+  end
+  if wkt_eat(r, ')') == 0; r.bad = 1; end
+  count_close(b, at, k)
+
+# The part after the type name.
+io wkt_body (r: GeoIn, b: bytes, t, depth)
+  bytes_push_u8(b, 1)
+  put_u32(b, t)
+  if t == Gt.Point
+    if wkt_empty(r)
+      put_u64(b, F_NAN)
+      put_u64(b, F_NAN)
+      return 0
+    end
+    if wkt_eat(r, '(') == 0; r.bad = 1; end
+    wkt_xy(r, b)
+    if wkt_eat(r, ')') == 0; r.bad = 1; end
+    return 0
+  end
+  if t == Gt.Line; return wkt_path(r, b); end
+  at = count_open(b)
+  if wkt_empty(r); return 0; end
+  if wkt_eat(r, '(') == 0
+    r.bad = 1
+    return 0
+  end
+  k = 0
+  while r.bad == 0
+    if t == Gt.Polygon; wkt_path(r, b)
+    elif t == Gt.Collection; wkt_in(r, b, depth + 1)
+    elif t == Gt.MultiPoint
+      # Both MULTIPOINT ((1 2), (3 4)) and MULTIPOINT (1 2, 3 4) are in use.
+      wkt_space(r)
+      if r.p < r.e && ptr_read_u8(r.p, 0) != '(' && ule(ptr_read_u8(r.p, 0) | 32, 'd')
+        bytes_push_u8(b, 1)
+        put_u32(b, Gt.Point)
+        wkt_xy(r, b)
+      else
+        wkt_body(r, b, Gt.Point, depth)
+      end
+    else
+      wkt_body(r, b, t - 3, depth)
+    end
+    k += 1
+    if wkt_eat(r, ',') == 0; break; end
+  end
+  if wkt_eat(r, ')') == 0; r.bad = 1; end
+  count_close(b, at, k)
+
+# One geometry with its type name, as in POLYGON Z ((...)).
+io wkt_in (r: GeoIn, b: bytes, depth)
+  n = wkt_word(r)
+  if depth > GEO_DEPTH; r.bad = 1; end
+  t = 0
+  zm = 0
+  if n > 1 && r.bad == 0
+    # POINTZ, POINTM and POINTZM are written without a space too.
+    for cut in 0..3
+      for k in 1..8
+        if wkt_is(r, n - cut, geo_name(k)) && t == 0
+          t = k
+          zm = cut
+        end
+      end
+    end
+  end
+  if t == 0
+    r.bad = 1
+    return 0
+  end
+  r.p = r.p + n
+  n = wkt_word(r)
+  if n > 0 && n < 3 && wkt_is(r, n, "empty") == 0; r.p = r.p + n; end
+  wkt_body(r, b, t, depth)
+
+# A geometry from text: WKT, EWKT or hexadecimal WKB; raw WKB works as well.
+io geo_from_text (a: Arena, r: GeoIn, b: bytes, p, n) -> i64
+  if n == 0; return NUL; end
+  c = ptr_read_u8(p, 0)
+  if c <= 1; return geo_from_wkb(a, r, b, p, n); end
+  if c == '0' && (n & 1) == 0
+    q = arena_alloc(a, n / 2)
+    for i in 0..n / 2
+      h = hex_digit(ptr_read_u8(p, 2 * i))
+      l = hex_digit(ptr_read_u8(p, 2 * i + 1))
+      if h < 0 || l < 0; return NUL; end
+      ptr_write_u8(q, i, (h << 4) | l)
+    end
+    return geo_from_wkb(a, r, b, q, n / 2)
+  end
+  r.p = p
+  r.e = p + n
+  r.bad = 0
+  if n > 5 && mem_cmp_ci(p, 5, "srid=", 5) == 0
+    k = mem_find_u8(p, n, ';')
+    if k < 0; return NUL; end
+    r.p = p + k + 1
+  end
+  bytes_clear(b)
+  wkt_in(r, b, 0)
+  wkt_space(r)
+  if r.bad || r.p != r.e; return NUL; end
+  sv_keep(a, b)
+
+# ---- out ------------------------------------------------------------------
+
+io coord_put (b: bytes, t, v, o: Num)
+  v = f_norm(v)
+  f_put(b, t, v, o)
+  # WKT and GeoJSON readers expect 30, not 30.0.
+  if b.len > 2 && b[b.len - 1] == '0' && b[b.len - 2] == '.'; bytes_pop2(b); end
+  0
+
+io bytes_pop2 (b: bytes)
+  # The length is the second word of the header.
+  ptr_write_i64(b, 8, b.len - 2)
+  0
+
+io xy_put (b: bytes, t, p, sep, o: Num)
+  coord_put(b, t, ptr_read_i64(p, 0), o)
+  bytes_push_u8(b, sep)
+  coord_put(b, t, ptr_read_i64(p, 8), o)
+  0
+
+io path_put (b: bytes, t, p, k, json, o: Num)
+  bytes_push_u8(b, if json then '[' else '(' end)
+  for i in 0..k
+    if i > 0; push_z(b, if json then "," else ", " end); end
+    if json; bytes_push_u8(b, '['); end
+    xy_put(b, t, p + (i << 4), if json then ',' else ' ' end, o)
+    if json; bytes_push_u8(b, ']'); end
+  end
+  bytes_push_u8(b, if json then ']' else ')' end)
+  0
+
+# The coordinates of the WKB at p; returns where it ends.
+io body_put (b: bytes, t, p, json, o: Num) -> i64
+  ty = rd_u32(p, 1)
+  if ty == Gt.Point
+    if json; bytes_push_u8(b, '['); else bytes_push_u8(b, '('); end
+    xy_put(b, t, p + 5, if json then ',' else ' ' end, o)
+    if json; bytes_push_u8(b, ']'); else bytes_push_u8(b, ')'); end
+    return p + 21
+  end
+  k = rd_u32(p, 5)
+  p += 9
+  if ty == Gt.Line
+    path_put(b, t, p, k, json, o)
+    return p + (k << 4)
+  end
+  bytes_push_u8(b, if json then '[' else '(' end)
+  for i in 0..k
+    if i > 0; push_z(b, if json then "," else ", " end); end
+    if ty == Gt.Polygon
+      m = rd_u32(p, 0)
+      path_put(b, t, p + 4, m, json, o)
+      p += 4 + (m << 4)
+    elif ty == Gt.Collection
+      p = if json then geojson_put(b, t, p, o) else wkt_put(b, t, p, o) end
+    elif json == 0 && geo_empty(p)
+      bytes_push(b, "EMPTY")
+      p += wkb_size(p, 1 << 40, 0, 0)
+    else
+      p = body_put(b, t, p, json, o)
+    end
+  end
+  bytes_push_u8(b, if json then ']' else ')' end)
+  p
+
+io wkt_put (b: bytes, t, p, o: Num) -> i64
+  push_z(b, geo_name(rd_u32(p, 1)))
+  if geo_empty(p)
+    bytes_push(b, " EMPTY")
+    return p + wkb_size(p, 1 << 40, 0, 0)
+  end
+  bytes_push_u8(b, ' ')
+  body_put(b, t, p, 0, o)
+
+io geojson_put (b: bytes, t, p, o: Num) -> i64
+  ty = rd_u32(p, 1)
+  bytes_push(b, "{\"type\":\"")
+  push_z(b, geo_label(ty))
+  push_z(b, if ty == Gt.Collection then "\",\"geometries\":" else "\",\"coordinates\":" end)
+  if geo_empty(p)
+    bytes_push(b, "[]")
+    p += wkb_size(p, 1 << 40, 0, 0)
+  else
+    p = body_put(b, t, p, 1, o)
+  end
+  bytes_push_u8(b, '}')
+  p
+
+# ---- coordinate systems ---------------------------------------------------
+
+# A coordinate system is kept as it came: PROJJSON, or a code such as
+# "OGC:CRS84". This is its code, or 0 when it does not name one.
+io crs_id (s: bytes) -> bytes
+  if s == 0; return 0; end
+  if s.len == 0 || s[0] != '{'
+    # A plain code has the form AUTHORITY:NUMBER.
+    if s.len > 32 || mem_find_u8(bytes_ptr(s), s.len, ':') < 0; return 0; end
+    return s
+  end
+  id = json_get(bytes_ptr(s), s.len, "id")
+  if id == 0; return 0; end
+  a = json_get(sv_ptr(id), sv_len(id), "authority")
+  k = json_get(sv_ptr(id), sv_len(id), "code")
+  if a == 0 || k == 0; return 0; end
+  r = bytes_new(16)
+  json_text(r, a)
+  bytes_push_u8(r, ':')
+  json_text(r, k)
+  r
+
+io crs_name (s: bytes) -> bytes
+  id = crs_id(s)
+  if id != 0 then id else fmt "an unnamed one" end
+
+# Are both known, and not the same? Longitude always comes first here, so the
+# two names for plain WGS 84 mean the same thing.
+io crs_differ (a: bytes, b: bytes) -> i64
+  x = crs_id(a)
+  y = crs_id(b)
+  if x == 0 || y == 0 || str_eq(x, y); return 0; end
+  (crs_lonlat(x) && crs_lonlat(y)) == 0
+
+io crs_lonlat (id: bytes) -> i64
+  str_eq(id, "OGC:CRS84") || str_eq(id, "EPSG:4326")

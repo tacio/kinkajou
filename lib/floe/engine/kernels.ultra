@@ -1,0 +1,613 @@
+# engine/kernels: vectorized kernels. Each works on one batch of i64 cells.
+#
+# `nulls` says whether an input may hold NUL in this batch; the hot arithmetic
+# and comparison kernels take a tighter loop when it is 0. Kernels that can
+# overflow return non-zero to report it, leaving something outside +-MAXV in the
+# offending lanes.
+
+use ../base/cell
+use ../base/flt
+use ../base/mem
+use ../base/num
+use ../base/view
+use ../base/when
+use ../core/pool
+use ../core/text
+use ../query/ast
+
+io k_fill (d, v, n)
+  for i in 0..n; ptr_write_i64(d, i << 3, v); end
+  0
+
+io k_add (a, b, d, n, nulls) -> i64
+  bad = 0
+  for i in 0..n
+    x = ptr_read_i64(a, i << 3)
+    y = ptr_read_i64(b, i << 3)
+    r = x + y
+    if nulls && (x == NUL || y == NUL)
+      r = NUL
+    else
+      bad |= r ^ (r << 1)
+    end
+    ptr_write_i64(d, i << 3, r)
+  end
+  bad < 0
+
+io k_sub (a, b, d, n, nulls) -> i64
+  bad = 0
+  for i in 0..n
+    x = ptr_read_i64(a, i << 3)
+    y = ptr_read_i64(b, i << 3)
+    r = x - y
+    if nulls && (x == NUL || y == NUL)
+      r = NUL
+    else
+      bad |= r ^ (r << 1)
+    end
+    ptr_write_i64(d, i << 3, r)
+  end
+  bad < 0
+
+# d = a * b / 10^k, rounded. Small products take one multiply.
+io k_mul (a, b, d, n, k) -> i64
+  bad = 0
+  for i in 0..n
+    x = ptr_read_i64(a, i << 3)
+    y = ptr_read_i64(b, i << 3)
+    if x == NUL || y == NUL
+      r = NUL
+    elif k == 0 && ult(x + 0x40000000, 0x80000000) && ult(y + 0x40000000, 0x80000000)
+      r = x * y
+    else
+      r = mul_wide(x, y, k)
+      if r == OVF; bad = 1; end
+    end
+    ptr_write_i64(d, i << 3, r)
+  end
+  bad
+
+# d = a * 10^k / b; dividing by zero gives null.
+io k_div (a, b, d, n, k) -> i64
+  bad = 0
+  for i in 0..n
+    x = ptr_read_i64(a, i << 3)
+    y = ptr_read_i64(b, i << 3)
+    r = NUL
+    if x != NUL && y != NUL && y != 0
+      r = dec_div(x, y, k)
+      if r == OVF; bad = 1; end
+    end
+    ptr_write_i64(d, i << 3, r)
+  end
+  bad
+
+# Floored modulo: the result takes the divisor's sign, as in Python and Polars.
+io k_mod (a, b, d, n)
+  for i in 0..n
+    x = ptr_read_i64(a, i << 3)
+    y = ptr_read_i64(b, i << 3)
+    r = NUL
+    if x != NUL && y != NUL && y != 0
+      r = x - (x / y) * y
+      if r != 0 && (r ^ y) < 0; r += y; end
+    end
+    ptr_write_i64(d, i << 3, r)
+  end
+  0
+
+# Scale up by 10^k. With `sat`, values that do not fit become larger (or
+# smaller) than every number, which is all a comparison needs to know.
+io k_up (a, d, n, k, sat) -> i64
+  p = POW10[k]
+  lim = MAXV / p
+  bad = 0
+  for i in 0..n
+    x = ptr_read_i64(a, i << 3)
+    if x != NUL
+      if x > lim || x < -lim
+        bad = sat == 0
+        x = if sat == 0 then OVF elif x > 0 then MAXV + 1 else -1 - MAXV - 1 end
+      else
+        x = x * p
+      end
+    end
+    ptr_write_i64(d, i << 3, x)
+  end
+  bad
+
+# Scale down by 10^k. mode 0 rounds half away from zero, 1 truncates,
+# 2 floors, 3 takes the ceiling.
+io k_down (a, d, n, k, mode)
+  p = POW10[k]
+  for i in 0..n
+    x = ptr_read_i64(a, i << 3)
+    if x != NUL
+      q = x / p
+      r = x - q * p
+      if mode == 0; q = div_round(x, p)
+      elif mode == 2 && r < 0; q -= 1
+      elif mode == 3 && r > 0; q += 1
+      end
+      x = q
+    end
+    ptr_write_i64(d, i << 3, x)
+  end
+  0
+
+io k_neg (a, d, n, only_neg)
+  for i in 0..n
+    x = ptr_read_i64(a, i << 3)
+    if x != NUL && (only_neg == 0 || x < 0); x = -x; end
+    ptr_write_i64(d, i << 3, x)
+  end
+  0
+
+# ---- floats ---------------------------------------------------------------
+
+# Number to float: v / 10^scale, correctly rounded.
+io k_to_f (t, a, d, n, scale)
+  p = P10F[scale]
+  for i in 0..n
+    x = ptr_read_i64(a, i << 3)
+    if x != NUL; x = if abs(x) < F_2P53 then fdiv(i2f(x), p) else f_from_dec(t, x, scale) end; end
+    ptr_write_i64(d, i << 3, x)
+  end
+  0
+
+# Float to a decimal with `scale` digits; modes as in f_to_dec.
+io k_from_f (a, d, n, scale, mode) -> i64
+  bad = 0
+  for i in 0..n
+    x = ptr_read_i64(a, i << 3)
+    if x != NUL
+      x = f_to_dec(x, scale, mode)
+      if x == OVF; bad = 1; end
+    end
+    ptr_write_i64(d, i << 3, x)
+  end
+  bad
+
+# Dividing by zero gives null, as it does for exact numbers.
+io k_farith (a, b, d, n, op)
+  for i in 0..n
+    x = ptr_read_i64(a, i << 3)
+    y = ptr_read_i64(b, i << 3)
+    r = NUL
+    if x != NUL && y != NUL
+      if op == Op.Add; r = fadd(x, y)
+      elif op == Op.Mul; r = fmul(x, y)
+      elif op == Op.Sub; r = fsub(x, y)
+      elif y == 0; r = NUL
+      elif op == Op.Div; r = fdiv(x, y)
+      else r = f_mod(x, y)
+      end
+      if y != 0 || op < Op.Div
+        if ult(r - NUL, 2); r = 0
+        elif (r & F_ABS) > F_INF; r = F_NAN
+        end
+      end
+    end
+    ptr_write_i64(d, i << 3, r)
+  end
+  0
+
+io k_fneg (a, d, n, only_neg)
+  for i in 0..n
+    x = ptr_read_i64(a, i << 3)
+    if x != NUL && x != 0 && x != F_NAN && (only_neg == 0 || x < 0); x = x ^ NUL; end
+    ptr_write_i64(d, i << 3, x)
+  end
+  0
+
+# Square root; null below zero.
+io k_sqrt (a, d, n)
+  for i in 0..n
+    x = ptr_read_i64(a, i << 3)
+    if x != NUL; x = if x < 0 then NUL else fsqrt(x) end; end
+    ptr_write_i64(d, i << 3, x)
+  end
+  0
+
+io k_parse_f (t, a, d, n)
+  for i in 0..n
+    x = ptr_read_i64(a, i << 3)
+    if x != NUL
+      x = f_parse(t, sv_ptr(x), sv_len(x))
+      if x != NUL; x = f_norm(x); end
+    end
+    ptr_write_i64(d, i << 3, x)
+  end
+  0
+
+# ---- dates and times ------------------------------------------------------
+
+# Date to midnight of that day; `sat` as in k_up.
+io k_date_time (a, d, n, scale, sat) -> i64
+  p = DAY * POW10[scale]
+  lim = MAXV / p
+  bad = 0
+  for i in 0..n
+    x = ptr_read_i64(a, i << 3)
+    if x != NUL
+      if x > lim || x < -lim
+        bad = sat == 0
+        x = if sat == 0 then OVF elif x > 0 then MAXV + 1 else -1 - MAXV - 1 end
+      else
+        x = x * p
+      end
+    end
+    ptr_write_i64(d, i << 3, x)
+  end
+  bad
+
+io k_time_date (a, d, n, scale)
+  p = DAY * POW10[scale]
+  for i in 0..n
+    x = ptr_read_i64(a, i << 3)
+    if x != NUL; x = floor_div(x, p); end
+    ptr_write_i64(d, i << 3, x)
+  end
+  0
+
+# Text to Date (scale -1) or Time; null when it is not one.
+io k_parse_time (a, d, n, scale)
+  for i in 0..n
+    x = ptr_read_i64(a, i << 3)
+    if x != NUL; x = if scale < 0 then date_parse(sv_ptr(x), sv_len(x)) else time_parse(sv_ptr(x), sv_len(x), scale) end; end
+    ptr_write_i64(d, i << 3, x)
+  end
+  0
+
+# year, month, day or hour of a Date (scale -1) or a Time.
+io k_part (a, d, n, op, scale)
+  p = if scale < 0 then 1 else DAY * POW10[scale] end
+  last = NUL
+  c = 0
+  for i in 0..n
+    x = ptr_read_i64(a, i << 3)
+    r = NUL
+    if x != NUL && (scale >= 0 || op != Op.Hour)
+      day = if scale < 0 then x else floor_div(x, p) end
+      if op == Op.Hour; r = (x - day * p) / (p / 24)
+      else
+        # Neighbouring rows are often from the same day.
+        if day != last
+          c = civil(day)
+          last = day
+        end
+        r = if op == Op.Year then c >> 16 elif op == Op.Month then (c >> 8) & 255 else c & 255 end
+      end
+    end
+    ptr_write_i64(d, i << 3, r)
+  end
+  0
+
+# Overflow inside a lazy branch marks its lane OVF instead of failing the query.
+# The next two carry the marks along; kernels themselves never see one.
+
+# Copy operand `a` with marked lanes nulled, noting them in the mask `m`.
+io k_lift (a, d, m, n) -> i64
+  for i in 0..n
+    x = ptr_read_i64(a, i << 3)
+    if x == OVF
+      ptr_write_i64(m, i << 3, 1)
+      x = NUL
+    end
+    ptr_write_i64(d, i << 3, x)
+  end
+  d
+
+# Mark every lane of d that overflowed just now or had a marked operand, and
+# say whether any is marked. `and` and `or` keep a result the good side decides.
+io k_settle (d, m, n, bad, logic) -> i64
+  any = 0
+  for i in 0..n
+    x = ptr_read_i64(d, i << 3)
+    if bad && x != NUL && (x ^ (x << 1)) < 0; x = OVF; end
+    if ptr_read_i64(m, i << 3) && (logic == 0 || x == NUL); x = OVF; end
+    if x == OVF
+      any = 1
+      ptr_write_i64(d, i << 3, x)
+    end
+  end
+  any
+
+# ---- comparisons: op is Op.Eq .. Op.Le (callers swap operands for > and >=)
+
+io k_cmp (a, b, d, n, op, nulls)
+  if nulls
+    for i in 0..n
+      x = ptr_read_i64(a, i << 3)
+      y = ptr_read_i64(b, i << 3)
+      r = NUL
+      if x != NUL && y != NUL
+        r = if op == Op.Lt then x < y elif op == Op.Le then x <= y elif op == Op.Eq then x == y else x != y end
+      end
+      ptr_write_i64(d, i << 3, r)
+    end
+    return 0
+  end
+  if op == Op.Lt
+    for i in 0..n; ptr_write_i64(d, i << 3, ptr_read_i64(a, i << 3) < ptr_read_i64(b, i << 3)); end
+  elif op == Op.Le
+    for i in 0..n; ptr_write_i64(d, i << 3, ptr_read_i64(a, i << 3) <= ptr_read_i64(b, i << 3)); end
+  elif op == Op.Eq
+    for i in 0..n; ptr_write_i64(d, i << 3, ptr_read_i64(a, i << 3) == ptr_read_i64(b, i << 3)); end
+  else
+    for i in 0..n; ptr_write_i64(d, i << 3, ptr_read_i64(a, i << 3) != ptr_read_i64(b, i << 3)); end
+  end
+  0
+
+# NaN is equal to itself and above everything else, as when sorting.
+io k_cmp_f (a, b, d, n, op)
+  for i in 0..n
+    x = ptr_read_i64(a, i << 3)
+    y = ptr_read_i64(b, i << 3)
+    r = NUL
+    if x != NUL && y != NUL
+      x = f_key(x)
+      y = f_key(y)
+      r = if op == Op.Lt then x < y elif op == Op.Le then x <= y elif op == Op.Eq then x == y else x != y end
+    end
+    ptr_write_i64(d, i << 3, r)
+  end
+  0
+
+io k_cmp_str (a, b, d, n, op)
+  for i in 0..n
+    x = ptr_read_i64(a, i << 3)
+    y = ptr_read_i64(b, i << 3)
+    r = NUL
+    if x != NUL && y != NUL
+      if op == Op.Eq; r = sv_eq(x, y)
+      elif op == Op.Ne; r = sv_eq(x, y) == 0
+      elif op == Op.Lt; r = sv_cmp(x, y) < 0
+      else r = sv_cmp(x, y) <= 0
+      end
+    end
+    ptr_write_i64(d, i << 3, r)
+  end
+  0
+
+# ---- three-valued logic ---------------------------------------------------
+
+io k_and (a, b, d, n)
+  for i in 0..n
+    x = ptr_read_i64(a, i << 3)
+    y = ptr_read_i64(b, i << 3)
+    r = if x == 0 || y == 0 then 0 elif x == NUL || y == NUL then NUL else 1 end
+    ptr_write_i64(d, i << 3, r)
+  end
+  0
+
+io k_or (a, b, d, n)
+  for i in 0..n
+    x = ptr_read_i64(a, i << 3)
+    y = ptr_read_i64(b, i << 3)
+    r = if x == 1 || y == 1 then 1 elif x == NUL || y == NUL then NUL else 0 end
+    ptr_write_i64(d, i << 3, r)
+  end
+  0
+
+io k_not (a, d, n)
+  for i in 0..n
+    x = ptr_read_i64(a, i << 3)
+    if x != NUL; x = 1 - x; end
+    ptr_write_i64(d, i << 3, x)
+  end
+  0
+
+io k_is_null (a, d, n)
+  for i in 0..n; ptr_write_i64(d, i << 3, ptr_read_i64(a, i << 3) == NUL); end
+  0
+
+io k_coalesce (a, b, d, n)
+  for i in 0..n
+    x = ptr_read_i64(a, i << 3)
+    if x == NUL; x = ptr_read_i64(b, i << 3); end
+    ptr_write_i64(d, i << 3, x)
+  end
+  0
+
+io k_if (c, a, b, d, n)
+  for i in 0..n
+    s = if ptr_read_i64(c, i << 3) == 1 then a else b end
+    ptr_write_i64(d, i << 3, ptr_read_i64(s, i << 3))
+  end
+  0
+
+# ---- text -----------------------------------------------------------------
+
+io k_concat (w: Worker, a, b, d, n)
+  for i in 0..n
+    x = ptr_read_i64(a, i << 3)
+    y = ptr_read_i64(b, i << 3)
+    r = NUL
+    if x != NUL && y != NUL
+      m = sv_len(x)
+      k = sv_len(y)
+      q = arena_alloc(w.tmp, m + k)
+      mem_copy(q, sv_ptr(x), m)
+      mem_copy(q + m, sv_ptr(y), k)
+      r = sv_new(w.tmp, q, m + k)
+    end
+    ptr_write_i64(d, i << 3, r)
+  end
+  0
+
+io k_case (w: Worker, a, d, n, lo)
+  for i in 0..n
+    x = ptr_read_i64(a, i << 3)
+    if x != NUL
+      m = sv_len(x)
+      p = sv_ptr(x)
+      q = arena_alloc(w.tmp, m)
+      for j in 0..m
+        c = ptr_read_u8(p, j)
+        if ule(c - lo, 25); c = c ^ 32; end
+        ptr_write_u8(q, j, c)
+      end
+      x = sv_new(w.tmp, q, m)
+    end
+    ptr_write_i64(d, i << 3, x)
+  end
+  0
+
+io k_find (a, b, d, n, op)
+  for i in 0..n
+    x = ptr_read_i64(a, i << 3)
+    y = ptr_read_i64(b, i << 3)
+    r = NUL
+    if x != NUL && y != NUL
+      m = sv_len(x)
+      k = sv_len(y)
+      p = sv_ptr(x)
+      if k == 0; r = 1
+      elif k > m; r = 0
+      elif op == Op.Contains; r = mem_find(p, m, sv_ptr(y), k) >= 0
+      elif op == Op.Starts; r = mem_eq(p, sv_ptr(y), k)
+      else r = mem_eq(p + m - k, sv_ptr(y), k)
+      end
+    end
+    ptr_write_i64(d, i << 3, r)
+  end
+  0
+
+# slice(s, start, len): byte positions, 0-based; a negative start counts from
+# the end. Shares the source bytes.
+io k_slice (w: Worker, a, s, l, d, n)
+  for i in 0..n
+    x = ptr_read_i64(a, i << 3)
+    if x != NUL
+      m = sv_len(x)
+      from = ptr_read_i64(s, i << 3)
+      k = if l != 0 then ptr_read_i64(l, i << 3) else m end
+      if from == NUL || k == NUL
+        x = NUL
+      else
+        if from < 0; from = max(0, m + from); end
+        from = min(from, m)
+        k = max(0, min(k, m - from))
+        x = sv_new(w.tmp, sv_ptr(x) + from, k)
+      end
+    end
+    ptr_write_i64(d, i << 3, x)
+  end
+  0
+
+io k_trim (w: Worker, a, d, n)
+  for i in 0..n
+    x = ptr_read_i64(a, i << 3)
+    if x != NUL
+      p = sv_ptr(x)
+      m = sv_len(x)
+      while m > 0 && ptr_read_u8(p, 0) <= ' '
+        p += 1
+        m -= 1
+      end
+      while m > 0 && ptr_read_u8(p, m - 1) <= ' '; m -= 1; end
+      x = sv_new(w.tmp, p, m)
+    end
+    ptr_write_i64(d, i << 3, x)
+  end
+  0
+
+io k_len (a, d, n)
+  for i in 0..n
+    x = ptr_read_i64(a, i << 3)
+    if x != NUL; x = sv_len(x); end
+    ptr_write_i64(d, i << 3, x)
+  end
+  0
+
+# Two digits (or `k`) at offset `at` of an ISO date or timestamp, else null.
+io k_date (a, d, n, at, k)
+  for i in 0..n
+    x = ptr_read_i64(a, i << 3)
+    r = NUL
+    if x != NUL && sv_len(x) >= at + k
+      p = sv_ptr(x) + at
+      r = 0
+      for j in 0..k
+        c = ptr_read_u8(p, j) - '0'
+        if ugt(c, 9)
+          r = NUL
+          break
+        end
+        r = r * 10 + c
+      end
+      if at > 0 && r != NUL
+        s = ptr_read_u8(p, -1)
+        if s != '-' && s != 'T' && s != ' ' && s != '/'; r = NUL; end
+      end
+    end
+    ptr_write_i64(d, i << 3, r)
+  end
+  0
+
+io k_to_str (w: Worker, a, d, n, ty, scale)
+  b = w.text
+  for i in 0..n
+    x = ptr_read_i64(a, i << 3)
+    if x != NUL
+      bytes_clear(b)
+      val_put(b, x, ty, scale, w.ctx.p10, w.num)
+      q = arena_alloc(w.tmp, b.len)
+      mem_copy(q, bytes_ptr(b), b.len)
+      x = sv_new(w.tmp, q, b.len)
+    end
+    ptr_write_i64(d, i << 3, x)
+  end
+  0
+
+# Parse text as a number at `scale`; anything unparsable becomes null.
+io k_parse (w: Worker, a, d, n, scale, trunc)
+  o = w.num
+  for i in 0..n
+    x = ptr_read_i64(a, i << 3)
+    r = NUL
+    if x != NUL
+      k = num_scan(sv_ptr(x), sv_len(x), o)
+      if k == Ty.Int || k == Ty.Dec
+        if trunc
+          r = num_at(o, o.scale) / POW10[o.scale]
+        else
+          r = num_at(o, scale)
+          if r == OVF; r = NUL; end
+        end
+      end
+    end
+    ptr_write_i64(d, i << 3, r)
+  end
+  0
+
+# ---- selection ------------------------------------------------------------
+
+# Positions where the condition holds; null counts as false.
+io k_select (c, sel, n) -> i64
+  m = 0
+  for i in 0..n
+    ptr_write_i64(sel, m << 3, i)
+    m += ptr_read_i64(c, i << 3) == 1
+  end
+  m
+
+io k_gather (src, sel, dst, m)
+  for i in 0..m
+    ptr_write_i64(dst, i << 3, ptr_read_i64(src, ptr_read_i64(sel, i << 3) << 3))
+  end
+  0
+
+# ---- hashing --------------------------------------------------------------
+
+const SEED = 0x2545F4914F6CDD1D
+
+# Fold one key column into the row hashes.
+io hash_col (k, hs, n, ty)
+  if is_view(ty)
+    for i in 0..n; ptr_write_i64(hs, i << 3, hash_mix(ptr_read_i64(hs, i << 3), sv_hash(ptr_read_i64(k, i << 3)))); end
+  else
+    for i in 0..n; ptr_write_i64(hs, i << 3, hash_mix(ptr_read_i64(hs, i << 3), ptr_read_i64(k, i << 3))); end
+  end
+  0

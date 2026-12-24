@@ -2,8 +2,9 @@
 # Build floe's UltraLang compiler into .toolchain/ from its published seed.
 #
 # It is a pinned upstream commit plus the patches next to this script, which add
-# the hardware intrinsics floe needs (see README.md there). The v0.83.0 seed
-# compiler is fetched, its hash checked, and the patched source bootstrapped:
+# the hardware intrinsics and function references that floe needs (see README.md
+# there). The v0.83.0 seed compiler is fetched, its hash checked, and the patched
+# source bootstrapped:
 # seed -> stage 1 -> stage 2 -> stage 3, where 2 and 3 must be identical.
 # Takes a few seconds plus the downloads. Linux x86-64 only.
 set -euo pipefail
@@ -57,6 +58,7 @@ cmp "$work/s2" "$work/s3" || { echo "bootstrap did not reach a fixed point" >&2;
 "$work/s3" build --native examples/ultra --lib-dir lib -o "$work/ultra" >/dev/null
 
 "$work/ultra" test tests/lang/hw_intrinsics.ultra >/dev/null
+"$work/ultra" test tests/lang/fn_refs.ultra >/dev/null
 mv -f "$work/ultra" "$tc/ultra"
 rm -f "$tc/commit"
 echo "$version" > "$tc/version"

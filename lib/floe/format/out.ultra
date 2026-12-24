@@ -1,0 +1,59 @@
+# format/out: where output goes.
+
+use ../base/num
+use ../core/ctx
+
+struct Out
+  fd: i64
+  b: bytes
+  bad: i64
+  num: Num
+  p10: i64
+  # bytes handed over so far, where the format needs to know
+  pos: i64
+end
+
+io out_new (c: Ctx, fd) -> Out
+  o = alloc Out
+  o.num = alloc Num
+  o.p10 = c.p10
+  o.fd = fd
+  o.b = bytes_new(131072)
+  o
+
+# fd -1 keeps everything in the buffer.
+io out_flush (o: Out)
+  if o.fd < 0; return 0; end
+  p = bytes_ptr(o.b)
+  n = o.b.len
+  while n > 0 && o.bad == 0
+    k = io_write(o.fd, p, n)
+    if k <= 0; o.bad = 1; break; end
+    p += k
+    n -= k
+  end
+  bytes_clear(o.b)
+  0
+
+io out_raw (o: Out, p, n)
+  if o.fd < 0
+    bytes_push(o.b, p, n)
+  else
+    out_flush(o)
+    while n > 0 && o.bad == 0
+      k = io_write(o.fd, p, n)
+      if k <= 0
+        o.bad = 1
+        break
+      end
+      p += k
+      n -= k
+      o.pos = o.pos + k
+    end
+    return 0
+  end
+  o.pos = o.pos + n
+  0
+
+io out_bytes (o: Out, b: bytes)
+  out_raw(o, bytes_ptr(b), b.len)

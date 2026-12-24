@@ -1,0 +1,616 @@
+# format/parquet_write: frames as Parquet.
+
+use ../base/cell
+use ../base/flt
+use ../base/mem
+use ../base/view
+use ../codec/scratch
+use ../codec/snappy
+use ../geo/shape
+use ../geo/wkb
+use ../core/ctx
+use ../core/frame
+use ../core/pool
+use ./encode
+use ./out
+use ./parquet_meta
+use ./text_write
+use ./thrift
+
+const PQ_GROUP = 262144
+const PQ_PAGE = 32768
+
+# ---- column chunks --------------------------------------------------------
+
+# What the footer says about a chunk.
+struct ChunkInfo
+  # where pages start in the chunk; the dictionary is -1 if there is none
+  dict: i64
+  data: i64
+  # size before compression
+  raw: i64
+  # bounds as cells, NUL when unknown; extent and types of geometries
+  lo: i64
+  hi: i64
+  box: i64
+  kinds: i64
+end
+
+# What a worker needs to encode chunks: a page before and after compression, and
+# for dictionaries the values, the hash table and the number of each row's value.
+struct Writer
+  codec: Codec
+  body: bytes
+  page: i64
+  page_cap: i64
+  vals: i64
+  tab: i64
+  ids: i64
+end
+
+io writer_of (w: Worker) -> Writer
+  if w.writer == 0
+    wr = alloc Writer
+    wr.codec = codec_new
+    wr.body = bytes_new(65536)
+    wr.vals = buf_alloc((PQ_GROUP + 1) * 8 + PAD)
+    wr.tab = buf_alloc(DICT_MAX * 16 + PAD)
+    wr.ids = buf_alloc(PQ_GROUP * 8 + PAD)
+    w.writer = wr
+  end
+  w.writer
+
+# Note nulls, bounds, and for geometries their extent and types.
+io pq_survey (w: Worker, ch: WChunk, k: Col, d, n)
+  x: ChunkInfo = ch.own
+  nulls = 0
+  lo = NUL
+  hi = NUL
+  if k.ty == Ty.Geom
+    g = w.geo.sa
+    b = x.box
+    shape_reset(g)
+    for i in 0..n
+      v = ptr_read_i64(d, i << 3)
+      if v == NUL
+        nulls += 1
+        continue
+      end
+      p = sv_ptr(v)
+      x.kinds = x.kinds | (1 << geo_type(p))
+      wkb_extent(g, p)
+    end
+    ptr_write_i64(b, 0, g.x0)
+    ptr_write_i64(b, 8, g.x1)
+    ptr_write_i64(b, 16, g.y0)
+    ptr_write_i64(b, 24, g.y1)
+  elif k.ty == Ty.Str
+    for i in 0..n
+      v = ptr_read_i64(d, i << 3)
+      if v == NUL; nulls += 1
+      elif lo == NUL
+        lo = v
+        hi = v
+      elif sv_cmp(v, lo) < 0; lo = v
+      elif sv_cmp(v, hi) > 0; hi = v
+      end
+    end
+  else
+    flt = k.ty == Ty.Float
+    odd = 0
+    lo = MAXV + 1
+    if flt; lo = F_ABS; end
+    hi = NUL + 1
+    for i in 0..n
+      v = ptr_read_i64(d, i << 3)
+      if v == NUL
+        nulls += 1
+        continue
+      end
+      if flt
+        odd |= v == F_NAN
+        v = f_key(v)
+      end
+      if v < lo; lo = v; end
+      if v > hi; hi = v; end
+    end
+    if nulls == n || odd
+      lo = NUL
+      hi = NUL
+    elif flt
+      lo = f_key(lo)
+      hi = f_key(hi)
+    end
+  end
+  ch.nulls = nulls
+  x.lo = lo
+  x.hi = hi
+  0
+
+# Grow the extent in s by every coordinate of the WKB at p; returns its end.
+io wkb_extent (s: Shape, p) -> i64
+  t = geo_type(p)
+  if t == Gt.Point
+    if geo_empty(p) == 0; shape_grow_box(s, ptr_read_i64(p, 5), ptr_read_i64(p, 13)); end
+    return p + 21
+  end
+  k = rd_u32(p, 5)
+  p += 9
+  if t == Gt.Line
+    for i in 0..k; shape_grow_box(s, ptr_read_i64(p, i << 4), ptr_read_i64(p, (i << 4) + 8)); end
+    return p + (k << 4)
+  end
+  for i in 0..k
+    if t == Gt.Polygon
+      m = rd_u32(p, 0)
+      for q in 0..m; shape_grow_box(s, ptr_read_i64(p, 4 + (q << 4)), ptr_read_i64(p, 12 + (q << 4))); end
+      p += 4 + (m << 4)
+    else
+      p = wkb_extent(s, p)
+    end
+  end
+  p
+
+# Limits of a dictionary: entries, and bytes of text.
+const DICT_MAX = 32768
+const DICT_TEXT = 1048576
+
+# Try to number the distinct values among d[0..n]: their numbers go to `ids`, the
+# values to wr.vals. Returns how many there are, or 0 if a dictionary will not pay.
+io dict_try (wr: Writer, d, n, text) -> i64
+  ids = wr.ids
+  tab = wr.tab
+  mask = 2 * DICT_MAX - 1
+  mem_set(tab, 0, (mask + 1) << 3)
+  vals = wr.vals
+  nd = 0
+  size = 0
+  for i in 0..n
+    v = ptr_read_i64(d, i << 3)
+    if v == NUL; continue; end
+    h = (if text then sv_hash(v) else hash_mix(0, v) end) & mask
+    while 1
+      e = ptr_read_i64(tab, h << 3)
+      if e == 0
+        if nd == DICT_MAX || nd > 1024 && nd * 2 > i; return 0; end
+        if text
+          size += sv_len(v)
+          if size > DICT_TEXT; return 0; end
+        end
+        ptr_write_i64(vals, nd << 3, v)
+        nd += 1
+        e = nd
+        ptr_write_i64(tab, h << 3, e)
+        break
+      end
+      x = ptr_read_i64(vals, (e - 1) << 3)
+      if x == v; break; end
+      if text
+        if sv_eq(x, v); break; end
+      end
+      h = (h + 1) & mask
+    end
+    ptr_write_i64(ids, i << 3, e - 1)
+  end
+  nd
+
+# Append values, leaving out nulls, in PLAIN encoding.
+io pq_plain (b: bytes, k: Col, d, n)
+  if k.ty == Ty.Bool
+    acc = 0
+    at = 0
+    for i in 0..n
+      v = ptr_read_i64(d, i << 3)
+      if v == NUL; continue; end
+      acc |= v << at
+      at += 1
+      if at == 8
+        bytes_push_u8(b, acc)
+        acc = 0
+        at = 0
+      end
+    end
+    if at > 0; bytes_push_u8(b, acc); end
+    return 0
+  end
+  if is_view(k.ty)
+    for i in 0..n
+      v = ptr_read_i64(d, i << 3)
+      if v == NUL; continue; end
+      m = sv_len(v)
+      put_u32(b, m)
+      bytes_push(b, sv_ptr(v), m)
+    end
+    return 0
+  end
+  # Fixed width: make room first, then write in place.
+  z = if k.ty == Ty.Date then 4 else 8 end
+  at = b.len
+  room(b, n * z)
+  q = bytes_ptr(b) + at
+  up = 1
+  if k.ty == Ty.Time || k.ty == Ty.Utc; up = POW10[stamp_scale(k.scale) - k.scale]; end
+  j = 0
+  for i in 0..n
+    v = ptr_read_i64(d, i << 3)
+    if v == NUL; continue; end
+    v = v * up
+    if z == 4; ptr_write_i32(q, j << 2, v); else ptr_write_i64(q, j << 3, v); end
+    j += 1
+  end
+  bytes_cut(b, at + j * z)
+
+# Append a page: header, then `wr.body` compressed.
+io pq_put_page (wr: Writer, ch: WChunk, kind, n, enc)
+  x: ChunkInfo = ch.own
+  body = wr.body
+  n0 = body.len
+  need = snappy_bound(n0) + PAD
+  if need > wr.page_cap
+    wr.page_cap = need + need / 4
+    wr.page = buf_alloc(wr.page_cap)
+  end
+  m = snappy_enc(wr.codec, bytes_ptr(body), n0, wr.page)
+  b = ch.b
+  from = b.len
+  f = tw_i32(b, 0, 1, kind)
+  f = tw_i32(b, f, 2, n0)
+  f = tw_i32(b, f, 3, m)
+  tw_field(b, f, if kind == 2 then 7 else 5 end, Tt.Struct)
+  f = tw_i32(b, 0, 1, n)
+  f = tw_i32(b, f, 2, enc)
+  if kind == 0
+    f = tw_i32(b, f, 3, 3)
+    f = tw_i32(b, f, 4, 3)
+  end
+  bytes_push_u8(b, 0)
+  bytes_push_u8(b, 0)
+  x.raw = x.raw + b.len - from + n0
+  bytes_push(b, wr.page, m)
+  0
+
+io pq_encode (w: Worker, ch: WChunk, k: Col, d, n)
+  wr = writer_of(w)
+  if ch.own == 0
+    x = alloc ChunkInfo
+    x.box = buf_alloc(32)
+    ch.own = x
+  end
+  x: ChunkInfo = ch.own
+  x.raw = 0
+  x.kinds = 0
+  x.dict = -1
+  pq_survey(w, ch, k, d, n)
+  body = wr.body
+  nd = 0
+  if k.ty != Ty.Bool && k.ty != Ty.Geom && ch.nulls < n; nd = dict_try(wr, d, n, k.ty == Ty.Str); end
+  bw = 1
+  if nd > 0
+    while 1 << bw < nd; bw += 1; end
+    x.dict = ch.b.len
+    bytes_clear(body)
+    pq_plain(body, k, wr.vals, nd)
+    pq_put_page(wr, ch, 2, nd, 0)
+  end
+  x.data = ch.b.len
+  lo = 0
+  while lo < n
+    m = min(PQ_PAGE, n - lo)
+    q = d + (lo << 3)
+    bytes_clear(body)
+    there = m
+    if ch.nulls > 0
+      there = 0
+      for i in 0..m; there += ptr_read_i64(q, i << 3) != NUL; end
+    end
+    put_u32(body, 0)
+    if there == m
+      # A single run of ones.
+      tw_varint(body, m << 1)
+      bytes_push_u8(body, 1)
+    else
+      tw_varint(body, (((m + 7) >> 3) << 1) | 1)
+      put_nulls(body, q, m)
+    end
+    ptr_write_i32(bytes_ptr(body), 0, body.len - 4)
+    if nd > 0
+      bytes_push_u8(body, bw)
+      tw_varint(body, (((there + 7) >> 3) << 1) | 1)
+      put_packed(body, wr.ids + (lo << 3), q, m, bw)
+    else
+      pq_plain(body, k, q, m)
+    end
+    pq_put_page(wr, ch, 0, m, if nd > 0 then 8 else 0 end)
+    lo += m
+  end
+  0
+
+# The numbers of the rows that are not null, bw bits each, in groups of eight.
+io put_packed (b: bytes, ids, d, n, bw)
+  acc = 0
+  nb = 0
+  k = 0
+  for i in 0..n
+    if ptr_read_i64(d, i << 3) == NUL; continue; end
+    acc |= ptr_read_i64(ids, i << 3) << nb
+    nb += bw
+    k += 1
+    while nb >= 8
+      bytes_push_u8(b, acc & 255)
+      acc = acc >> 8
+      nb -= 8
+    end
+  end
+  while (k & 7) != 0
+    nb += bw
+    k += 1
+    while nb >= 8
+      bytes_push_u8(b, acc & 255)
+      acc = acc >> 8
+      nb -= 8
+    end
+  end
+  0
+
+# ---- metadata -------------------------------------------------------------
+
+io pq_elem_put (b: bytes, k: Col)
+  phys = match k.ty
+    Ty.Bool => Pt.Bool
+    Ty.Nil | Ty.Date => Pt.Int32
+    Ty.Float => Pt.Double
+    Ty.Str | Ty.Geom => Pt.Bytes
+    _ => Pt.Int64
+  end
+  f = tw_i32(b, 0, 1, phys)
+  f = tw_i32(b, f, 3, 1)
+  f = tw_bin(b, f, 4, bytes_ptr(k.name), k.name.len)
+  s = stamp_scale(k.scale)
+  match k.ty
+    Ty.Str =>
+      f = tw_i32(b, f, 6, 0)
+      pq_logic_put(b, f, 1)
+    Ty.Dec =>
+      f = tw_i32(b, f, 6, 5)
+      f = tw_i32(b, f, 7, k.scale)
+      f = tw_i32(b, f, 8, 18)
+      tw_field(b, f, 10, Tt.Struct)
+      tw_field(b, 0, 5, Tt.Struct)
+      f = tw_i32(b, 0, 1, k.scale)
+      f = tw_i32(b, f, 2, 18)
+      bytes_push_u8(b, 0)
+      bytes_push_u8(b, 0)
+    Ty.Date =>
+      f = tw_i32(b, f, 6, 6)
+      pq_logic_put(b, f, 6)
+    Ty.Nil => pq_logic_put(b, f, 11)
+    Ty.Time | Ty.Utc =>
+      if k.ty == Ty.Utc && s < 9; f = tw_i32(b, f, 6, 8 + s / 3); end
+      tw_field(b, f, 10, Tt.Struct)
+      tw_field(b, 0, 8, Tt.Struct)
+      f = tw_field(b, 0, 1, if k.ty == Ty.Utc then Tt.True else Tt.False end)
+      tw_field(b, f, 2, Tt.Struct)
+      pq_logic_end(b, s / 3)
+      bytes_push_u8(b, 0)
+      bytes_push_u8(b, 0)
+    _ => 0
+  end
+  bytes_push_u8(b, 0)
+  0
+
+# A logical type without parameters.
+io pq_logic_put (b: bytes, last, id)
+  tw_field(b, last, 10, Tt.Struct)
+  pq_logic_end(b, id)
+
+# Member `id` of a union, an empty struct, and the end of the union.
+io pq_logic_end (b: bytes, id)
+  tw_field(b, 0, id, Tt.Struct)
+  bytes_push_u8(b, 0)
+  bytes_push_u8(b, 0)
+  0
+
+# A bound in PLAIN encoding; returns 0 when it is better left out.
+io pq_stat (t: bytes, k: Col, v, upper) -> i64
+  bytes_clear(t)
+  if v == NUL; return 0; end
+  match k.ty
+    Ty.Str =>
+      n = sv_len(v)
+      if n > 64
+        # A prefix is still a lower bound, but not an upper one.
+        if upper; return 0; end
+        n = 64
+        while n > 0 && (ptr_read_u8(sv_ptr(v), n) & 0xC0) == 0x80; n -= 1; end
+      end
+      bytes_push(t, sv_ptr(v), n)
+    Ty.Bool => bytes_push_u8(t, v)
+    Ty.Date => put_u32(t, v)
+    Ty.Float =>
+      # A zero may stand for either sign.
+      if v == 0 && upper == 0; v = NUL; end
+      put_u64(t, v)
+    Ty.Time | Ty.Utc => put_u64(t, v * POW10[stamp_scale(k.scale) - k.scale])
+    Ty.Int | Ty.Dec => put_u64(t, v)
+    _ => return 0
+  end
+  1
+
+io pq_chunk_meta (b: bytes, ch: WChunk, k: Col, n, off)
+  x: ChunkInfo = ch.own
+  t = bytes_new(80)
+  tw_i64(b, 0, 2, 0)
+  tw_field(b, 2, 3, Tt.Struct)
+  phys = match k.ty
+    Ty.Bool => Pt.Bool
+    Ty.Nil | Ty.Date => Pt.Int32
+    Ty.Float => Pt.Double
+    Ty.Str | Ty.Geom => Pt.Bytes
+    _ => Pt.Int64
+  end
+  f = tw_i32(b, 0, 1, phys)
+  f = tw_list(b, f, 2, Tt.I32, if x.dict >= 0 then 3 else 2 end)
+  tw_int(b, 0)
+  tw_int(b, 3)
+  if x.dict >= 0; tw_int(b, 8); end
+  f = tw_list(b, f, 3, Tt.Bin, 1)
+  tw_varint(b, k.name.len)
+  bytes_push(b, k.name)
+  f = tw_i32(b, f, 4, 1)
+  f = tw_i64(b, f, 5, n)
+  f = tw_i64(b, f, 6, x.raw)
+  f = tw_i64(b, f, 7, ch.b.len)
+  f = tw_i64(b, f, 9, off + x.data)
+  if x.dict >= 0; f = tw_i64(b, f, 11, off + x.dict); end
+  f = tw_field(b, f, 12, Tt.Struct)
+  g = tw_i64(b, 0, 3, ch.nulls)
+  if pq_stat(t, k, x.hi, 1); g = tw_bin(b, g, 5, bytes_ptr(t), t.len); end
+  if pq_stat(t, k, x.lo, 0); g = tw_bin(b, g, 6, bytes_ptr(t), t.len); end
+  bytes_push_u8(b, 0)
+  if k.ty == Ty.Geom && fle(ptr_read_i64(x.box, 0), ptr_read_i64(x.box, 8))
+    tw_field(b, f, 17, Tt.Struct)
+    tw_field(b, 0, 1, Tt.Struct)
+    for i in 0..4
+      tw_field(b, i, i + 1, Tt.Double)
+      put_u64(b, ptr_read_i64(x.box, i << 3))
+    end
+    bytes_push_u8(b, 0)
+    bytes_push_u8(b, 0)
+  end
+  bytes_push_u8(b, 0)
+  bytes_push_u8(b, 0)
+  0
+
+# What GeoParquet wants to know about the geometry columns.
+io geo_json (c: Ctx, fr: Frame, kinds: vec, boxes, o: Out) -> bytes
+  b = bytes_new(256)
+  first = 1
+  for i in 0..fr.cols.len
+    k = fr.cols[i]
+    if k.ty != Ty.Geom; continue; end
+    if first
+      bytes_push(b, "{\"version\":\"1.1.0\",\"primary_column\":")
+      json_str(b, bytes_ptr(k.name), k.name.len)
+      bytes_push(b, ",\"columns\":{")
+    else
+      bytes_push_u8(b, ',')
+    end
+    first = 0
+    json_str(b, bytes_ptr(k.name), k.name.len)
+    bytes_push(b, ":{\"encoding\":\"WKB\",\"geometry_types\":[")
+    some = 0
+    for t in 1..8
+      if (kinds[i] >> t) & 1
+        if some; bytes_push_u8(b, ','); end
+        some = 1
+        bytes_push_u8(b, '"')
+        push_z(b, geo_label(t))
+        bytes_push_u8(b, '"')
+      end
+    end
+    bytes_push_u8(b, ']')
+    q = boxes + (i << 5)
+    known = fle(ptr_read_i64(q, 0), ptr_read_i64(q, 8))
+    if known
+      bytes_push(b, ",\"bbox\":[")
+      for t in 0..4
+        if t > 0; bytes_push_u8(b, ','); end
+        # xmin, ymin, xmax, ymax
+        f_put(b, o.p10, f_norm(ptr_read_i64(q, (if t == 1 then 2 elif t == 2 then 1 else t end) << 3)), o.num)
+      end
+      bytes_push_u8(b, ']')
+    end
+    if k.crs != 0 && k.crs.len > 0
+      if k.crs[0] == '{'
+        bytes_push(b, ",\"crs\":")
+        bytes_push(b, k.crs)
+      elif crs_lonlat(k.crs) == 0
+        bytes_push(c.note, fmt "the coordinate system of `{k.name:s}` is known only by name ({crs_name(k.crs):s}), which GeoParquet cannot store; it was left out\n")
+        bytes_push(b, ",\"crs\":null")
+      end
+    elif known && box_lonlat(q) == 0
+      # Leaving this out would claim longitudes and latitudes.
+      bytes_push(b, ",\"crs\":null")
+    end
+    bytes_push_u8(b, '}')
+  end
+  if first; return 0; end
+  bytes_push(b, "}}")
+  b
+
+io box_lonlat (q) -> i64
+  fle(F_180 ^ NUL, ptr_read_i64(q, 0)) && fle(ptr_read_i64(q, 8), F_180) && fle(F_90 ^ NUL, ptr_read_i64(q, 16)) && fle(ptr_read_i64(q, 24), F_90)
+
+io write_parquet (c: Ctx, fr: Frame, o: Out) -> i64
+  p: Pool = c.pool
+  nc = fr.cols.len
+  j = write_job(fr, fn_ref(pq_encode), PQ_GROUP)
+  groups = (fr.n + PQ_GROUP - 1) / PQ_GROUP
+  out_bytes(o, fmt "PAR1")
+  # Metadata of the row groups, collected as they are written.
+  rg = bytes_new(4096)
+  kinds = vec_new(nc)
+  boxes = buf_alloc(nc * 32 + 32)
+  for i in 0..nc
+    vec_push(kinds, 0)
+    ptr_write_i64(boxes, i << 5, F_INF)
+    ptr_write_i64(boxes, (i << 5) + 8, F_INF ^ NUL)
+    ptr_write_i64(boxes, (i << 5) + 16, F_INF)
+    ptr_write_i64(boxes, (i << 5) + 24, F_INF ^ NUL)
+  end
+  g = 0
+  while g < groups
+    k = write_groups(p, j, g)
+    for m in 0..k
+      n = min(PQ_GROUP, fr.n - (g + m) * PQ_GROUP)
+      total = 0
+      f = tw_list(rg, 0, 1, Tt.Struct, nc)
+      for i in 0..nc
+        ch = j.out[m * nc + i]
+        x: ChunkInfo = ch.own
+        total += x.raw
+        pq_chunk_meta(rg, ch, fr.cols[i], n, o.pos)
+        kinds[i] = kinds[i] | x.kinds
+        if fr.cols[i].ty == Ty.Geom
+          for t in 0..4
+            q = boxes + (i << 5) + (t << 3)
+            v = ptr_read_i64(x.box, t << 3)
+            ptr_write_i64(q, 0, if t & 1 then f_max(ptr_read_i64(q, 0), v) else f_min(ptr_read_i64(q, 0), v) end)
+          end
+        end
+        out_bytes(o, ch.b)
+      end
+      f = tw_i64(rg, f, 2, total)
+      f = tw_i64(rg, f, 3, n)
+      bytes_push_u8(rg, 0)
+    end
+    g += k
+  end
+  b = bytes_new(4096)
+  f = tw_i32(b, 0, 1, 2)
+  f = tw_list(b, f, 2, Tt.Struct, nc + 1)
+  h = tw_bin(b, 0, 4, "schema", 6)
+  tw_i32(b, h, 5, nc)
+  bytes_push_u8(b, 0)
+  for i in 0..nc; pq_elem_put(b, fr.cols[i]); end
+  f = tw_i64(b, f, 3, fr.n)
+  f = tw_list(b, f, 4, Tt.Struct, groups)
+  bytes_push(b, rg)
+  geo = geo_json(c, fr, kinds, boxes, o)
+  if geo != 0
+    f = tw_list(b, f, 5, Tt.Struct, 1)
+    h = tw_bin(b, 0, 1, "geo", 3)
+    tw_bin(b, h, 2, bytes_ptr(geo), geo.len)
+    bytes_push_u8(b, 0)
+  end
+  f = tw_bin(b, f, 6, "floe", 4)
+  # Bounds follow the order of the type.
+  f = tw_list(b, f, 7, Tt.Struct, nc)
+  for i in 0..nc; pq_logic_end(b, 1); end
+  bytes_push_u8(b, 0)
+  n = b.len
+  put_u32(b, n)
+  bytes_push(b, "PAR1")
+  out_bytes(o, b)
+  out_flush(o)
+  1

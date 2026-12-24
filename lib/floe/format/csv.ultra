@@ -1,0 +1,582 @@
+# format/csv: a streaming, parallel CSV reader.
+#
+# Workers take turns pulling blocks off one descriptor; each block is cut at a
+# record boundary and the tail carried into the next, so blocks always start
+# outside quotes and memory stays constant however large the file is.
+
+use ../base/cell
+use ../base/mem
+use ../base/num
+use ../base/view
+use ../core/ctx
+use ../core/pool
+use ../core/source
+use ../query/ast
+use ../engine/program
+use ../engine/stage
+
+# A file being read. Everything below `body` is guarded by `lock`.
+struct Csv
+  src: Src
+  sep: i64
+  # where records start, after the header
+  body: i64
+  fd: i64
+  mem: bytes
+  mpos: i64
+  # the end of the last block, which belongs to the next one
+  carry: i64
+  ncarry: i64
+  carry_cap: i64
+  eof: i64
+  # number of the next block
+  next: i64
+  lock: i64
+end
+
+# The block a worker is parsing.
+struct Block
+  w: Worker
+  buf: i64
+  cap: i64
+  # where parsing has got to, and the end
+  p: i64
+  e: i64
+  # Are there quotes in it?
+  hasq: i64
+  # the field last read: its text, and whether that was quoted
+  fp: i64
+  fl: i64
+  fq: i64
+  # Did a value not fit the type of its column?
+  dirty: i64
+end
+
+io block_of (w: Worker) -> Block
+  if w.block == 0
+    b = alloc Block
+    b.w = w
+    w.block = b
+  end
+  w.block
+
+# Go to the start of the file. Returns 0 on error.
+io csv_start (c: Ctx, s: Csv) -> i64
+  s.eof = 0
+  s.ncarry = 0
+  s.next = 0
+  s.mpos = 0
+  src_set_dirty(s.src, 0)
+  if s.mem != 0; return 1; end
+  if s.fd > 0; io_close(s.fd); end
+  s.fd = fd_open(s.src.path, 0)
+  if s.fd < 0; return fail(c, fmt "cannot open {s.src.path:s}"); end
+  1
+
+io csv_read (s: Csv, dst, cap) -> i64
+  if s.mem != 0
+    n = min(cap, s.mem.len - s.mpos)
+    if n > 0; mem_copy(dst, bytes_ptr(s.mem) + s.mpos, n); end
+    s.mpos = s.mpos + n
+    return n
+  end
+  io_read(s.fd, dst, cap)
+
+# Length of the longest prefix of p[0..n] that ends a record, or 0.
+io csv_cut (b: Block, p, n) -> i64
+  nl = n - 1
+  while nl >= 0 && ptr_read_u8(p, nl) != '\n'; nl -= 1; end
+  if nl < 0; return 0; end
+  b.hasq = mem_find_u8(p, n, '"') >= 0
+  if b.hasq == 0; return nl + 1; end
+  # An odd number of quotes before a newline means the newline is inside one.
+  q = mem_count_u8(p, nl + 1, '"')
+  while (q & 1) != 0
+    if ptr_read_u8(p, nl) == '"'; q -= 1; end
+    nl -= 1
+    while nl >= 0 && ptr_read_u8(p, nl) != '\n'
+      if ptr_read_u8(p, nl) == '"'; q -= 1; end
+      nl -= 1
+    end
+    if nl < 0; return 0; end
+  end
+  nl + 1
+
+# Load the next block. Returns 0 at end of input.
+io csv_next (b: Block, s: Csv) -> i64
+  w = b.w
+  spins = 0
+  while atomic_cas_i64(s, offsetof(Csv, lock), 0, 1) != 0
+    while atomic_load_i64(s, offsetof(Csv, lock)) != 0; spins = idle(w, spins); end
+  end
+  if s.eof
+    atomic_store_i64(s, offsetof(Csv, lock), 0)
+    return 0
+  end
+  have = s.ncarry
+  if b.cap < have + w.pool.block
+    b.cap = have + w.pool.block
+    b.buf = buf_alloc(b.cap + 64)
+  end
+  if have > 0; mem_copy(b.buf, s.carry, have); end
+  cut = 0
+  while cut == 0
+    while have < b.cap && s.eof == 0
+      got = csv_read(s, b.buf + have, b.cap - have)
+      if got <= 0; s.eof = 1; else have += got; end
+    end
+    if s.eof
+      if have > 0 && ptr_read_u8(b.buf, have - 1) != '\n'
+        ptr_write_u8(b.buf, have, '\n')
+        have += 1
+      end
+      b.hasq = mem_find_u8(b.buf, have, '"') >= 0
+      if b.hasq && (mem_count_u8(b.buf, have, '"') & 1) != 0; w.err = Er.Quote; end
+      cut = have
+      break
+    end
+    cut = csv_cut(b, b.buf, have)
+    if cut == 0
+      # One record longer than the buffer: grow and keep reading.
+      nb = buf_alloc(b.cap * 2 + 64)
+      mem_copy(nb, b.buf, have)
+      b.buf = nb
+      b.cap = b.cap * 2
+    end
+  end
+  tail = have - cut
+  if tail > s.carry_cap
+    s.carry_cap = tail * 2
+    s.carry = buf_alloc(s.carry_cap)
+  end
+  if tail > 0; mem_copy(s.carry, b.buf + cut, tail); end
+  s.ncarry = tail
+  w.morsel = s.next
+  s.next = s.next + 1
+  atomic_store_i64(s, offsetof(Csv, lock), 0)
+  b.p = b.buf
+  if w.morsel == 0; b.p = b.buf + s.body; end
+  b.e = b.buf + cut
+  w.seq = 0
+  cut > 0
+
+# Delimit the field at p, leaving its text in b.fp / b.fl / b.fq (quoted).
+# Returns the address of the separator or newline that ended it.
+io csv_field (b: Block, p, sep) -> i64
+  q = p
+  if ptr_read_u8(p, 0) == '"'
+    q = p + 1
+    esc = 0
+    while 1
+      k = mem_find_u8(q, b.e - q, '"')
+      if k < 0
+        b.w.err = Er.Quote
+        b.fl = 0
+        return b.e - 1
+      end
+      q += k
+      if ptr_read_u8(q, 1) != '"'; break; end
+      esc = 1
+      q += 2
+    end
+    b.fq = 1
+    b.fp = p + 1
+    b.fl = q - p - 1
+    if esc
+      d = arena_alloc(b.w.tmp, b.fl)
+      m = 0
+      i = 0
+      while i < b.fl
+        c = ptr_read_u8(b.fp, i)
+        ptr_write_u8(d, m, c)
+        m += 1
+        i += if c == '"' then 2 else 1 end
+      end
+      b.fp = d
+      b.fl = m
+    end
+    q += 1
+    if ptr_read_u8(q, 0) == '\r' && ptr_read_u8(q, 1) == '\n'; q += 1; end
+    c = ptr_read_u8(q, 0)
+    if c != sep && c != '\n'
+      b.w.err = Er.Quote
+      q += mem_find_u8(q, b.e - q, '\n')
+    end
+    return q
+  end
+  b.fq = 0
+  c = ptr_read_u8(q, 0)
+  while c != sep && c != '\n'
+    q += 1
+    c = ptr_read_u8(q, 0)
+  end
+  b.fp = p
+  b.fl = q - p
+  if c == '\n' && q > p && ptr_read_u8(q, -1) == '\r'; b.fl = q - p - 1; end
+  q
+
+# True when the current field stands for a missing value.
+io csv_missing (b: Block) -> i64
+  if b.fq; return 0; end
+  if b.fl == 0; return 1; end
+  t = b.w.ctx.null_tok
+  if t.len == 0; return 0; end
+  str_eq(b.fp, b.fl, bytes_ptr(t), t.len)
+
+# Everything the fast path declined: nulls, quotes, exponents, CRLF, and values
+# that do not fit the column's type (recorded in w.need for a widened rescan).
+io csv_slow (b: Block, sc: Scan, f, p, dst, reg) -> i64
+  w = b.w
+  s: Csv = sc.src.file
+  q = csv_field(b, p, s.sep)
+  nf = w.nf
+  if csv_missing(b)
+    ptr_write_i64(dst, 0, NUL)
+    nf[reg] = 1
+    return q
+  end
+  ty = ptr_read_i64(sc.act, f << 3)
+  if ty == Ty.Str
+    ptr_write_i64(dst, 0, sv_new(w.tmp, b.fp, b.fl))
+    return q
+  end
+  scale = ptr_read_i64(sc.scl, f << 3)
+  o = w.num
+  k = num_scan(b.fp, b.fl, o)
+  code = ty_code(k, o.scale)
+  v = OVF
+  if ty == Ty.Bool
+    if k == Ty.Bool; v = o.mant; end
+  elif (k == Ty.Int || k == Ty.Dec) && ty != Ty.Nil && o.scale <= scale
+    v = num_at(o, scale)
+    if v == OVF; code = Ty.Str; end
+    if o.lossy; ll = w.lossy; ll[f] = 1; end
+  end
+  if v == OVF
+    need = w.need
+    need[f] = ty_join(need[f], code)
+    b.dirty = 1
+    src_set_dirty(s.src, 1)
+    v = NUL
+    nf[reg] = 1
+  end
+  ptr_write_i64(dst, 0, v)
+  q
+
+io csv_skip_record (b: Block, p) -> i64
+  if b.hasq == 0; return p + mem_find_u8(p, b.e - p, '\n') + 1; end
+  while p < b.e
+    c = ptr_read_u8(p, 0)
+    if c == '\n'; return p + 1; end
+    if c == '"'
+      p += 1 + mem_find_u8(p + 1, b.e - p - 1, '"')
+    end
+    p += 1
+  end
+  p
+
+# Parse up to BATCH records into the registers named by `sc`; returns the count.
+io csv_batch (b: Block, sc: Scan) -> i64
+  w = b.w
+  s: Csv = sc.src.file
+  p = b.p
+  e = b.e
+  sep = s.sep
+  nf = sc.nf
+  act = sc.act
+  scl = sc.scl
+  regs = sc.reg
+  hasq = b.hasq
+  rp = vec_ptr(w.regs)
+  hastok = w.ctx.null_tok.len > 0
+  arena_reset(w.tmp)
+  nfl = w.nf
+  for f in 0..nf
+    if ptr_read_i64(act, f << 3) >= 0; nfl[ptr_read_i64(regs, f << 3)] = 0; end
+  end
+  n = 0
+  while p < e && n < BATCH
+    c = ptr_read_u8(p, 0)
+    if c == '\n'
+      p += 1
+      continue
+    end
+    if c == '\r' && ptr_read_u8(p, 1) == '\n'
+      p += 2
+      continue
+    end
+    f = 0
+    open = 1
+    while f < nf
+      ty = ptr_read_i64(act, f << 3)
+      if ty == Ty.Int || ty == Ty.Dec
+        reg = ptr_read_i64(regs, f << 3)
+        dst = ptr_read_i64(rp, reg << 3) + (n << 3)
+        q = p
+        neg = ptr_read_u8(q, 0) == '-'
+        q += neg
+        q0 = q
+        v = 0
+        d = ptr_read_u8(q, 0) - '0'
+        while ule(d, 9)
+          v = v * 10 + d
+          q += 1
+          d = ptr_read_u8(q, 0) - '0'
+        end
+        nd = q - q0
+        up = 0
+        if ty == Ty.Dec
+          up = ptr_read_i64(scl, f << 3)
+          if d == -2
+            q += 1
+            q1 = q
+            d = ptr_read_u8(q, 0) - '0'
+            while ule(d, 9)
+              v = v * 10 + d
+              q += 1
+              d = ptr_read_u8(q, 0) - '0'
+            end
+            nd += q - q1
+            up -= q - q1
+          end
+        end
+        t = d + '0'
+        if (t == sep || t == '\n') && nd > 0 && up >= 0 && nd + up <= 18 && (nd == 1 || ptr_read_u8(q0, 0) != '0' || ptr_read_u8(q0, 1) == '.')
+          if up > 0; v = v * POW10[up]; end
+          ptr_write_i64(dst, 0, if neg then -v else v end)
+          p = q
+        else
+          p = csv_slow(b, sc, f, p, dst, reg)
+        end
+      elif ty == Ty.Str && hastok == 0 && ptr_read_u8(p, 0) != '"'
+        reg = ptr_read_i64(regs, f << 3)
+        dst = ptr_read_i64(rp, reg << 3) + (n << 3)
+        q = p
+        c = ptr_read_u8(q, 0)
+        while c != sep && c != '\n'
+          q += 1
+          c = ptr_read_u8(q, 0)
+        end
+        m = q - p
+        if c == '\n' && m > 0 && ptr_read_u8(q, -1) == '\r'; m -= 1; end
+        if m == 0
+          ptr_write_i64(dst, 0, NUL)
+          nfl[reg] = 1
+        elif m < 0xFFFF
+          ptr_write_i64(dst, 0, (p << 16) | m)
+        else
+          ptr_write_i64(dst, 0, sv_new(w.tmp, p, m))
+        end
+        p = q
+      elif ty >= 0
+        reg = ptr_read_i64(regs, f << 3)
+        p = csv_slow(b, sc, f, p, ptr_read_i64(rp, reg << 3) + (n << 3), reg)
+      elif hasq && ptr_read_u8(p, 0) == '"'
+        p = csv_field(b, p, sep)
+      else
+        c = ptr_read_u8(p, 0)
+        while c != sep && c != '\n'
+          p += 1
+          c = ptr_read_u8(p, 0)
+        end
+      end
+      f += 1
+      if ptr_read_u8(p, 0) == '\n'
+        open = 0
+        p += 1
+        break
+      end
+      p += 1
+    end
+    # Short record: the missing fields are nulls.
+    while f < nf
+      if ptr_read_i64(act, f << 3) >= 0
+        reg = ptr_read_i64(regs, f << 3)
+        ptr_write_i64(ptr_read_i64(rp, reg << 3), n << 3, NUL)
+        nfl[reg] = 1
+      end
+      f += 1
+    end
+    if open; p = csv_skip_record(b, p); end
+    n += 1
+  end
+  b.p = p
+  n
+
+# Join the types of the values in b.p..b.e into w.need, for the fields `sc`
+# reads (all of them when sc is 0). `limit` bounds the bytes looked at.
+io csv_infer (b: Block, s: Csv, sc: Scan, limit)
+  w = b.w
+  p = b.p
+  e = min(b.e, p + limit)
+  need = w.need
+  nf = if sc == 0 then s.src.names.len else sc.nf end
+  while p < e
+    c = ptr_read_u8(p, 0)
+    if c == '\n' || c == '\r' && ptr_read_u8(p, 1) == '\n'
+      p += if c == '\n' then 1 else 2 end
+      continue
+    end
+    arena_reset(w.tmp)
+    f = 0
+    open = 1
+    while f < nf
+      p = csv_field(b, p, s.sep)
+      want = 1
+      if sc != 0; want = ptr_read_i64(sc.act, f << 3) >= 0; end
+      if want && need[f] != Ty.Str && csv_missing(b) == 0
+        k = num_scan(b.fp, b.fl, w.num)
+        # A quoted empty string is text, not a missing value.
+        if k == Ty.Nil; k = Ty.Str; end
+        need[f] = ty_join(need[f], ty_code(k, w.num.scale))
+      end
+      f += 1
+      if ptr_read_u8(p, 0) == '\n'
+        open = 0
+        p += 1
+        break
+      end
+      p += 1
+    end
+    if open; p = csv_skip_record(b, p); end
+  end
+  b.p = b.e
+  0
+
+io csv_sniff_sep (p, n) -> i64
+  best = ','
+  top = mem_count_u8(p, n, ',')
+  for i in 0..3
+    ch = if i == 0 then '\t' elif i == 1 then ';' else '|' end
+    k = mem_count_u8(p, n, ch)
+    if k > top
+      best = ch
+      top = k
+    end
+  end
+  best
+
+# Open a file (or "-" for stdin), read its header and infer types from a sample.
+# Every value is re-checked during the scan, so the sample is only a hint.
+io csv_open (c: Ctx, w: Worker, r: Src)
+  s = alloc Csv
+  s.src = r
+  r.file = s
+  r.scan = fn_ref(csv_scan)
+  r.learn = fn_ref(csv_learn)
+  path = r.path
+  b = block_of(w)
+  s.mem = r.mem
+  if csv_start(c, s) == 0; return 0; end
+  if csv_next(b, s) == 0; return fail(c, fmt "{path:s} is empty"); end
+  p = b.p
+  if ptr_read_u8(p, 0) == 0xEF && ptr_read_u8(p, 1) == 0xBB && ptr_read_u8(p, 2) == 0xBF; p += 3; end
+  s.sep = c.sep
+  if s.sep == 0; s.sep = csv_sniff_sep(p, mem_find_u8(p, b.e - p, '\n')); end
+  seen = map_new
+  while 1
+    p = csv_field(b, p, s.sep)
+    nm = str_dup(b.fp, b.fl)
+    if nm.len == 0; nm = fmt "column_{r.names.len + 1}"; end
+    base = nm
+    k = 1
+    while map_has(seen, nm)
+      k += 1
+      nm = fmt "{base:s}_{k}"
+    end
+    map_set_i64(seen, nm, 1)
+    vec_push(r.names, nm)
+    p += 1
+    if ptr_read_u8(p, -1) == '\n'; break; end
+  end
+  s.body = p - b.buf
+  b.p = p
+  need_reset(w, r.names.len)
+  csv_infer(b, s, 0, 262144)
+  need = w.need
+  for i in 0..r.names.len; vec_push(r.tys, need[i]); end
+  r.known = s.eof && r.size <= 262144
+  if w.err == Er.Quote; fail(c, fmt "{path:s}: malformed quoted field"); end
+  0
+
+# ---- the pipeline ---------------------------------------------------------
+
+# Stream the file through a stage, see Src.
+io csv_scan (c: Ctx, s: Src, st: Stage, tests: Vec<Expr>)
+  p: Pool = c.pool
+  if csv_start(c, s.file) == 0; return 0; end
+  par_run(p, fn_ref(job_csv), st, s.size < 2 * p.block)
+  0
+
+io job_csv (w: Worker, st: Stage)
+  sc = st.scan
+  s: Csv = sc.src.file
+  b = block_of(w)
+  stage_enter(w, st)
+  need_reset(w, sc.nf)
+  b.dirty = 0
+  while have_enough(st) == 0
+    if csv_next(b, s) == 0; break; end
+    start = b.p
+    if src_dirty(sc.src) != 0
+      # This pass is already void: only collect types for the restart.
+      csv_infer(b, s, sc, b.e - start)
+      continue
+    end
+    if sc.ncols == 0
+      n = csv_count(b)
+      if n >= 0
+        while n > 0
+          stage_run(w, st, 0, min(n, BATCH))
+          n -= BATCH
+        end
+        continue
+      end
+    end
+    while b.p < b.e
+      n = csv_batch(b, sc)
+      if b.dirty
+        b.p = start
+        b.dirty = 0
+        csv_infer(b, s, sc, b.e - start)
+        break
+      end
+      if n > 0; stage_run(w, st, 0, n); end
+    end
+  end
+  0
+
+# Look at every value for the types of the columns, see Src.
+io csv_learn (c: Ctx, s: Src) -> i64
+  if csv_start(c, s.file) == 0; return 0; end
+  par_run(c.pool, fn_ref(job_infer), s.file, 0)
+  1
+
+io job_infer (w: Worker, s: Csv)
+  b = block_of(w)
+  need_reset(w, s.src.names.len)
+  w.err = 0
+  while csv_next(b, s); csv_infer(b, s, 0, b.e - b.p); end
+  0
+
+# Records in the block when that is just its line count, else -1: quotes may
+# hide newlines, and blank lines are not records.
+io csv_count (b: Block) -> i64
+  p = b.p
+  n = b.e - p
+  if n == 0; return 0; end
+  if b.hasq || ptr_read_u8(p, 0) == '\n' || mem_find_u8(p, n, '\r') >= 0; return -1; end
+  # Newline mask of 8 bytes at a time; two in a row are a blank line. The mask
+  # can only err towards seeing one, which just takes the slow path.
+  prev = 0
+  bad = 0
+  i = 0
+  while i < n
+    x = ptr_read_i64(p, i) ^ 0x0A0A0A0A0A0A0A0A
+    m = (x - 0x0101010101010101) & (x ^ -1) & 0x8080808080808080
+    bad |= m & ((m << 8) | prev)
+    prev = ushr(m, 56)
+    i += 8
+  end
+  if bad; return -1; end
+  mem_count_u8(p, n, '\n')

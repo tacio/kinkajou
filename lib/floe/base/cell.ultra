@@ -1,0 +1,66 @@
+# base/cell: what a value is.
+#
+# Every column cell is one i64:
+#   Bool 0|1 · Int the value · Dec value * 10^scale · Float its IEEE-754 bits
+#   Str a packed string view · Geom a view of a geometry's WKB (see geo/wkb)
+#   Date days · Time, Utc seconds * 10^scale (see base/when)
+# NUL (i64 min) marks a missing value in all of them.
+
+const NUL = 1 << 63
+const OVF = (1 << 63) + 1
+
+# Numbers stay within +-2^62. That leaves room for the markers, lets two of
+# them be added without wrapping, and makes `r ^ (r << 1)` negative exactly when
+# a result has left the range.
+const MAXV = (1 << 62) - 1
+const MAX_SCALE = 9
+const DIV_SCALE = 6
+const NUM_LIMIT = 1000000000000000000
+const POW10 = [1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000, 10000000000, 100000000000, 1000000000000, 10000000000000, 100000000000000, 1000000000000000, 10000000000000000, 100000000000000000, 1000000000000000000]
+
+# ---- types ----------------------------------------------------------------
+
+enum Ty { Nil, Bool, Int, Dec, Str, Float, Date, Time, Utc, Geom }
+
+# Types whose cells are views into memory somewhere else.
+fn is_view (ty: i64) -> i64
+  return (ty == 4) | (ty == 9)
+end
+
+# A column type travels as one code: ty | scale << 8.
+fn ty_code (ty: i64, scale: i64) -> i64
+  return ty | (scale << 8)
+end
+
+# Smallest type that holds both. Nil is the identity, Str absorbs everything,
+# and Int widens to Dec. Order-independent, so parallel workers agree.
+fn ty_join (a: i64, b: i64) -> i64
+  ta = a & 255
+  tb = b & 255
+  num = (ta == 2 || ta == 3) && (tb == 2 || tb == 3)
+  dec = 3 | ((max (a >> 8) (b >> 8)) << 8)
+  return sel (a == b) a (sel (ta == 0) b (sel (tb == 0) a (sel num dec 4)))
+end
+
+io ty_put (b: bytes, ty, scale)
+  match ty
+    Ty.Nil => bytes_push(b, "null")
+    Ty.Bool => bytes_push(b, "bool")
+    Ty.Int => bytes_push(b, "int")
+    Ty.Dec =>
+      bytes_push(b, "dec(")
+      bytes_push_i64(b, scale)
+      bytes_push_u8(b, ')')
+    Ty.Str => bytes_push(b, "str")
+    Ty.Float => bytes_push(b, "float")
+    Ty.Date => bytes_push(b, "date")
+    Ty.Time => bytes_push(b, "time")
+    Ty.Utc => bytes_push(b, "utc")
+    _ => bytes_push(b, "geom")
+  end
+  0
+
+io ty_name (ty, scale) -> bytes
+  b = bytes_new(16)
+  ty_put(b, ty, scale)
+  b

@@ -1,0 +1,475 @@
+# engine/program: a run of streaming plan nodes as a program over registers.
+#
+# A register is a column of one batch. Compiling keeps an environment that says
+# which register holds which column; engine/stage executes the result.
+
+use ../base/cell
+use ../base/view
+use ../geo/shape
+use ../geo/wkb
+use ../core/ctx
+use ../core/frame
+use ../core/source
+use ../query/ast
+
+struct Ins
+  op: i64
+  dst: i64
+  a: i64
+  b: i64
+  c: i64
+  k: i64
+  m: i64
+  ex: Expr
+  live: vec
+  lazy: i64
+  # A literal geometry operand, decoded once.
+  prep: Shape
+  # Op.Probe: a reference to an `io (w: Worker, st: Stage, pc, n)` that matches
+  # the batch with the right side `join` of a join, and runs the program from
+  # pc + 1 over the result, as often as it takes.
+  probe: i64
+  join: i64
+end
+
+# A named value during compilation. `vol` marks text that points into memory
+# reused between batches, which sinks must copy.
+struct Slot
+  name: bytes
+  reg: i64
+  ty: i64
+  scale: i64
+  vol: i64
+  lit: Expr
+end
+
+# What to do with fields 0..nf-1: act is -1 to skip, else the column's Ty.
+struct Scan
+  src: Src
+  nf: i64
+  act: i64
+  reg: i64
+  scl: i64
+  ncols: i64
+end
+
+struct Stage
+  c: Ctx
+  # Non-zero while compiling code whose result may never be used.
+  lazy: i64
+  prog: Vec<Ins>
+  nregs: i64
+  cregs: vec
+  cvals: vec
+  env: Vec<Slot>
+  # Where rows come from: a file, or the columns of a frame. `feed` belongs to
+  # the reader of the file.
+  scan: Scan
+  feed: i64
+  frame: Frame
+  fcols: vec
+  # Where rows go: what the sink was compiled to, and references to its functions.
+  #
+  #   open    io (w: Worker, st: Stage)      Set up `w.sink`, once per worker.
+  #   take    io (w: Worker, st: Stage, n)   Take the n rows in the registers.
+  #   finish  io (c: Ctx, p: Pool, st: Stage) -> Frame
+  #           Put together what the workers have. The sink of a worker that never
+  #           ran is 0.
+  sink: i64
+  open: i64
+  take: i64
+  finish: i64
+  # Rows wanted, or 0 for all of them, and rows taken so far.
+  limit: i64
+  rows: i64
+end
+
+# ---- code generation ------------------------------------------------------
+
+io new_reg (st: Stage) -> i64
+  st.nregs = st.nregs + 1
+  st.nregs - 1
+
+io new_const (st: Stage, v) -> i64
+  r = new_reg(st)
+  vec_push(st.cregs, r)
+  vec_push(st.cvals, v)
+  r
+
+io emit (st: Stage, op, a, b, k, ex: Expr) -> Ins
+  i = alloc Ins
+  i.op = op
+  i.dst = new_reg(st)
+  i.a = a
+  i.b = b
+  i.k = k
+  i.ex = ex
+  i.lazy = st.lazy
+  vec_push(st.prog, i)
+  i
+
+io slot_new (name: bytes, reg, ty, scale, vol) -> Slot
+  s = alloc Slot
+  s.name = name
+  s.reg = reg
+  s.ty = ty
+  s.scale = scale
+  s.vol = vol
+  s
+
+io env_find (env: Vec<Slot>, name: bytes) -> Slot
+  for i in 0..env.len
+    if str_eq(env[i].name, name); return env[i]; end
+  end
+  0
+
+# Register holding `s` rescaled up to `scale`; literals are rescaled right here.
+io cg_scale (st: Stage, s: Slot, scale, ex: Expr) -> i64
+  k = scale - s.scale
+  if k <= 0 || s.ty == Ty.Nil; return s.reg; end
+  if s.lit != 0
+    v = s.lit.val
+    if v != NUL
+      if abs(v) > MAXV / POW10[k]
+        t = ex_text(ex)
+        fail(st.c, fmt "number out of range in `{t:s}`")
+        return s.reg
+      end
+      v = v * POW10[k]
+    end
+    return new_const(st, v)
+  end
+  emit(st, Op.Up, s.reg, s.reg, k, ex).dst
+
+# Like cg_scale, for operands that are only compared: too big is just big.
+io cg_cmp_scale (st: Stage, s: Slot, scale) -> i64
+  k = scale - s.scale
+  if k <= 0 || s.ty == Ty.Nil; return s.reg; end
+  i = emit(st, Op.Up, s.reg, s.reg, k, s.lit)
+  i.m = 1
+  i.dst
+
+# Register holding `s` as the given type, to which it is known to convert.
+# Without `ex` the value is only compared, so it may saturate.
+io cg_as (st: Stage, s: Slot, ty, scale, ex: Expr) -> i64
+  if s.ty == Ty.Nil; return s.reg; end
+  if ty == Ty.Float
+    if s.ty == Ty.Float; return s.reg; end
+    if s.lit != 0; return new_const(st, s.lit.fval); end
+    return emit(st, Op.ToFloat, s.reg, s.reg, s.scale, ex).dst
+  end
+  if ty >= Ty.Time && s.ty == Ty.Date
+    i = emit(st, Op.DateTime, s.reg, s.reg, scale, ex)
+    i.m = ex == 0
+    return i.dst
+  end
+  if ex == 0; return cg_cmp_scale(st, s, scale); end
+  cg_scale(st, s, scale, ex)
+
+io cg_from_f (st: Stage, reg, scale, mode, e: Expr) -> i64
+  i = emit(st, Op.FromF, reg, reg, scale, e)
+  i.m = mode
+  i.dst
+
+# + - * / % with a float on either side, or a date or time.
+io cg_arith (st: Stage, e: Expr, op, a: Slot, b: Slot) -> i64
+  if e.ty == Ty.Float
+    return emit(st, Op.FArith, cg_as(st, a, Ty.Float, 0, e), cg_as(st, b, Ty.Float, 0, e), op, e).dst
+  end
+  x = if b.ty == Ty.Time || b.ty == Ty.Utc then cg_as(st, a, b.ty, e.scale, e) else cg_scale(st, a, e.scale, e) end
+  y = if a.ty == Ty.Time || a.ty == Ty.Utc then cg_as(st, b, a.ty, e.scale, e) else cg_scale(st, b, e.scale, e) end
+  emit(st, op, x, y, 0, e).dst
+
+io cg_cmp (st: Stage, e: Expr, op, a: Slot, b: Slot) -> i64
+  vop = Op.CmpInt
+  x = a.reg
+  y = b.reg
+  if is_view(a.ty) || is_view(b.ty)
+    vop = Op.CmpStr
+  elif a.ty == Ty.Float || b.ty == Ty.Float
+    vop = Op.CmpFlt
+    x = cg_as(st, a, Ty.Float, 0, e)
+    y = cg_as(st, b, Ty.Float, 0, e)
+  else
+    s = max(a.scale, b.scale)
+    x = cg_as(st, a, b.ty, s, 0)
+    y = cg_as(st, b, a.ty, s, 0)
+  end
+  if op >= Op.Gt
+    t = x
+    x = y
+    y = t
+    op = if op == Op.Gt then Op.Lt else Op.Le end
+  end
+  emit(st, vop, x, y, op, e).dst
+
+# int(), dec() and float() of anything.
+io cg_to_num (st: Stage, e: Expr, a: Slot) -> i64
+  op = e.op
+  if a.ty == Ty.Nil; return a.reg; end
+  if a.ty == Ty.Str
+    i = emit(st, Op.Parse, a.reg, a.reg, e.scale, e)
+    i.m = if op == Op.ToFloat then 2 else op == Op.ToInt end
+    return i.dst
+  end
+  if op == Op.ToFloat; return cg_as(st, a, Ty.Float, 0, e); end
+  if a.ty == Ty.Float; return cg_from_f(st, a.reg, e.scale, op == Op.ToInt, e); end
+  if a.scale > e.scale
+    i = emit(st, Op.Down, a.reg, a.reg, a.scale - e.scale, e)
+    # Seconds before 1970 still belong to the second they are in.
+    i.m = if op == Op.ToInt then (if a.ty == Ty.Time || a.ty == Ty.Utc then 2 else 1 end) else 0 end
+    return i.dst
+  end
+  cg_scale(st, a, e.scale, e)
+
+io cg_to_time (st: Stage, e: Expr, a: Slot) -> i64
+  if a.ty == Ty.Nil; return a.reg; end
+  if a.ty == Ty.Str; return emit(st, e.op, a.reg, a.reg, if e.ty == Ty.Date then -1 else e.scale end, e).dst; end
+  if e.ty == Ty.Date
+    if a.ty == Ty.Time || a.ty == Ty.Utc; return emit(st, Op.TimeDate, a.reg, a.reg, a.scale, e).dst; end
+    return a.reg
+  end
+  if a.ty == Ty.Date; return cg_as(st, a, e.ty, e.scale, e); end
+  if a.scale > e.scale
+    i = emit(st, Op.Down, a.reg, a.reg, a.scale - e.scale, e)
+    i.m = 2
+    return i.dst
+  end
+  cg_scale(st, a, e.scale, e)
+
+# A relation between two geometries. The operand that is a literal goes second,
+# where it can be prepared.
+io cg_geo2 (st: Stage, e: Expr, a: Slot, b: Slot) -> i64
+  op = e.op
+  if op == Op.GeoContains
+    op = Op.Within
+    t = a
+    a = b
+    b = t
+  elif op != Op.Within && a.lit != 0
+    t = a
+    a = b
+    b = t
+  end
+  far = if op == Op.Near then cg_as(st, cg(st, e.args[2]), Ty.Float, 0, e) else -1 end
+  i = emit(st, op, a.reg, b.reg, 0, e)
+  i.c = far
+  if b.lit != 0 && b.ty == Ty.Geom
+    p = sv_ptr(b.lit.val)
+    if geo_type(p) != Gt.Collection
+      i.prep = shape_read(shape_new, p)
+      shape_index(i.prep)
+    end
+  end
+  i.dst
+
+io cg (st: Stage, e: Expr) -> Slot
+  if e.kind == Ex.Lit
+    s = slot_new(e.name, new_const(st, e.val), e.ty, e.scale, 0)
+    s.lit = e
+    return s
+  end
+  if e.kind == Ex.Col; return env_find(st.env, e.name); end
+  op = e.op
+  a = cg(st, e.args[0])
+  lazy = op == Op.If || op == Op.Coalesce || op == Op.And || op == Op.Or
+  st.lazy = st.lazy + lazy
+  b = if e.args.len > 1 then cg(st, e.args[1]) else a end
+  vol = a.vol | b.vol
+  r = 0
+  match op
+    Op.Add | Op.Sub =>
+      if e.ty == Ty.Str
+        r = emit(st, Op.Concat, a.reg, b.reg, 0, e).dst
+        vol = 1
+      else
+        r = cg_arith(st, e, op, a, b)
+      end
+    Op.Mod => r = cg_arith(st, e, op, a, b)
+    Op.Mul | Op.Div =>
+      if e.ty == Ty.Float; r = cg_arith(st, e, op, a, b)
+      elif op == Op.Mul; r = emit(st, op, a.reg, b.reg, a.scale + b.scale - e.scale, e).dst
+      else r = emit(st, op, a.reg, b.reg, e.scale - a.scale + b.scale, e).dst
+      end
+    Op.Eq | Op.Ne | Op.Lt | Op.Le | Op.Gt | Op.Ge =>
+      r = cg_cmp(st, e, op, a, b)
+      vol = 0
+    Op.Neg | Op.Abs =>
+      i = emit(st, if e.ty == Ty.Float then Op.FNeg else op end, a.reg, a.reg, 0, e)
+      i.m = op == Op.Abs
+      r = i.dst
+    Op.Sqrt => r = emit(st, op, cg_as(st, a, Ty.Float, 0, e), a.reg, 0, e).dst
+    Op.Round | Op.Floor | Op.Ceil =>
+      r = a.reg
+      if a.ty == Ty.Float
+        r = cg_from_f(st, a.reg, e.scale, if op == Op.Round then 0 elif op == Op.Floor then 2 else 3 end, e)
+      elif a.scale > e.scale
+        i = emit(st, Op.Down, a.reg, a.reg, a.scale - e.scale, e)
+        i.m = if op == Op.Round then 0 elif op == Op.Floor then 2 else 3 end
+        r = i.dst
+      end
+    Op.ToInt | Op.ToDec | Op.ToFloat =>
+      r = cg_to_num(st, e, a)
+      vol = 0
+    Op.ToDate | Op.ToTime | Op.ToUtc =>
+      r = cg_to_time(st, e, a)
+      vol = 0
+    Op.Year | Op.Month | Op.Day | Op.Hour =>
+      i = emit(st, if a.ty >= Ty.Date then Op.Part else op end, a.reg, a.reg, op, e)
+      i.m = if a.ty == Ty.Date then -1 else a.scale end
+      r = i.dst
+      vol = 0
+    Op.ToGeom =>
+      r = a.reg
+      if a.ty == Ty.Str
+        r = emit(st, op, a.reg, a.reg, 0, e).dst
+        vol = 1
+      end
+    Op.Point =>
+      r = emit(st, op, cg_as(st, a, Ty.Float, 0, e), cg_as(st, b, Ty.Float, 0, e), 0, e).dst
+      vol = 1
+    Op.Within | Op.GeoContains | Op.Meets | Op.Dist | Op.DistM | Op.Near =>
+      r = cg_geo2(st, e, a, b)
+      vol = 0
+    Op.ToStr =>
+      r = a.reg
+      if a.ty != Ty.Str && a.ty != Ty.Nil
+        i = emit(st, op, a.reg, a.reg, a.scale, e)
+        i.m = a.ty
+        r = i.dst
+        vol = 1
+      end
+    Op.If =>
+      x = cg(st, e.args[2])
+      rb = cg_as(st, b, e.ty, e.scale, e)
+      rx = cg_as(st, x, e.ty, e.scale, e)
+      st.lazy = st.lazy - 1
+      i = emit(st, op, a.reg, rb, 0, e)
+      i.c = rx
+      r = i.dst
+      vol = b.vol | x.vol
+    Op.Coalesce =>
+      rb = cg_as(st, b, e.ty, e.scale, e)
+      st.lazy = st.lazy - 1
+      r = emit(st, op, cg_as(st, a, e.ty, e.scale, e), rb, 0, e).dst
+    Op.And | Op.Or =>
+      st.lazy = st.lazy - 1
+      r = emit(st, op, a.reg, b.reg, 0, e).dst
+      vol = 0
+    Op.Slice =>
+      rx = if e.args.len > 2 then cg(st, e.args[2]).reg else -1 end
+      i = emit(st, op, a.reg, b.reg, 0, e)
+      i.c = rx
+      r = i.dst
+      vol = 1
+    Op.Lower | Op.Upper | Op.Trim | Op.GeoType | Op.Centroid | Op.Geohash =>
+      r = emit(st, op, a.reg, b.reg, 0, e).dst
+      vol = 1
+    _ =>
+      r = emit(st, op, a.reg, b.reg, 0, e).dst
+      if is_view(e.ty) == 0; vol = 0; end
+  end
+  slot_new(e.name, r, e.ty, e.scale, vol)
+
+# Keep only the slots named in `cols`, in that order.
+io env_keep (env: Vec<Slot>, cols: Vec<Col>) -> Vec<Slot>
+  out: Vec<Slot> = vec_new(cols.len + 1)
+  for i in 0..cols.len; vec_push(out, env_find(env, cols[i].name)); end
+  out
+
+io cg_live (env: Vec<Slot>) -> vec
+  live = vec_new(env.len + 1)
+  for i in 0..env.len
+    dup = 0
+    for j in 0..live.len
+      if live[j] == env[i].reg; dup = 1; end
+    end
+    if dup == 0; vec_push(live, env[i].reg); end
+  end
+  live
+
+io stage_new (c: Ctx) -> Stage
+  st = alloc Stage
+  st.c = c
+  st.prog = vec_new(16)
+  st.cregs = vec_new(8)
+  st.cvals = vec_new(8)
+  st.env = vec_new(8)
+  st
+
+io stage_sink (st: Stage, sink, open, take, finish)
+  st.sink = sink
+  st.open = open
+  st.take = take
+  st.finish = finish
+  0
+
+# Compile a filter, with or select onto the stage.
+io stage_add (st: Stage, nd: Node) -> i64
+  match nd.kind
+    Pk.Filter =>
+      p = cg(st, nd.pred)
+      st.env = env_keep(st.env, nd.out)
+      i = emit(st, Op.Filter, p.reg, p.reg, 0, nd.pred)
+      i.live = cg_live(st.env)
+    _ =>
+      env: Vec<Slot> = vec_new(8)
+      if nd.kind == Pk.With
+        for j in 0..st.env.len; vec_push(env, st.env[j]); end
+      end
+      for j in 0..nd.items.len
+        it = nd.items[j]
+        s = cg(st, it.ex)
+        if failed(st.c); return 0; end
+        ns = slot_new(it.name, s.reg, s.ty, s.scale, s.vol)
+        ns.ty = it.ex.ty
+        ns.scale = it.ex.scale
+        at = -1
+        for m in 0..env.len
+          if str_eq(env[m].name, it.name); at = m; end
+        end
+        if at < 0; vec_push(env, ns); else vec_set(env, at, ns); end
+        if nd.kind == Pk.With; st.env = env; end
+      end
+      st.env = env_keep(env, nd.out)
+  end
+  failed(st.c) == 0
+
+# ---- sources --------------------------------------------------------------
+
+# Registers for the columns of a file that the plan uses.
+io stage_scan (st: Stage, nd: Node)
+  s = nd.src
+  sc = alloc Scan
+  sc.src = s
+  nf = s.names.len
+  sc.act = buf_alloc(nf * 8 + 8)
+  sc.reg = buf_alloc(nf * 8 + 8)
+  sc.scl = buf_alloc(nf * 8 + 8)
+  for f in 0..nf
+    k = cols_find(nd.out, s.names[f])
+    if k == 0
+      ptr_write_i64(sc.act, f << 3, -1)
+    else
+      r = new_reg(st)
+      ptr_write_i64(sc.act, f << 3, k.ty)
+      ptr_write_i64(sc.reg, f << 3, r)
+      ptr_write_i64(sc.scl, f << 3, k.scale)
+      vec_push(st.env, slot_new(k.name, r, k.ty, k.scale, 1))
+      sc.nf = f + 1
+      sc.ncols = sc.ncols + 1
+    end
+  end
+  st.scan = sc
+  0
+
+# Registers for the columns of a frame.
+io stage_frame (st: Stage, fr: Frame, cols: Vec<Col>)
+  st.frame = fr
+  st.fcols = vec_new(cols.len + 1)
+  for i in 0..cols.len
+    k = cols_find(fr.cols, cols[i].name)
+    vec_push(st.env, slot_new(k.name, new_reg(st), k.ty, k.scale, 0))
+    vec_push(st.fcols, k.data)
+  end
+  0

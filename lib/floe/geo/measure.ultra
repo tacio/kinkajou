@@ -1,0 +1,212 @@
+# geo/measure: distances, lengths, areas and centroids, on the plane and on the
+# globe.
+
+use ../base/cell
+use ../base/flt
+use ./relate
+use ./shape
+
+# ---- distance -------------------------------------------------------------
+
+# Offer the point of segment q nearest to (x, y). `k` shrinks x distances, for
+# longitudes away from the equator.
+io try_segment (g: Geo, q, x, y, k)
+  ax = ptr_read_i64(q, 0)
+  ay = ptr_read_i64(q, 8)
+  dx = fmul(fsub(ptr_read_i64(q, 16), ax), k)
+  dy = fsub(ptr_read_i64(q, 24), ay)
+  px = fmul(fsub(x, ax), k)
+  py = fsub(y, ay)
+  l = fadd(fmul(dx, dx), fmul(dy, dy))
+  t = 0
+  if flt(0, l); t = f_max(0, f_min(F_ONE, fdiv(fadd(fmul(px, dx), fmul(py, dy)), l))); end
+  ex = fsub(px, fmul(t, dx))
+  ey = fsub(py, fmul(t, dy))
+  d = fadd(fmul(ex, ex), fmul(ey, ey))
+  if flt(d, g.best)
+    g.best = d
+    g.bx = x
+    g.by = y
+    if feq(t, F_ONE)
+      g.cx = ptr_read_i64(q, 16)
+      g.cy = ptr_read_i64(q, 24)
+    else
+      g.cx = fadd(ax, fmul(t, fsub(ptr_read_i64(q, 16), ax)))
+      g.cy = fadd(ay, fmul(t, dy))
+    end
+  end
+  0
+
+# Offer every corner of a against every edge of b.
+io try_shapes (g: Geo, a: Shape, b: Shape, sphere)
+  for i in 0..a.n
+    p = a.ed + (i << 5)
+    for e in 0..1 + (a.dim > 0)
+      x = ptr_read_i64(p, e << 4)
+      y = ptr_read_i64(p, (e << 4) + 8)
+      k = if sphere then f_cos(fmul(y, F_RAD)) else F_ONE end
+      for j in 0..b.n; try_segment(g, b.ed + (j << 5), x, y, k); end
+    end
+  end
+  0
+
+# Great-circle distance in metres between two points in degrees (haversine).
+io arc (ax, ay, bx, by) -> i64
+  s = f_sin(fmul(fmul(fsub(by, ay), F_RAD), F_HALF))
+  u = f_sin(fmul(fmul(fsub(bx, ax), F_RAD), F_HALF))
+  c = fmul(f_cos(fmul(ay, F_RAD)), f_cos(fmul(by, F_RAD)))
+  h = fadd(fmul(s, s), fmul(c, fmul(u, u)))
+  fmul(fmul(F_TWO, EARTH), f_asin(fsqrt(h)))
+
+# Shortest distance between a and b, 0 when they meet, NUL when one is empty.
+# On the sphere the nearest pair is found on a local flat map, then measured
+# along the great circle.
+io distance (g: Geo, a: Shape, b: Shape, sphere) -> i64
+  if a.n == 0 || b.n == 0; return NUL; end
+  if a.dim == 0 && b.dim == 0 && a.n == 1 && b.n == 1
+    g.bx = ptr_read_i64(a.ed, 0)
+    g.by = ptr_read_i64(a.ed, 8)
+    g.cx = ptr_read_i64(b.ed, 0)
+    g.cy = ptr_read_i64(b.ed, 8)
+  else
+    if meets(g, a, b); return 0; end
+    g.best = F_INF
+    try_shapes(g, a, b, sphere)
+    try_shapes(g, b, a, sphere)
+  end
+  if sphere; return arc(g.bx, g.by, g.cx, g.cy); end
+  f_hypot(fsub(g.cx, g.bx), fsub(g.cy, g.by))
+
+io f_hypot (x, y) -> i64
+  x = x & F_ABS
+  y = y & F_ABS
+  m = f_max(x, y)
+  if (m & F_ABS) == 0; return 0; end
+  if flt(m, 0x5F00000000000000) && flt(0x2000000000000000, m); return fsqrt(fadd(fmul(x, x), fmul(y, y))); end
+  x = fdiv(x, m)
+  y = fdiv(y, m)
+  fmul(m, fsqrt(fadd(fmul(x, x), fmul(y, y))))
+
+# Longitude and latitude in degrees?
+io on_globe (s: Shape) -> i64
+  if s.n == 0; return 1; end
+  fle(F_360 ^ NUL, s.x0) && fle(s.x1, F_360) && fle(F_90 ^ NUL, s.y0) && fle(s.y1, F_90)
+
+# ---- measures -------------------------------------------------------------
+
+io shape_length (s: Shape, sphere) -> i64
+  r = 0
+  if s.dim != 1; return 0; end
+  for i in 0..s.n
+    q = s.ed + (i << 5)
+    ax = ptr_read_i64(q, 0)
+    ay = ptr_read_i64(q, 8)
+    bx = ptr_read_i64(q, 16)
+    by = ptr_read_i64(q, 24)
+    r = fadd(r, if sphere then arc(ax, ay, bx, by) else f_hypot(fsub(bx, ax), fsub(by, ay)) end)
+  end
+  r
+
+# Twice the signed area of edges lo..hi, measured from their first corner.
+io ring_area (s: Shape, lo, hi, sphere) -> i64
+  r = 0
+  ox = ptr_read_i64(s.ed, lo << 5)
+  oy = ptr_read_i64(s.ed, (lo << 5) + 8)
+  sa = if sphere then f_sin(fmul(oy, F_RAD)) else 0 end
+  for i in lo..hi
+    q = s.ed + (i << 5)
+    ax = ptr_read_i64(q, 0)
+    ay = ptr_read_i64(q, 8)
+    bx = ptr_read_i64(q, 16)
+    by = ptr_read_i64(q, 24)
+    if sphere
+      # Exact for edges drawn straight on an equal-area cylindrical map.
+      sb = f_sin(fmul(by, F_RAD))
+      r = fadd(r, fmul(fmul(fsub(bx, ax), F_RAD), fadd(sa, sb)))
+      sa = sb
+    else
+      r = fadd(r, fsub(fmul(fsub(ax, ox), fsub(by, oy)), fmul(fsub(bx, ox), fsub(ay, oy))))
+    end
+  end
+  r
+
+io shape_area (s: Shape, sphere) -> i64
+  if s.dim != 2; return 0; end
+  r = 0
+  for k in 0..s.np
+    hi = if k + 1 < s.np then ptr_read_i64(s.ps, (k + 1) << 3) else s.n end
+    a = ring_area(s, ptr_read_i64(s.ps, k << 3), hi, sphere) & F_ABS
+    r = if ptr_read_i64(s.po, k << 3) then fadd(r, a) else fsub(r, a) end
+  end
+  r = fmul(f_max(0, r), F_HALF)
+  if sphere then fmul(fmul(r, EARTH), EARTH) else r end
+
+# Centre of mass into g.bx, g.by; 0 when s is empty.
+io centroid (g: Geo, s: Shape) -> i64
+  if s.n == 0; return 0; end
+  ox = ptr_read_i64(s.ed, 0)
+  oy = ptr_read_i64(s.ed, 8)
+  mode = s.dim
+  while 1
+    w = 0
+    sx = 0
+    sy = 0
+    for k in 0..s.np
+      lo = ptr_read_i64(s.ps, k << 3)
+      hi = if k + 1 < s.np then ptr_read_i64(s.ps, (k + 1) << 3) else s.n end
+      sign = F_ONE
+      if mode == 2
+        # Shells count up and holes down, whichever way they are drawn.
+        neg = ring_area(s, lo, hi, 0) < 0
+        if neg == (ptr_read_i64(s.po, k << 3) != 0); sign = F_ONE ^ NUL; end
+      end
+      for i in lo..hi
+        q = s.ed + (i << 5)
+        ax = fsub(ptr_read_i64(q, 0), ox)
+        ay = fsub(ptr_read_i64(q, 8), oy)
+        bx = fsub(ptr_read_i64(q, 16), ox)
+        by = fsub(ptr_read_i64(q, 24), oy)
+        m = match mode
+          2 => fmul(sign, fsub(fmul(ax, by), fmul(bx, ay)))
+          1 => f_hypot(fsub(bx, ax), fsub(by, ay))
+          _ => F_ONE
+        end
+        w = fadd(w, m)
+        sx = fadd(sx, fmul(m, fadd(ax, bx)))
+        sy = fadd(sy, fmul(m, fadd(ay, by)))
+      end
+    end
+    if (w & F_ABS) != 0; break; end
+    # A flat polygon is treated as its outline, a line of one point as that.
+    mode -= 1
+  end
+  div = if mode == 2 then fmul(w, 0x4008000000000000) else fmul(w, F_TWO) end
+  g.bx = f_norm(fadd(ox, fdiv(sx, div)))
+  g.by = f_norm(fadd(oy, fdiv(sy, div)))
+  1
+
+# A geohash of k letters. Bit by bit, halving the box, which stays exact in floats.
+io geohash_put (b: bytes, x, y, k)
+  lox = F_180 ^ NUL
+  hix = F_180
+  loy = F_90 ^ NUL
+  hiy = F_90
+  odd = 0
+  for i in 0..k
+    c = 0
+    for j in 0..5
+      if odd
+        m = fmul(fadd(loy, hiy), F_HALF)
+        up = fle(m, y)
+        if up; loy = m; else hiy = m; end
+      else
+        m = fmul(fadd(lox, hix), F_HALF)
+        up = fle(m, x)
+        if up; lox = m; else hix = m; end
+      end
+      c = c * 2 + up
+      odd = 1 - odd
+    end
+    bytes_push_u8(b, ptr_read_u8("0123456789bcdefghjkmnpqrstuvwxyz", c))
+  end
+  0

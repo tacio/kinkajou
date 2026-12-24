@@ -1,0 +1,104 @@
+# base/mem: buffers, byte strings and arenas.
+
+# ---- bytes ----------------------------------------------------------------
+
+io str_dup (p, n) -> bytes
+  b = bytes_new(n + 1)
+  if n > 0; bytes_push(b, p, n); end
+  b
+
+io push_z (b: bytes, z)
+  bytes_push(b, z, str_len(z))
+  0
+
+io grow_buf (p, old, new) -> i64
+  q = buf_alloc(new * 8)
+  if old > 0; mem_copy(q, p, old * 8); end
+  q
+
+io rd_u32 (p, off) -> i64
+  ptr_read_i32(p, off) & 0xFFFFFFFF
+
+io put_u32 (b: bytes, v)
+  bytes_push_u8(b, v & 255)
+  bytes_push_u8(b, (v >> 8) & 255)
+  bytes_push_u8(b, (v >> 16) & 255)
+  bytes_push_u8(b, (v >> 24) & 255)
+  0
+
+io put_u64 (b: bytes, v)
+  put_u32(b, v & 0xFFFFFFFF)
+  put_u32(b, ushr(v, 32))
+  0
+
+io bswap (v) -> i64
+  v = ((v & 0x00FF00FF00FF00FF) << 8) | (ushr(v, 8) & 0x00FF00FF00FF00FF)
+  v = ((v & 0x0000FFFF0000FFFF) << 16) | (ushr(v, 16) & 0x0000FFFF0000FFFF)
+  (v << 32) | ushr(v, 32)
+
+# ---- arenas ---------------------------------------------------------------
+
+# Bump allocator. `arena_reset` rewinds to the start of the newest chunk, which
+# is safe only when nothing allocated since the last reset is still referenced.
+struct Arena
+  cur: i64
+  lim: i64
+  base: i64
+  chunk: i64
+  # With a list of chunks (address, size) the arena can be used from the start
+  # again; `at` is the one in use.
+  all: vec
+  at: i64
+end
+
+# An arena that arena_rewind can empty without losing its memory.
+io arena_ring (chunk) -> Arena
+  a = arena_new(chunk)
+  a.all = vec_new(16)
+  a.at = -1
+  a
+
+io arena_rewind (a: Arena)
+  a.at = -1
+  a.cur = 0
+  a.lim = 0
+  0
+
+# Move on to the next chunk of a ring that has room for n bytes.
+io arena_next (a: Arena, n)
+  all = a.all
+  k = a.at + 1
+  while 2 * k < all.len && all[2 * k + 1] < n; k += 1; end
+  if 2 * k >= all.len
+    sz = max(a.chunk, n)
+    vec_push(all, buf_alloc(sz))
+    vec_push(all, sz)
+  end
+  a.at = k
+  a.cur = all[2 * k]
+  a.lim = a.cur + all[2 * k + 1]
+  0
+
+io arena_new (chunk) -> Arena
+  a = alloc Arena
+  a.chunk = chunk
+  a
+
+io arena_alloc (a: Arena, n) -> i64
+  n = (n + 7) & -8
+  if a.cur + n > a.lim && a.all != 0
+    arena_next(a, n)
+  elif a.cur + n > a.lim
+    sz = max(a.chunk, n)
+    a.base = buf_alloc(sz)
+    a.cur = a.base
+    a.lim = a.base + sz
+    if a.chunk < 4194304; a.chunk = a.chunk * 2; end
+  end
+  p = a.cur
+  a.cur = p + n
+  p
+
+io arena_reset (a: Arena)
+  a.cur = a.base
+  0

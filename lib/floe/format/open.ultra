@@ -1,0 +1,86 @@
+# format/open: which reader a file is for.
+
+use ../base/json
+use ../base/mem
+use ../core/ctx
+use ../core/pool
+use ../core/source
+use ../query/ast
+use ./arrow
+use ./csv
+use ./geojson
+use ./parquet
+
+enum Fk { Csv, Parquet, Arrow, ArrowStream, GeoJson }
+
+# The first bytes tell the formats apart, whatever the file is called.
+io sniff (s: Src) -> i64
+  h = buf_alloc(16)
+  n = min(s.size, 8)
+  src_pread(s, h, n, 0)
+  x = ptr_read_i64(h, 0)
+  y = x & 0xFFFFFFFF
+  # PAR1, or PARE when it is encrypted.
+  if y == 0x31524150 || y == 0x45524150; return Fk.Parquet; end
+  if x == 0x31574F525241 && s.size > 8; return Fk.Arrow; end
+  # A stream has no magic number, only the marker before the schema.
+  if y == 0xFFFFFFFF && x >> 32 > 0; return Fk.ArrowStream; end
+  # Nothing else that floe reads starts with a brace.
+  if js_peek(js_new(h, n)) == '{'; return Fk.GeoJson; end
+  Fk.Csv
+
+# Open the file of a scan and find out its columns: as a source to stream, or as a
+# frame when the format has to be read whole. Returns 0 on error.
+io src_open (c: Ctx, w: Worker, nd: Node) -> i64
+  s = src_new(nd.path)
+  nd.src = s
+  s.fd = -1
+  piped = str_eq(s.path, "-")
+  if piped
+    s.mem = io_read_all(0)
+    s.size = s.mem.len
+  else
+    s.size = path_stat(s.path)
+    if s.size == -2; return fail(c, fmt "{s.path:s} is a directory"); end
+    s.fd = fd_open(s.path, 0)
+    if s.fd < 0; return fail(c, fmt "cannot open {s.path:s}"); end
+  end
+  kind = sniff(s)
+  if kind == Fk.Parquet; return pq_open(c, s); end
+  if kind == Fk.Arrow || kind == Fk.ArrowStream; return ar_open(c, s, kind == Fk.Arrow); end
+  # The others do not read by position.
+  if piped == 0; io_close(s.fd); end
+  if kind == Fk.GeoJson
+    if piped == 0
+      s.mem = file_read(s.path)
+      if s.mem == 0; return fail(c, fmt "cannot read {s.path:s}"); end
+    end
+    if gj_sniff(bytes_ptr(s.mem), s.mem.len)
+      nd.src = 0
+      nd.frame = gj_open(c, w, s)
+      return nd.frame != 0
+    end
+    # Just a brace after all.
+    if piped == 0; s.mem = 0; end
+  end
+  csv_open(c, w, s)
+  failed(c) == 0
+
+# Open the sources a plan reads, so their schemas are known before binding.
+io plan_open (c: Ctx, w: Worker, pl: Plan) -> i64
+  for i in 0..pl.nodes.len
+    nd = pl.nodes[i]
+    if nd.kind == Pk.Scan && nd.src == 0 && nd.frame == 0
+      if nd.path[0] == '@'
+        frames: map = c.frames
+        nd.frame = map_get_i64(frames, str_dup(bytes_ptr(nd.path) + 1, nd.path.len - 1), 0)
+        if nd.frame == 0; return fail(c, fmt "no frame is registered as {nd.path:s}"); end
+      else
+        if src_open(c, w, nd) == 0; return 0; end
+      end
+    end
+    if nd.kind == Pk.Join
+      if plan_open(c, w, nd.right) == 0; return 0; end
+    end
+  end
+  1

@@ -1,0 +1,137 @@
+# engine/collect: the sink that keeps every row, in the order of the input.
+
+use ../base/cell
+use ../base/mem
+use ../base/view
+use ../core/ctx
+use ../core/frame
+use ../core/pool
+use ./program
+
+# One worker's rows, appended to pages: the address and the capacity of each, and
+# the rows in the last one. `segs` remembers which morsel each stretch came from,
+# as (morsel, page, first row, rows), so the final copy can restore input order.
+struct Rows
+  pages: vec
+  n: i64
+  segs: vec
+end
+
+# Compile the sink.
+io collect_add (st: Stage)
+  stage_sink(st, 0, fn_ref(collect_open), fn_ref(collect_take), fn_ref(collect_finish))
+
+io collect_open (w: Worker, st: Stage)
+  r = alloc Rows
+  r.pages = vec_new(16)
+  r.segs = vec_new(16)
+  w.sink = r
+  0
+
+io collect_take (w: Worker, st: Stage, n)
+  r: Rows = w.sink
+  env = st.env
+  pages = r.pages
+  done = 0
+  while done < n
+    cap = if pages.len == 0 then 0 else pages[pages.len - 1] end
+    if r.n == cap
+      cap = min(max(cap * 2, BATCH), 16384)
+      vec_push(pages, arena_alloc(w.keep, max(8, cap * 8 * env.len)))
+      vec_push(pages, cap)
+      r.n = 0
+    end
+    base = pages[pages.len - 2]
+    k = min(n - done, cap - r.n)
+    for c in 0..env.len
+      s = env[c]
+      src = w.regs[s.reg] + (done << 3)
+      dst = base + ((c * cap + r.n) << 3)
+      if s.vol && is_view(s.ty)
+        for i in 0..k; ptr_write_i64(dst, i << 3, sv_dup(w.keep, ptr_read_i64(src, i << 3))); end
+      else
+        mem_copy(dst, src, k << 3)
+      end
+    end
+    segs = r.segs
+    vec_push(segs, w.morsel)
+    vec_push(segs, pages.len - 2)
+    vec_push(segs, r.n)
+    vec_push(segs, k)
+    r.n = r.n + k
+    done += k
+  end
+  atomic_fetch_add_i64(st, offsetof(Stage, rows), n)
+  0
+
+struct ConcatJob
+  segs: vec
+  n: i64
+  cols: Vec<Col>
+end
+
+io job_concat (w: Worker, j: ConcatJob)
+  while 1
+    t = claim(w) * 5
+    if t >= j.segs.len; break; end
+    base = j.segs[t]
+    cap = j.segs[t + 1]
+    off = j.segs[t + 2]
+    at = j.segs[t + 4]
+    k = min(j.segs[t + 3], j.n - at)
+    if k <= 0; continue; end
+    for c in 0..j.cols.len
+      mem_copy(j.cols[c].data + (at << 3), base + ((c * cap + off) << 3), k << 3)
+    end
+  end
+  0
+
+io collect_finish (c: Ctx, p: Pool, st: Stage) -> Frame
+  rs: Vec<Rows> = vec_new(p.nw)
+  for i in 0..p.nw
+    if p.workers[i].sink != 0; vec_push(rs, p.workers[i].sink); end
+  end
+  top = 0
+  for i in 0..rs.len
+    segs = rs[i].segs
+    if segs.len > 0; top = max(top, segs[segs.len - 4] + 1); end
+  end
+  at = vec_new(top + 2)
+  for i in 0..top + 1; vec_push(at, 0); end
+  for i in 0..rs.len
+    segs = rs[i].segs
+    for t in 0..segs.len / 4; at[segs[t * 4] + 1] += segs[t * 4 + 3]; end
+  end
+  for i in 0..top; at[i + 1] += at[i]; end
+  j = alloc ConcatJob
+  j.segs = vec_new(64)
+  j.n = at[top]
+  if st.limit > 0; j.n = min(j.n, st.limit); end
+  for i in 0..rs.len
+    segs = rs[i].segs
+    pages = rs[i].pages
+    for t in 0..segs.len / 4
+      m = segs[t * 4]
+      pg = segs[t * 4 + 1]
+      k = segs[t * 4 + 3]
+      js = j.segs
+      vec_push(js, pages[pg])
+      vec_push(js, pages[pg + 1])
+      vec_push(js, segs[t * 4 + 2])
+      vec_push(js, k)
+      vec_push(js, at[m])
+      at[m] += k
+    end
+  end
+  fr = alloc Frame
+  fr.n = j.n
+  fr.cols = vec_new(st.env.len + 1)
+  for i in 0..st.env.len
+    s = st.env[i]
+    k = col_new(s.name, s.ty, s.scale)
+    k.data = buf_alloc(j.n * 8 + 8)
+    vec_push(fr.cols, k)
+  end
+  j.cols = fr.cols
+  par_run(p, fn_ref(job_concat), j, j.n < p.cutoff)
+  fr

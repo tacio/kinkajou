@@ -1,0 +1,189 @@
+# core/pool: a persistent worker pool.
+#
+# Workers live until the process exits, because `thread_join` unmaps a thread's
+# heap and results have to outlive the job that made them. A job is published
+# by bumping `epoch`; every worker runs it exactly once and bumps `done`. The
+# protocol is model-checked in models/pool.ultra.
+
+use ../base/mem
+use ../base/num
+use ../geo/shape
+use ../geo/wkb
+use ./ctx
+
+const BATCH = 1024
+const BLOCK = 262144
+const FRAME_MORSEL = 65536
+const CUTOFF = 32768
+const CACHED = 131072
+
+struct Pool
+  nw: i64
+  started: i64
+  job: i64
+  arg: i64
+  cutoff: i64
+  block: i64
+  morsel: i64
+  cached: i64
+  workers: Vec<Worker>
+  epoch: i64
+  done: i64
+  next: i64
+end
+
+enum Er { None, Quote, Overflow, Globe }
+
+struct Worker
+  id: i64
+  ctx: Ctx
+  pool: Pool
+  seen: i64
+  # The first thing that went wrong, and the expression to blame.
+  err: i64
+  err_ex: i64
+  # Where the batch comes from: the number of its morsel, and how many rows of
+  # the morsel came before it. Together they put results back in order.
+  morsel: i64
+  seq: i64
+  # Vector registers, and whether each may hold nulls in the current batch.
+  regs: vec
+  nf: vec
+  # Memory that lives as long as the session, and as long as the batch.
+  keep: Arena
+  tmp: Arena
+  # Scratch space for numbers, text and geometries.
+  num: Num
+  text: bytes
+  geo: Geo
+  gin: GeoIn
+  wkb: bytes
+  # What the values of each source column turned out to need: a type code, and
+  # whether decimals were cut off.
+  need: vec
+  lossy: vec
+  # For sleeping, see idle.
+  pfd: i64
+  pfds: i64
+  pevs: i64
+  # State that belongs to other modules. Each makes its own on first use, on the
+  # worker's thread, and is alone in knowing what it is: the sink of the running
+  # stage, engine/stage, engine/geo_join, format/csv, format/convert and
+  # format/parquet_write.
+  sink: i64
+  lanes: i64
+  hits: i64
+  block: i64
+  reader: i64
+  writer: i64
+end
+
+# Allocated on the worker's own thread so hot fields never share a cache line.
+io worker_init (w: Worker)
+  w.regs = vec_new(64)
+  w.nf = vec_new(64)
+  w.keep = arena_new(65536)
+  w.tmp = arena_new(65536)
+  w.num = alloc Num
+  w.text = bytes_new(256)
+  w.geo = geo_new
+  w.gin = alloc GeoIn
+  w.gin.p10 = w.ctx.p10
+  w.wkb = bytes_new(256)
+  w.need = vec_new(64)
+  w.lossy = vec_new(64)
+  w.pfd = net_poll_new
+  w.pfds = buf_alloc(64)
+  w.pevs = buf_alloc(64)
+  0
+
+const SPINS = 20000
+
+# One turn of a waiting loop: spin at first, then sleep in 1 ms steps. Ultra has
+# neither futexes nor a sleep yet; an empty poll does the job. A spinning
+# hyperthread slows down the very thread it is waiting for, so give up early.
+io idle (w: Worker, spins) -> i64
+  if spins >= SPINS; net_poll_wait(w.pfd, w.pfds, w.pevs, 1); end
+  spins + 1
+
+io worker_main (wp) -> i64
+  w: Worker = wp
+  p = w.pool
+  worker_init(w)
+  while 1
+    spins = 0
+    while atomic_load_i64(p, offsetof(Pool, epoch)) == w.seen
+      spins = idle(w, spins)
+    end
+    w.seen = w.seen + 1
+    fn_call(p.job, w, p.arg)
+    atomic_fetch_add_i64(p, offsetof(Pool, done), 1)
+  end
+  0
+
+io pool_new (c: Ctx) -> Pool
+  p = alloc Pool
+  n = cpu_count
+  if c.threads > 0; n = min(n, c.threads); end
+  p.nw = max(1, n)
+  p.cutoff = CUTOFF
+  p.block = BLOCK
+  p.morsel = FRAME_MORSEL
+  p.cached = CACHED
+  p.workers = vec_new(p.nw)
+  for i in 0..p.nw
+    w = alloc Worker
+    w.id = i
+    w.ctx = c
+    w.pool = p
+    vec_push(p.workers, w)
+  end
+  worker_init(p.workers[0])
+  p
+
+io pool_start (p: Pool)
+  p.started = 1
+  up = 1
+  for i in 1..p.nw
+    if thread_spawn(worker_main, p.workers[i]) == 0; break; end
+    up += 1
+  end
+  # Single-threaded targets (WASM) refuse to spawn; run everything inline there.
+  p.nw = up
+  0
+
+# Run a job on every worker and wait: a reference to an `io (w: Worker, arg)`,
+# which claims its tasks. Small jobs pass solo=1 and skip the wake-up.
+io par_run (p: Pool, job, arg, solo)
+  if solo == 0 && p.started == 0 && p.nw > 1; pool_start(p); end
+  atomic_store_i64(p, offsetof(Pool, next), 0)
+  if solo || p.nw == 1
+    fn_call(job, p.workers[0], arg)
+    return 0
+  end
+  p.job = job
+  p.arg = arg
+  atomic_store_i64(p, offsetof(Pool, done), 0)
+  atomic_fetch_add_i64(p, offsetof(Pool, epoch), 1)
+  fn_call(job, p.workers[0], arg)
+  while atomic_load_i64(p, offsetof(Pool, done)) < p.nw - 1
+    0
+  end
+  0
+
+# Claim the next task index of the current job.
+io claim (w: Worker) -> i64
+  p = w.pool
+  atomic_fetch_add_i64(p, offsetof(Pool, next), 1)
+
+# Forget what the workers learned about the n columns of a source.
+io need_reset (w: Worker, n)
+  need = w.need
+  lossy = w.lossy
+  vec_clear(need)
+  vec_clear(lossy)
+  for i in 0..n
+    vec_push(need, 0)
+    vec_push(lossy, 0)
+  end
+  0

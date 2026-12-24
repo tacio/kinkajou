@@ -1,0 +1,96 @@
+# format/encode: encoding columns in parallel, for the binary formats.
+#
+# Rows are cut into groups. Encoding a column of a group is one task; the tasks
+# of a few groups run at a time, and their output is then written in order.
+
+use ../base/cell
+use ../core/frame
+use ../core/pool
+
+# One column of one group, encoded.
+struct WChunk
+  b: bytes
+  nulls: i64
+  # what the format wants to remember
+  own: i64
+end
+
+# `encode` refers to an `io (w: Worker, ch: WChunk, k: Col, d, n)` that appends n
+# cells of column k at d to ch.b. A group has `size` rows.
+struct WriteJob
+  fr: Frame
+  encode: i64
+  size: i64
+  first: i64
+  n: i64
+  out: Vec<WChunk>
+end
+
+io wchunk_new () -> WChunk
+  ch = alloc WChunk
+  ch.b = bytes_new(65536)
+  ch
+
+# Decimals that a timestamp of this scale is written with.
+io stamp_scale (s) -> i64
+  if s <= 3 then 3 elif s <= 6 then 6 else 9 end
+
+# Extend b by n bytes, to be written in place.
+io room (b: bytes, n)
+  z = "................................................................................................................................"
+  while n > 0
+    k = min(n, 128)
+    bytes_push(b, z, k)
+    n -= k
+  end
+  0
+
+io bytes_cut (b: bytes, n)
+  # The length is the second word of the header.
+  ptr_write_i64(b, 8, n)
+  0
+
+# A bit per row, lowest first: 1 where there is a value.
+io put_nulls (b: bytes, d, n)
+  i = 0
+  while i < n
+    acc = 0
+    for j in 0..min(8, n - i); acc |= (ptr_read_i64(d, (i + j) << 3) != NUL) << j; end
+    bytes_push_u8(b, acc)
+    i += 8
+  end
+  0
+
+io job_encode (w: Worker, j: WriteJob)
+  nc = j.fr.cols.len
+  while 1
+    i = claim(w)
+    if i >= j.n; break; end
+    k = j.fr.cols[i % nc]
+    lo = (j.first + i / nc) * j.size
+    n = min(j.size, j.fr.n - lo)
+    ch = j.out[i]
+    bytes_clear(ch.b)
+    fn_call(j.encode, w, ch, k, k.data + (lo << 3), n)
+  end
+  0
+
+# Encode the next few groups of a frame, from `first` on, into j.out. Returns how
+# many.
+io write_groups (p: Pool, j: WriteJob, first)
+  nc = j.fr.cols.len
+  j.first = first
+  groups = (j.fr.n + j.size - 1) / j.size
+  k = min(groups - first, 1 + 2 * p.nw / nc)
+  j.n = k * nc
+  while j.out.len < j.n; vec_push(j.out, wchunk_new); end
+  par_run(p, fn_ref(job_encode), j, j.fr.n * nc < p.cutoff)
+  k
+
+io write_job (fr: Frame, encode, size) -> WriteJob
+  j = alloc WriteJob
+  j.fr = fr
+  j.encode = encode
+  j.size = size
+  j.out = vec_new(16)
+  j

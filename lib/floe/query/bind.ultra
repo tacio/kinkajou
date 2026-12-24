@@ -1,0 +1,198 @@
+# query/bind: every node's output columns.
+
+use ../base/cell
+use ../geo/wkb
+use ../core/ctx
+use ../core/frame
+use ./ast
+use ./types
+
+io has_name (cols: Vec<Col>, name: bytes) -> i64
+  cols_find(cols, name) != 0
+
+io put_col (c: Ctx, out: Vec<Col>, name: bytes, ty, scale, crs: bytes)
+  if has_name(out, name); return fail(c, fmt "duplicate column `{name:s}`"); end
+  k = col_new(name, ty, scale)
+  k.crs = crs
+  vec_push(out, k)
+  1
+
+# Compute every node's output schema, resolving names and checking types.
+io plan_bind (c: Ctx, pl: Plan) -> i64
+  cols: Vec<Col> = vec_new(8)
+  for i in 0..pl.nodes.len
+    nd = pl.nodes[i]
+    out: Vec<Col> = vec_new(8)
+    match nd.kind
+      Pk.Scan =>
+        if nd.frame != 0
+          fc = nd.frame.cols
+          for j in 0..fc.len
+            if nd.need == 0 || map_has(nd.need, fc[j].name); vec_push(out, fc[j]); end
+          end
+        else
+          s = nd.src
+          for j in 0..s.names.len
+            if nd.need == 0 || map_has(nd.need, s.names[j])
+              code = s.tys[j]
+              k = col_new(s.names[j], code & 255, code >> 8)
+              if s.crs != 0; k.crs = s.crs[j]; end
+              vec_push(out, k)
+            end
+          end
+        end
+      Pk.Filter =>
+        if ex_type(c, nd.pred, cols) == 0; return 0; end
+        if want(c, nd.pred, nd.pred.ty == Ty.Bool || nd.pred.ty == Ty.Nil, fmt "filter needs a condition, got {ty_name(nd.pred.ty, nd.pred.scale):s}") == 0; return 0; end
+        out = cols
+      Pk.With =>
+        for j in 0..cols.len; vec_push(out, cols[j]); end
+        for j in 0..nd.items.len
+          it = nd.items[j]
+          # Later items see earlier ones, so `with a = .., b = a + 1` works.
+          if ex_type(c, it.ex, out) == 0; return 0; end
+          k = col_new(it.name, it.ex.ty, it.ex.scale)
+          k.crs = it.ex.crs
+          at = -1
+          for m in 0..out.len
+            if str_eq(out[m].name, it.name); at = m; end
+          end
+          if at < 0; vec_push(out, k); else vec_set(out, at, k); end
+        end
+      Pk.Select =>
+        for j in 0..nd.items.len
+          it = nd.items[j]
+          if ex_type(c, it.ex, cols) == 0; return 0; end
+          if put_col(c, out, it.name, it.ex.ty, it.ex.scale, it.ex.crs) == 0; return 0; end
+        end
+      Pk.Drop =>
+        # Becomes a select of everything else.
+        gone = map_new
+        for j in 0..nd.items.len
+          if has_name(cols, nd.items[j].name) == 0; return no_column(c, cols, nd.items[j].name); end
+          map_set_i64(gone, nd.items[j].name, 1)
+        end
+        nd.kind = Pk.Select
+        nd.items = vec_new(cols.len)
+        for j in 0..cols.len
+          if map_has(gone, cols[j].name) == 0
+            vec_push(nd.items, item_new(cols[j].name, ex_col(cols[j].name)))
+            vec_push(out, cols[j])
+          end
+        end
+      Pk.Rename =>
+        ren: Vec<Item> = nd.items
+        nd.kind = Pk.Select
+        nd.items = vec_new(cols.len)
+        for j in 0..ren.len
+          if has_name(cols, ren[j].ex.name) == 0; return no_column(c, cols, ren[j].ex.name); end
+        end
+        for j in 0..cols.len
+          nm = cols[j].name
+          for m in 0..ren.len
+            if str_eq(ren[m].ex.name, cols[j].name); nm = ren[m].name; end
+          end
+          vec_push(nd.items, item_new(nm, ex_col(cols[j].name)))
+          if put_col(c, out, nm, cols[j].ty, cols[j].scale, cols[j].crs) == 0; return 0; end
+        end
+      Pk.Group =>
+        if nd.n
+          for j in 0..cols.len; vec_push(nd.keys, item_new(cols[j].name, ex_col(cols[j].name))); end
+          nd.n = 0
+        end
+        for j in 0..nd.keys.len
+          k = cols_find(cols, nd.keys[j].name)
+          if k == 0; return no_column(c, cols, nd.keys[j].name); end
+          if put_col(c, out, k.name, k.ty, k.scale, k.crs) == 0; return 0; end
+        end
+        for j in 0..nd.items.len
+          it = nd.items[j]
+          if ex_type(c, it.ex, cols) == 0; return 0; end
+          if put_col(c, out, it.name, it.ex.ty, it.ex.scale, it.ex.crs) == 0; return 0; end
+        end
+      Pk.Join =>
+        if plan_bind(c, nd.right) == 0; return 0; end
+        if bind_join(c, nd, cols, out) == 0; return 0; end
+      _ =>
+        if nd.kind == Pk.Sort
+          for j in 0..nd.items.len
+            k = cols_find(cols, nd.items[j].name)
+            if k == 0; return no_column(c, cols, nd.items[j].name); end
+            if k.ty == Ty.Geom; return fail(c, fmt "cannot sort by `{k.name:s}`: geometries have no order"); end
+          end
+        end
+        out = cols
+    end
+    if nd.need != 0 && nd.kind != Pk.Scan; out = live_cols(out, nd.need); end
+    nd.out = out
+    cols = out
+  end
+  1
+
+io live_cols (cols: Vec<Col>, need: map) -> Vec<Col>
+  out: Vec<Col> = vec_new(cols.len + 1)
+  for i in 0..cols.len
+    if map_has(need, cols[i].name); vec_push(out, cols[i]); end
+  end
+  out
+
+# Left columns, then the right side's non-key columns; clashes get `_right`.
+io bind_join (c: Ctx, nd: Node, cols: Vec<Col>, out: Vec<Col>) -> i64
+  rc = plan_out(nd.right)
+  # The hidden left operand of a spatial join ends here.
+  for j in 0..cols.len
+    if cols[j].name[0] != '#' || nd.geo == 0; vec_push(out, cols[j]); end
+  end
+  if nd.geo != 0
+    if bind_geo(c, nd, cols, rc) == 0; return 0; end
+  end
+  for j in 0..nd.keys.len
+    if nd.geo != 0; break; end
+    lk = cols_find(cols, nd.keys[j].name)
+    if lk == 0; return no_column(c, cols, nd.keys[j].name); end
+    rk = cols_find(rc, nd.keys[j].ex.name)
+    if rk == 0; return no_column(c, rc, nd.keys[j].ex.name); end
+    num = (lk.ty == Ty.Int || lk.ty == Ty.Dec || lk.ty == Ty.Float) && (rk.ty == Ty.Int || rk.ty == Ty.Dec || rk.ty == Ty.Float)
+    if num == 0 && lk.ty != rk.ty && lk.ty != Ty.Nil && rk.ty != Ty.Nil
+      c.type_err = 1
+      return fail(c, fmt "join key types differ: `{lk.name:s}` is {ty_name(lk.ty, lk.scale):s}, `{rk.name:s}` is {ty_name(rk.ty, rk.scale):s}")
+    end
+  end
+  if nd.how >= Jk.Semi; return 1; end
+  for j in 0..rc.len
+    if join_is_key(nd, rc[j].name) == 0
+      if put_col(c, out, join_name(cols, rc[j].name), rc[j].ty, rc[j].scale, rc[j].crs) == 0; return 0; end
+    end
+  end
+  1
+
+# Check the predicate of a spatial join: its first argument against the left
+# columns, its second against the right ones.
+io bind_geo (c: Ctx, nd: Node, cols: Vec<Col>, rc: Vec<Col>) -> i64
+  a = cols_find(cols, nd.keys[0].name)
+  if a == 0; return no_column(c, cols, nd.keys[0].name); end
+  b = cols_find(rc, nd.keys[0].ex.name)
+  if b == 0; return no_column(c, rc, nd.keys[0].ex.name); end
+  t = ex_text(nd.geo)
+  for i in 0..2
+    k = if i == 0 then a else b end
+    if k.ty != Ty.Geom && k.ty != Ty.Nil
+      c.type_err = 1
+      return fail(c, fmt "expected a geometry, got {ty_name(k.ty, k.scale):s} in `{t:s}`; geom() reads WKT, point(x, y) makes a point")
+    end
+  end
+  if crs_differ(a.crs, b.crs); return fail(c, crs_clash(nd.geo, a.crs, b.crs)); end
+  if nd.geo.op != Op.Near; return 1; end
+  on_earth(c, nd.geo, a.crs) && on_earth(c, nd.geo, b.crs)
+
+# Is `name` a right column that the left key makes redundant?
+io join_is_key (nd: Node, name: bytes) -> i64
+  if nd.geo != 0; return 0; end
+  for j in 0..nd.keys.len
+    if str_eq(nd.keys[j].ex.name, name); return 1; end
+  end
+  0
+
+io join_name (left: Vec<Col>, name: bytes) -> bytes
+  if has_name(left, name); return fmt "{name:s}_right"; end
+  name

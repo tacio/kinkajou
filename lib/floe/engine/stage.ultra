@@ -1,0 +1,212 @@
+# engine/stage: running a program, batch by batch.
+
+use ../base/cell
+use ../base/mem
+use ../core/pool
+use ../query/ast
+use ./geo_kernels
+use ./kernels
+use ./program
+
+# Scratch space for one batch.
+struct Lanes
+  # rows that pass a filter
+  sel: i64
+  # Set while some lanes hold OVF from a branch that may not be taken; `mark`
+  # says which, and the others hold operands with those lanes blanked.
+  poison: i64
+  mark: i64
+  a: i64
+  b: i64
+  c: i64
+end
+
+io lanes_new () -> Lanes
+  v = alloc Lanes
+  v.sel = buf_alloc(BATCH * 8)
+  v.mark = buf_alloc(BATCH * 8)
+  v.a = buf_alloc(BATCH * 8)
+  v.b = buf_alloc(BATCH * 8)
+  v.c = buf_alloc(BATCH * 8)
+  v
+
+# Get a worker ready for this stage: size its register file, load the constants,
+# and open the sink. A second call for the same stage leaves the sink alone.
+io stage_enter (w: Worker, st: Stage)
+  regs = w.regs
+  nf = w.nf
+  while regs.len < st.nregs
+    vec_push(regs, buf_alloc(BATCH * 8))
+    vec_push(nf, 0)
+  end
+  cr = st.cregs
+  cv = st.cvals
+  for i in 0..cr.len
+    k_fill(regs[cr[i]], cv[i], BATCH)
+    nf[cr[i]] = cv[i] == NUL
+  end
+  if w.lanes == 0; w.lanes = lanes_new; end
+  if w.sink == 0; fn_call(st.open, w, st); end
+  0
+
+io overflowed (w: Worker, i: Ins)
+  if w.err == 0
+    w.err = Er.Overflow
+    w.err_ex = i.ex
+  end
+  0
+
+# Run the program from `pc` over n rows, then hand them to the sink.
+io stage_run (w: Worker, st: Stage, pc, n)
+  v: Lanes = w.lanes
+  if pc == 0; v.poison = 0; end
+  regs = w.regs
+  nf = w.nf
+  prog = st.prog
+  while pc < prog.len
+    i = prog[pc]
+    op = i.op
+    if op == Op.Filter
+      m = k_select(regs[i.a], v.sel, n)
+      if m == 0; return 0; end
+      if m < n
+        live = i.live
+        for j in 0..live.len
+          r = regs[live[j]]
+          k_gather(r, v.sel, r, m)
+        end
+        n = m
+      end
+      pc += 1
+      continue
+    end
+    if op == Op.Probe; return fn_call(i.probe, w, st, pc, n); end
+    a = regs[i.a]
+    b = regs[i.b]
+    d = regs[i.dst]
+    e = if (op == Op.If || op == Op.Slice || op == Op.Near) && i.c >= 0 then regs[i.c] else 0 end
+    if v.poison && op != Op.Coalesce
+      mem_set(v.mark, 0, n << 3)
+      a = k_lift(a, v.a, v.mark, n)
+      if op != Op.If; b = k_lift(b, v.b, v.mark, n); end
+      if op != Op.If && e != 0; e = k_lift(e, v.c, v.mark, n); end
+    end
+    nulls = nf[i.a] | nf[i.b] | v.poison
+    out = nulls
+    bad = 0
+    match op
+      Op.Add => bad = k_add(a, b, d, n, nulls)
+      Op.Sub => bad = k_sub(a, b, d, n, nulls)
+      Op.Mul => bad = k_mul(a, b, d, n, i.k)
+      Op.Div =>
+        bad = k_div(a, b, d, n, i.k)
+        out = 1
+      Op.Mod =>
+        k_mod(a, b, d, n)
+        out = 1
+      Op.Up => bad = k_up(a, d, n, i.k, i.m)
+      Op.Down => k_down(a, d, n, i.k, i.m)
+      Op.CmpInt => k_cmp(a, b, d, n, i.k, nulls)
+      Op.CmpStr => k_cmp_str(a, b, d, n, i.k)
+      Op.Concat => k_concat(w, a, b, d, n)
+      Op.CmpFlt => k_cmp_f(a, b, d, n, i.k)
+      Op.Parse =>
+        if i.m == 2; k_parse_f(w.ctx.p10, a, d, n); else k_parse(w, a, d, n, i.k, i.m); end
+        out = 1
+      Op.ToFloat => k_to_f(w.ctx.p10, a, d, n, i.k)
+      Op.FromF =>
+        bad = k_from_f(a, d, n, i.k, i.m)
+        out = 1
+      Op.FArith =>
+        k_farith(a, b, d, n, i.k)
+        out = 1
+      Op.FNeg => k_fneg(a, d, n, i.m)
+      Op.Sqrt =>
+        k_sqrt(a, d, n)
+        out = 1
+      Op.DateTime => bad = k_date_time(a, d, n, i.k, i.m)
+      Op.TimeDate => k_time_date(a, d, n, i.k)
+      Op.ToDate | Op.ToTime | Op.ToUtc =>
+        k_parse_time(a, d, n, i.k)
+        out = 1
+      Op.Part => k_part(a, d, n, i.k, i.m)
+      Op.ToGeom =>
+        k_geo_in(w, a, d, n)
+        out = 1
+      Op.Point => k_point(w, a, b, d, n)
+      Op.Geohash =>
+        k_geohash(w, a, b, d, n)
+        out = 1
+      Op.Within | Op.Meets | Op.Dist | Op.DistM | Op.Near =>
+        bad = k_geo2(w, i, a, b, e, d, n)
+        out = 1
+      Op.GeoX | Op.GeoY | Op.XMin | Op.YMin | Op.XMax | Op.YMax | Op.GeoType | Op.NPoints | Op.Centroid | Op.Area | Op.AreaM | Op.Length | Op.LengthM =>
+        bad = k_geo1(w, i, a, d, n)
+        out = 1
+      Op.And => k_and(a, b, d, n)
+      Op.Or => k_or(a, b, d, n)
+      Op.Not => k_not(a, d, n)
+      Op.Neg => k_neg(a, d, n, 0)
+      Op.Abs => k_neg(a, d, n, 1)
+      Op.IsNull =>
+        k_is_null(a, d, n)
+        out = 0
+      Op.Coalesce => k_coalesce(a, b, d, n)
+      Op.If =>
+        k_if(a, b, e, d, n)
+        out = nf[i.b] | nf[i.c]
+      Op.Len => k_len(a, d, n)
+      Op.Lower => k_case(w, a, d, n, 'A')
+      Op.Upper => k_case(w, a, d, n, 'a')
+      Op.Trim => k_trim(w, a, d, n)
+      Op.Contains | Op.Starts | Op.Ends => k_find(a, b, d, n, op)
+      Op.Slice =>
+        k_slice(w, a, b, e, d, n)
+        out = 1
+      Op.ToStr => k_to_str(w, a, d, n, i.m, i.k)
+      _ =>
+        at = if op == Op.Year then 0 elif op == Op.Month then 5 elif op == Op.Day then 8 else 11 end
+        k_date(a, d, n, at, if at == 0 then 4 else 2 end)
+        out = 1
+    end
+    if bad || v.poison
+      if v.poison == 0 || op == Op.Coalesce; mem_set(v.mark, 0, n << 3); end
+      if k_settle(d, v.mark, n, bad == 1, op == Op.And || op == Op.Or)
+        if i.lazy; v.poison = 1; else overflowed(w, i); end
+      end
+    end
+    nf[i.dst] = out
+    pc += 1
+  end
+  fn_call(st.take, w, st, n)
+
+# Morsels are claimed in order, so once enough rows exist the finished ones
+# always cover the first `limit` rows of the input.
+io have_enough (st: Stage) -> i64
+  st.limit > 0 && atomic_load_i64(st, offsetof(Stage, rows)) >= st.limit
+
+# Job: stream the frame of the stage.
+io job_frame (w: Worker, st: Stage)
+  stage_enter(w, st)
+  fr = st.frame
+  size = w.pool.morsel
+  regs = w.regs
+  nf = w.nf
+  while have_enough(st) == 0
+    w.morsel = claim(w)
+    lo = w.morsel * size
+    if lo >= fr.n; break; end
+    hi = min(lo + size, fr.n)
+    w.seq = 0
+    while lo < hi
+      n = min(BATCH, hi - lo)
+      arena_reset(w.tmp)
+      for c in 0..st.fcols.len
+        mem_copy(regs[c], st.fcols[c] + (lo << 3), n << 3)
+        nf[c] = 1
+      end
+      stage_run(w, st, 0, n)
+      lo += n
+    end
+  end
+  0
