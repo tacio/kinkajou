@@ -10,7 +10,7 @@ const CL_ORDER = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 
 const HBITS = 10
 
 # The tables are only needed for some codecs, so make them on first use.
-io inflate_tables (z: Codec)
+io inflate_tables (z: Codec) effects(read, write, alloc)
   if z.lit != 0; return 0; end
   z.lit = buf_alloc(1024 * 8)
   z.dist = buf_alloc(1024 * 8)
@@ -24,7 +24,7 @@ io inflate_tables (z: Codec)
 # Build decoding tables from n code lengths: codes of up to HBITS bits directly
 # in tab as symbol << 4 | length, longer ones by counting through cnt and syms.
 # Returns 0 when the lengths do not make sense.
-io huff_build (lens, n, tab, cnt, syms) -> i64
+io huff_build (lens, n, tab, cnt, syms) -> i64 effects(read, write)
   mem_set(cnt, 0, 128)
   for i in 0..n
     l = ptr_read_i64(lens, i << 3) << 3
@@ -63,7 +63,7 @@ io huff_build (lens, n, tab, cnt, syms) -> i64
   1
 
 # A code longer than HBITS: symbol << 4 | length, or 0 if there is no such code.
-io huff_long (v, cnt, syms) -> i64
+io huff_long (v, cnt, syms) -> i64 effects(read)
   code = 0
   first = 0
   index = 0
@@ -79,7 +79,7 @@ io huff_long (v, cnt, syms) -> i64
   0
 
 # Raw DEFLATE from p up to e; returns the size of the output or -1.
-io inflate (z: Codec, p, e, d, cap) -> i64
+io inflate (z: Codec, p, e, d, cap) -> i64 effects(read, write, alloc, trap)
   inflate_tables(z)
   o = d
   oe = d + cap
@@ -250,7 +250,7 @@ io inflate (z: Codec, p, e, d, cap) -> i64
   o - d
 
 # One or more gzip members, a zlib stream, or bare DEFLATE.
-io gzip_dec (z: Codec, p, n, d, cap) -> i64
+io gzip_dec (z: Codec, p, n, d, cap) -> i64 effects(read, write, alloc, trap)
   e = p + n
   total = 0
   while p < e

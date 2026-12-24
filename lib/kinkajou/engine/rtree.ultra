@@ -22,10 +22,10 @@ end
 
 const FAN = 16
 
-io box_mid (box, i, off) -> i64
+io box_mid (box, i, off) -> i64 effects(read)
   f_key(fadd(ptr_read_i64(box, (i << 5) + off), ptr_read_i64(box, (i << 5) + off + 16)))
 
-io job_tree_slice (w: Worker, t: RTree)
+io job_tree_slice (w: Worker, t: RTree) effects(read, write, alloc, io)
   by = alloc SortSpec
   while 1
     lo = claim(w) * t.slice
@@ -38,7 +38,7 @@ io job_tree_slice (w: Worker, t: RTree)
   0
 
 # Build a tree over n boxes (x0 y0 x1 y1); an empty box has x0 > x1.
-io tree_build (p: Pool, boxes, n) -> RTree
+io tree_build (p: Pool, boxes, n) -> RTree effects(read, write, alloc, io, state, trap)
   t = alloc RTree
   t.boxes = boxes
   t.at = vec_new(12)
@@ -93,7 +93,7 @@ io tree_build (p: Pool, boxes, n) -> RTree
   t
 
 # Append the ids of all boxes in nodes lo..hi of level l that meet the box.
-io tree_find (t: RTree, l, lo, hi, x0, y0, x1, y1, hits: vec)
+io tree_find (t: RTree, l, lo, hi, x0, y0, x1, y1, hits: vec) effects(read, write, alloc)
   base = t.box + (t.at[l] << 5)
   for i in lo..hi
     q = base + (i << 5)

@@ -6,7 +6,7 @@
 
 use ./scratch
 
-io zstd_tables (z: Codec)
+io zstd_tables (z: Codec) effects(read, write, alloc)
   if z.huf != 0; return 0; end
   z.huf = buf_alloc(4096 * 8)
   z.ll = buf_alloc(512 * 8)
@@ -30,7 +30,7 @@ const OF_NORM = [1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 
 # What a table is for decides how its symbols are written into the entries.
 enum Ft { Weights, Lit, Off, Match }
 
-io zstd_dec (z: Codec, p, n, d, cap) -> i64
+io zstd_dec (z: Codec, p, n, d, cap) -> i64 effects(read, write, alloc, trap)
   zstd_tables(z)
   e = p + n
   o = d
@@ -93,19 +93,19 @@ io zstd_dec (z: Codec, p, n, d, cap) -> i64
   o - d
 
 # Index of the highest set bit of v > 0.
-io top_bit (v) -> i64
+io top_bit (v) -> i64 effects(pure)
   63 - clz(v)
 
 # Bits in the backward stream p..e, not counting the end marker; -1 if there is
 # no marker.
-io back_bits (p, e) -> i64
+io back_bits (p, e) -> i64 effects(read)
   if e <= p; return -1; end
   c = ptr_read_u8(e, -1)
   if c == 0; return -1; end
   ((e - p - 1) << 3) + top_bit(c)
 
 # The k bits before position `at`; bits before the start of the stream are zero.
-io back_read (p, at, k) -> i64
+io back_read (p, at, k) -> i64 effects(read)
   at -= k
   if at >= 0; return ushr(ptr_read_i64(p, at >> 3), at & 7) & ((1 << k) - 1); end
   if at + k <= 0; return 0; end
@@ -113,7 +113,7 @@ io back_read (p, at, k) -> i64
 
 # Read the symbol probabilities at p into z.norm and build a table from them.
 # Returns the bytes used, or -1. The accuracy ends up in z.next[255].
-io fse_read (z: Codec, p, e, tab, kind, max_al, max_sym) -> i64
+io fse_read (z: Codec, p, e, tab, kind, max_al, max_sym) -> i64 effects(read, write)
   if p >= e; return -1; end
   nb = 4
   al = (ptr_read_u8(p, 0) & 15) + 5
@@ -157,7 +157,7 @@ io fse_read (z: Codec, p, e, tab, kind, max_al, max_sym) -> i64
 
 # Entry: value of the symbol << 32 | extra bits << 24 | state bits << 16 | base
 # of the next state.
-io fse_entry (kind, s) -> i64
+io fse_entry (kind, s) -> i64 effects(pure)
   match kind
     Ft.Lit => return (LL_BASE[s] << 32) | (LL_XTRA[s] << 24)
     Ft.Off => return (1 << (s + 32)) | (s << 24)
@@ -166,7 +166,7 @@ io fse_entry (kind, s) -> i64
   end
   0
 
-io fse_build (z: Codec, tab, al, ns, kind) -> i64
+io fse_build (z: Codec, tab, al, ns, kind) -> i64 effects(read, write)
   norm = z.norm
   next = z.next
   size = 1 << al
@@ -200,7 +200,7 @@ io fse_build (z: Codec, tab, al, ns, kind) -> i64
   1
 
 # Read a Huffman tree at p and build z.huf; returns the bytes used, or -1.
-io huf_read (z: Codec, p, e) -> i64
+io huf_read (z: Codec, p, e) -> i64 effects(read, write, trap)
   if p >= e; return -1; end
   wt = z.wt
   h = ptr_read_u8(p, 0)
@@ -273,7 +273,7 @@ io huf_read (z: Codec, p, e) -> i64
   used + 1
 
 # Decode n literals from the stream p..e to o.
-io huf_stream (z: Codec, p, e, o, n) -> i64
+io huf_stream (z: Codec, p, e, o, n) -> i64 effects(read, write)
   at = back_bits(p, e)
   if at < 0; return 0; end
   tab = z.huf
@@ -303,7 +303,7 @@ io huf_stream (z: Codec, p, e, o, n) -> i64
   at == 0
 
 # One of the three sequence tables. Returns the bytes used, or -1.
-io seq_table (z: Codec, mode, p, e, kind) -> i64
+io seq_table (z: Codec, mode, p, e, kind) -> i64 effects(read, write)
   tab = if kind == Ft.Lit then z.ll elif kind == Ft.Off then z.of else z.ml end
   al = 0
   used = 0
@@ -341,7 +341,7 @@ io seq_table (z: Codec, mode, p, e, kind) -> i64
 
 # Decode the compressed block p..e to o; matches may reach back to d. Returns the
 # end of the output, or -1.
-io zstd_block (z: Codec, p, e, d, o, oe) -> i64
+io zstd_block (z: Codec, p, e, d, o, oe) -> i64 effects(read, write, trap)
   if e - p < 2; return -1; end
   # Literals.
   h = ptr_read_i64(p, 0)

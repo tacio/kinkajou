@@ -7,10 +7,10 @@ use ../core/frame
 use ./ast
 use ./types
 
-io has_name (cols: Vec<Col>, name: bytes) -> i64
+io has_name (cols: Vec<Col>, name: bytes) -> i64 effects(read)
   cols_find(cols, name) != 0
 
-io put_col (c: Ctx, out: Vec<Col>, name: bytes, ty, scale, crs: bytes)
+io put_col (c: Ctx, out: Vec<Col>, name: bytes, ty, scale, crs: bytes) effects(read, write, alloc)
   if has_name(out, name); return fail(c, fmt "duplicate column `{name:s}`"); end
   k = col_new(name, ty, scale)
   k.crs = crs
@@ -18,7 +18,7 @@ io put_col (c: Ctx, out: Vec<Col>, name: bytes, ty, scale, crs: bytes)
   1
 
 # Compute every node's output schema, resolving names and checking types.
-io plan_bind (c: Ctx, pl: Plan) -> i64
+io plan_bind (c: Ctx, pl: Plan) -> i64 effects(read, write, alloc, trap)
   cols: Vec<Col> = vec_new(8)
   for i in 0..pl.nodes.len
     nd = pl.nodes[i]
@@ -129,7 +129,7 @@ io plan_bind (c: Ctx, pl: Plan) -> i64
   end
   1
 
-io live_cols (cols: Vec<Col>, need: map) -> Vec<Col>
+io live_cols (cols: Vec<Col>, need: map) -> Vec<Col> effects(read, write, alloc)
   out: Vec<Col> = vec_new(cols.len + 1)
   for i in 0..cols.len
     if map_has(need, cols[i].name); vec_push(out, cols[i]); end
@@ -137,7 +137,7 @@ io live_cols (cols: Vec<Col>, need: map) -> Vec<Col>
   out
 
 # Left columns, then the right side's non-key columns; clashes get `_right`.
-io bind_join (c: Ctx, nd: Node, cols: Vec<Col>, out: Vec<Col>) -> i64
+io bind_join (c: Ctx, nd: Node, cols: Vec<Col>, out: Vec<Col>) -> i64 effects(read, write, alloc, trap)
   rc = plan_out(nd.right)
   # The hidden left operand of a spatial join ends here.
   for j in 0..cols.len
@@ -168,7 +168,7 @@ io bind_join (c: Ctx, nd: Node, cols: Vec<Col>, out: Vec<Col>) -> i64
 
 # Check the predicate of a spatial join: its first argument against the left
 # columns, its second against the right ones.
-io bind_geo (c: Ctx, nd: Node, cols: Vec<Col>, rc: Vec<Col>) -> i64
+io bind_geo (c: Ctx, nd: Node, cols: Vec<Col>, rc: Vec<Col>) -> i64 effects(read, write, alloc, trap)
   a = cols_find(cols, nd.keys[0].name)
   if a == 0; return no_column(c, cols, nd.keys[0].name); end
   b = cols_find(rc, nd.keys[0].ex.name)
@@ -186,13 +186,13 @@ io bind_geo (c: Ctx, nd: Node, cols: Vec<Col>, rc: Vec<Col>) -> i64
   on_earth(c, nd.geo, a.crs) && on_earth(c, nd.geo, b.crs)
 
 # Is `name` a right column that the left key makes redundant?
-io join_is_key (nd: Node, name: bytes) -> i64
+io join_is_key (nd: Node, name: bytes) -> i64 effects(read)
   if nd.geo != 0; return 0; end
   for j in 0..nd.keys.len
     if str_eq(nd.keys[j].ex.name, name); return 1; end
   end
   0
 
-io join_name (left: Vec<Col>, name: bytes) -> bytes
+io join_name (left: Vec<Col>, name: bytes) -> bytes effects(read, write, alloc)
   if has_name(left, name); return fmt "{name:s}_right"; end
   name

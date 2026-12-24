@@ -25,7 +25,7 @@ use ./topk
 
 # Look at every row of every file that was only sampled. Returns 0 if there
 # was nothing left to learn.
-io plan_learn (c: Ctx, pl: Plan) -> i64
+io plan_learn (c: Ctx, pl: Plan) -> i64 effects(read, write, alloc, io, state, trap)
   p: Pool = c.pool
   more = 0
   for i in 0..pl.nodes.len
@@ -45,7 +45,7 @@ io plan_learn (c: Ctx, pl: Plan) -> i64
 
 # Bind, but never reject a query over types that were only guessed from a
 # sample: a column that looks numeric may turn into text further down.
-io plan_rebind (c: Ctx, pl: Plan) -> i64
+io plan_rebind (c: Ctx, pl: Plan) -> i64 effects(read, write, alloc, io, state, trap)
   c.type_err = 0
   if plan_bind(c, pl); return 1; end
   if c.type_err == 0; return 0; end
@@ -54,7 +54,7 @@ io plan_rebind (c: Ctx, pl: Plan) -> i64
   plan_bind(c, pl)
 
 # Bind and optimize a plan whose sources are open. Returns 0 on error.
-io plan_prepare (c: Ctx, pl: Plan) -> i64
+io plan_prepare (c: Ctx, pl: Plan) -> i64 effects(read, write, alloc, io, state, trap)
   if plan_rebind(c, pl) == 0; return 0; end
   pl.order = plan_out(pl)
   need = need_cols(pl.order)
@@ -68,7 +68,7 @@ io plan_prepare (c: Ctx, pl: Plan) -> i64
 # Forget the last pipeline's results. Done for every worker, not by the workers
 # themselves: a solo run leaves the others asleep with stale state that the
 # gathering code would otherwise pick up.
-io pipe_reset (p: Pool)
+io pipe_reset (p: Pool) effects(read, write, alloc)
   for i in 0..p.nw
     w = p.workers[i]
     w.sink = 0
@@ -78,12 +78,12 @@ io pipe_reset (p: Pool)
   end
   0
 
-io is_streaming (kind) -> i64
+io is_streaming (kind) -> i64 effects(pure)
   kind == Pk.Filter || kind == Pk.With || kind == Pk.Select || kind == Pk.Join
 
 # Fold what the workers learned about column types back into the schema.
 # Types only ever widen, so the number of restarts is bounded by the lattice.
-io widen_schema (p: Pool, sc: Scan) -> i64
+io widen_schema (p: Pool, sc: Scan) -> i64 effects(read, write)
   s = sc.src
   tys = s.tys
   changed = 0
@@ -102,7 +102,7 @@ io widen_schema (p: Pool, sc: Scan) -> i64
   end
   changed
 
-io stage_errors (c: Ctx, p: Pool, nd: Node, st: Stage) -> i64
+io stage_errors (c: Ctx, p: Pool, nd: Node, st: Stage) -> i64 effects(read, write, alloc, trap)
   for i in 0..p.nw
     w = p.workers[i]
     if w.err == Er.Quote; return fail(c, fmt "{nd.path:s}: malformed quoted field"); end
@@ -115,7 +115,7 @@ io stage_errors (c: Ctx, p: Pool, nd: Node, st: Stage) -> i64
   end
   1
 
-io note_lossy (c: Ctx, p: Pool, sc: Scan)
+io note_lossy (c: Ctx, p: Pool, sc: Scan) effects(read, write, alloc)
   for f in 0..sc.nf
     hit = 0
     for i in 0..p.nw
@@ -128,7 +128,7 @@ io note_lossy (c: Ctx, p: Pool, sc: Scan)
 
 # Compile a streaming node onto the stage. The right side of a join has to run
 # before it can be searched.
-io node_add (c: Ctx, root: Plan, st: Stage, nd: Node) -> i64
+io node_add (c: Ctx, root: Plan, st: Stage, nd: Node) -> i64 effects(read, write, alloc, io, state, trap)
   if nd.kind != Pk.Join; return stage_add(st, nd); end
   if nd.rframe == 0
     nd.rframe = exec_plan(c, root, nd.right)
@@ -138,7 +138,7 @@ io node_add (c: Ctx, root: Plan, st: Stage, nd: Node) -> i64
 
 # Run `pl`, which is `root` or the right side of a join somewhere in it. Returns 0
 # on error.
-io exec_plan (c: Ctx, root: Plan, pl: Plan) -> Frame
+io exec_plan (c: Ctx, root: Plan, pl: Plan) -> Frame effects(read, write, alloc, io, state, trap)
   p: Pool = c.pool
   nodes = pl.nodes
   n = nodes.len

@@ -40,12 +40,12 @@ struct Gj
   tmp: bytes
 end
 
-io gj_bad (g: Gj, what: bytes) -> i64
+io gj_bad (g: Gj, what: bytes) -> i64 effects(read, write, alloc)
   g.j.bad = 1
   fail(g.c, fmt "{g.path:s}: feature {g.n + 1} {what:s}")
 
 # Does p[0..n] look like GeoJSON? Its first object has to say so.
-io gj_sniff (p, n) -> i64
+io gj_sniff (p, n) -> i64 effects(read, write, alloc)
   j = js_new(p, n)
   if js_peek(j) != '{'; return 0; end
   t = json_get(j.p, j.e - j.p, "type")
@@ -53,11 +53,11 @@ io gj_sniff (p, n) -> i64
   if gj_is(t, "Feature") || gj_is(t, "FeatureCollection"); return 1; end
   gj_type(t) > 0
 
-io gj_is (v, name) -> i64
+io gj_is (v, name) -> i64 effects(read)
   n = sv_len(v)
   n == str_len(name) + 2 && str_eq(sv_ptr(v) + 1, n - 2, name, n - 2)
 
-io gj_type (v) -> i64
+io gj_type (v) -> i64 effects(read)
   n = sv_len(v)
   if n < 7 || ptr_read_u8(sv_ptr(v), 0) != '"'; return 0; end
   for t in 1..8
@@ -69,7 +69,7 @@ io gj_type (v) -> i64
 # ---- geometry -------------------------------------------------------------
 
 # "[x, y, ...]" as two doubles; anything after them is dropped.
-io gj_xy (g: Gj, b: bytes)
+io gj_xy (g: Gj, b: bytes) effects(read, write, alloc, trap)
   j = g.j
   js_need(j, '[')
   k = 0
@@ -93,7 +93,7 @@ io gj_xy (g: Gj, b: bytes)
   0
 
 # The coordinates of a geometry of type t, header included.
-io gj_coords (g: Gj, b: bytes, t)
+io gj_coords (g: Gj, b: bytes, t) effects(read, write, alloc, trap)
   j = g.j
   bytes_push_u8(b, 1)
   put_u32(b, t)
@@ -124,7 +124,7 @@ io gj_coords (g: Gj, b: bytes, t)
   js_need(j, ']')
   count_close(b, at, k)
 
-io gj_path (g: Gj, b: bytes)
+io gj_path (g: Gj, b: bytes) effects(read, write, alloc, trap)
   j = g.j
   at = count_open(b)
   js_need(j, '[')
@@ -139,7 +139,7 @@ io gj_path (g: Gj, b: bytes)
   count_close(b, at, k)
 
 # A geometry object at the cursor, appended to b as WKB.
-io gj_geom (g: Gj, b: bytes, depth)
+io gj_geom (g: Gj, b: bytes, depth) effects(read, write, alloc, trap)
   j = g.j
   if depth > GEO_DEPTH; return js_fail(j); end
   js_need(j, '{')
@@ -180,7 +180,7 @@ io gj_geom (g: Gj, b: bytes, depth)
   if j.bad == 0; j.p = after; end
   0
 
-io gj_body (g: Gj, b: bytes, t, depth)
+io gj_body (g: Gj, b: bytes, t, depth) effects(read, write, alloc, trap)
   if t != Gt.Collection; return gj_coords(g, b, t); end
   j = g.j
   bytes_push_u8(b, 1)
@@ -199,7 +199,7 @@ io gj_body (g: Gj, b: bytes, t, depth)
 
 # ---- properties -----------------------------------------------------------
 
-io gj_col (g: Gj, p, n, guess) -> GjCol
+io gj_col (g: Gj, p, n, guess) -> GjCol effects(read, write, alloc)
   cols = g.cols
   if guess < cols.len
     k = cols[guess]
@@ -219,7 +219,7 @@ io gj_col (g: Gj, p, n, guess) -> GjCol
   k
 
 # The value at the cursor becomes the cell of column k in the current row.
-io gj_value (g: Gj, k: GjCol)
+io gj_value (g: Gj, k: GjCol) effects(read, write, alloc, trap)
   j = g.j
   c = js_peek(j)
   p = j.p
@@ -268,11 +268,11 @@ io gj_value (g: Gj, k: GjCol)
   0
 
 # The wider of two number types: int, then decimal, then float.
-io max3 (a, b) -> i64
+io max3 (a, b) -> i64 effects(pure)
   if a == Ty.Float || b == Ty.Float; return Ty.Float; end
   if a == Ty.Dec || b == Ty.Dec then Ty.Dec else Ty.Int end
 
-io gj_props (g: Gj)
+io gj_props (g: Gj) effects(read, write, alloc, trap)
   j = g.j
   if js_peek(j) != '{'
     p = j.p
@@ -295,7 +295,7 @@ io gj_props (g: Gj)
 # ---- objects --------------------------------------------------------------
 
 # "urn:ogc:def:crs:EPSG::3857" and the like as EPSG:3857.
-io gj_crs (g: Gj, p, n)
+io gj_crs (g: Gj, p, n) effects(read, write, alloc)
   v = json_get(p, n, "properties")
   if v == 0; return 0; end
   v = json_get(sv_ptr(v), sv_len(v), "name")
@@ -318,7 +318,7 @@ io gj_crs (g: Gj, p, n)
   if crs_id(r) != 0; g.crs = r; end
   0
 
-io gj_row (g: Gj, v)
+io gj_row (g: Gj, v) effects(read, write, alloc)
   geom = g.geom
   while geom.len < g.n; vec_push(geom, NUL); end
   vec_push(geom, v)
@@ -326,7 +326,7 @@ io gj_row (g: Gj, v)
   0
 
 # A feature, a bare geometry or a whole collection.
-io gj_object (g: Gj, nested) -> i64
+io gj_object (g: Gj, nested) -> i64 effects(read, write, alloc, trap)
   j = g.j
   c = js_peek(j)
   start = j.p
@@ -396,7 +396,7 @@ io gj_object (g: Gj, nested) -> i64
   gj_row(g, v)
 
 # Turn the noted text of a column into cells of its type.
-io gj_cells (g: Gj, k: GjCol, d)
+io gj_cells (g: Gj, k: GjCol, d) effects(read, write, alloc, trap)
   cells = k.cells
   o = g.num
   for i in 0..g.n
@@ -429,7 +429,7 @@ io gj_cells (g: Gj, k: GjCol, d)
   1
 
 # Read all of s into a frame; 0 when it is broken.
-io gj_open (c: Ctx, w: Worker, s: Src) -> Frame
+io gj_open (c: Ctx, w: Worker, s: Src) -> Frame effects(read, write, alloc, trap)
   g = alloc Gj
   g.c = c
   g.w = w

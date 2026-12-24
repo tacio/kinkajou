@@ -26,7 +26,7 @@ kept. Every `fmt` makes a new `bytes`, and nothing frees it. `{{` and `}}` print
 | `for i in 0..v.len` while pushing to `v` | the bound is taken once, before the loop |
 | changing `i` inside `for i in ...` | works, and skips |
 | a variable set only in a branch not taken | silent: it is 0. Variables belong to the whole function |
-| `io main ()` without `exit(0)` | the last value is the exit code, so `println` last means a random-looking one |
+| `main` without `exit(0)` | the last value is the exit code, so `println` last means a random-looking one |
 
 `if` and `match` at the end of a function give its result, as do their one-line forms. `&&` and `||` stop early and give 0 or 1.
 

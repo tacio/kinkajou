@@ -27,7 +27,7 @@ struct Page
   packed: i64
 end
 
-io pq_codec (k) -> i64
+io pq_codec (k) -> i64 effects(pure)
   match k
     0 => return Cz.None
     1 => return Cz.Snappy
@@ -39,11 +39,11 @@ io pq_codec (k) -> i64
   end
   -1
 
-io chunk_corrupt (r: Reader, ch: Chunk)
+io chunk_corrupt (r: Reader, ch: Chunk) effects(read, write)
   col_fault(r, ch.f, Fault.Corrupt)
 
 # Fetch a chunk, list its pages and decode the dictionary.
-io pq_fetch (r: Reader, ch: Chunk)
+io pq_fetch (r: Reader, ch: Chunk) effects(read, write, alloc, io, trap)
   s = ch.src
   k = pq_chunk_of(s, ch.group, ch.f)
   codec = pq_codec(k.codec)
@@ -109,7 +109,7 @@ io pq_fetch (r: Reader, ch: Chunk)
 
 # Decompress n bytes at p, of which `u` should come out; 0 if they do not. What
 # text will point to is kept for the length of the wave.
-io unpack (r: Reader, ch: Chunk, codec, p, n, u, keep) -> i64
+io unpack (r: Reader, ch: Chunk, codec, p, n, u, keep) -> i64 effects(read, write, alloc, trap)
   if keep
     d = arena_alloc(r.wave, u + PAD)
   else
@@ -125,7 +125,7 @@ io unpack (r: Reader, ch: Chunk, codec, p, n, u, keep) -> i64
   end
   d
 
-io pq_dict (r: Reader, ch: Chunk, pg: Page, codec) -> i64
+io pq_dict (r: Reader, ch: Chunk, pg: Page, codec) -> i64 effects(read, write, alloc, trap)
   f = ch.fld
   p = pg.p
   n = pg.clen
@@ -147,7 +147,7 @@ io pq_dict (r: Reader, ch: Chunk, pg: Page, codec) -> i64
   1
 
 # Decode one page.
-io pq_part (r: Reader, ch: Chunk, pt: Part)
+io pq_part (r: Reader, ch: Chunk, pt: Part) effects(read, write, alloc, trap)
   pg: Page = pt.own
   f = ch.fld
   d = ch.out + (pt.first << 3)
@@ -213,7 +213,7 @@ io pq_part (r: Reader, ch: Chunk, pt: Part)
 
 # Each decodes n values from p..e to d and returns 0 when the bytes do not add up.
 
-io plain (r: Reader, f: Field, p, e, n, d) -> i64
+io plain (r: Reader, f: Field, p, e, n, d) -> i64 effects(read, write, alloc, trap)
   match f.phys
     Pt.Bool =>
       if (n + 7) >> 3 > e - p; return 0; end
@@ -242,7 +242,7 @@ io plain (r: Reader, f: Field, p, e, n, d) -> i64
 
 # Runs of either one repeated value or groups of eight bit-packed ones. This and
 # the next two differ in what they do with a value.
-io dict_cells (p, e, bw, n, d, dict, nd) -> i64
+io dict_cells (p, e, bw, n, d, dict, nd) -> i64 effects(read, write)
   if bw > 32; return 0; end
   mask = (1 << bw) - 1
   i = 0
@@ -283,7 +283,7 @@ io dict_cells (p, e, bw, n, d, dict, nd) -> i64
   end
   1
 
-io rle_ints (p, e, bw, n, d) -> i64
+io rle_ints (p, e, bw, n, d) -> i64 effects(read, write)
   mask = (1 << bw) - 1
   i = 0
   while i < n
@@ -318,7 +318,7 @@ io rle_ints (p, e, bw, n, d) -> i64
 
 # Definition levels: 1 in d where the value is there, 0 where it is null. Returns
 # how many are there, or -1. When none is missing d may be left alone.
-io levels (p, e, n, top, d) -> i64
+io levels (p, e, n, top, d) -> i64 effects(read, write)
   bw = 64 - clz(top)
   if p < e && (ptr_read_u8(p, 0) & 1) == 0
     # The usual case of a single run.
@@ -344,7 +344,7 @@ io levels (p, e, n, top, d) -> i64
   m
 
 # DELTA_BINARY_PACKED; returns the end of the data.
-io delta_ints (p, e, n, d, narrow) -> i64
+io delta_ints (p, e, n, d, narrow) -> i64 effects(read, write, alloc, trap)
   t = th_new(p, e - p)
   block = th_varint(t)
   minis = th_varint(t)
@@ -387,7 +387,7 @@ io delta_ints (p, e, n, d, narrow) -> i64
   t.p
 
 # DELTA_LENGTH_BYTE_ARRAY: all lengths, then all bytes. Returns the end.
-io delta_lengths (r: Reader, p, e, n, d) -> i64
+io delta_lengths (r: Reader, p, e, n, d) -> i64 effects(read, write, alloc, trap)
   p = delta_ints(p, e, n, d, 1)
   if p == 0; return 0; end
   for i in 0..n
@@ -400,7 +400,7 @@ io delta_lengths (r: Reader, p, e, n, d) -> i64
 
 # DELTA_BYTE_ARRAY: each value as the length it shares with the one before it,
 # and the rest.
-io delta_strings (r: Reader, p, e, n, d) -> i64
+io delta_strings (r: Reader, p, e, n, d) -> i64 effects(read, write, alloc, trap)
   if n << 3 > r.pre_cap
     r.pre_cap = n * 10
     r.pre = buf_alloc(r.pre_cap + PAD)
@@ -428,7 +428,7 @@ io delta_strings (r: Reader, p, e, n, d) -> i64
   1
 
 # BYTE_STREAM_SPLIT: first bytes of all values, then all second bytes, and so on.
-io split_bytes (r: Reader, f: Field, p, e, n, d) -> i64
+io split_bytes (r: Reader, f: Field, p, e, n, d) -> i64 effects(read, write, alloc, trap)
   m = f.width
   if m <= 0 || n * m > e - p; return 0; end
   # The stream may hold more values than there are, so use its own length.

@@ -9,7 +9,7 @@
 # Takes a few seconds plus the downloads. Linux x86-64 only.
 set -euo pipefail
 
-COMMIT=75a918424e66650ec3d7e82929e6dd3bd0d7466d
+COMMIT=8227b6907b41e47336323302890b3ca00aec77e3
 SEED_URL=https://github.com/leostera/ultralang/releases/download/v0.83.0/ultrac-linux-x86_64
 SEED_SHA=9ca8a02eb040202811ccba2cbb112cee3261f823265a2fc129e5600a5120b87b
 

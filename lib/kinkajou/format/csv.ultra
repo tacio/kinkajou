@@ -52,7 +52,7 @@ struct Block
   dirty: i64
 end
 
-io block_of (w: Worker) -> Block
+io block_of (w: Worker) -> Block effects(read, write, alloc)
   if w.block == 0
     b = alloc Block
     b.w = w
@@ -61,7 +61,7 @@ io block_of (w: Worker) -> Block
   w.block
 
 # Go to the start of the file. Returns 0 on error.
-io csv_start (c: Ctx, s: Csv) -> i64
+io csv_start (c: Ctx, s: Csv) -> i64 effects(read, write, alloc, io)
   s.eof = 0
   s.ncarry = 0
   s.next = 0
@@ -73,7 +73,7 @@ io csv_start (c: Ctx, s: Csv) -> i64
   if s.fd < 0; return fail(c, fmt "cannot open {s.src.path:s}"); end
   1
 
-io csv_read (s: Csv, dst, cap) -> i64
+io csv_read (s: Csv, dst, cap) -> i64 effects(read, write, io)
   if s.mem != 0
     n = min(cap, s.mem.len - s.mpos)
     if n > 0; mem_copy(dst, bytes_ptr(s.mem) + s.mpos, n); end
@@ -83,7 +83,7 @@ io csv_read (s: Csv, dst, cap) -> i64
   io_read(s.fd, dst, cap)
 
 # Length of the longest prefix of p[0..n] that ends a record, or 0.
-io csv_cut (b: Block, p, n) -> i64
+io csv_cut (b: Block, p, n) -> i64 effects(read, write)
   nl = n - 1
   while nl >= 0 && ptr_read_u8(p, nl) != '\n'; nl -= 1; end
   if nl < 0; return 0; end
@@ -103,7 +103,7 @@ io csv_cut (b: Block, p, n) -> i64
   nl + 1
 
 # Load the next block. Returns 0 at end of input.
-io csv_next (b: Block, s: Csv) -> i64
+io csv_next (b: Block, s: Csv) -> i64 effects(read, write, alloc, io)
   w = b.w
   spins = 0
   while atomic_cas_i64(s, offsetof(Csv, lock), 0, 1) != 0
@@ -162,7 +162,7 @@ io csv_next (b: Block, s: Csv) -> i64
 
 # Delimit the field at p, leaving its text in b.fp / b.fl / b.fq (quoted).
 # Returns the address of the separator or newline that ended it.
-io csv_field (b: Block, p, sep) -> i64
+io csv_field (b: Block, p, sep) -> i64 effects(read, write, alloc)
   q = p
   if ptr_read_u8(p, 0) == '"'
     q = p + 1
@@ -216,7 +216,7 @@ io csv_field (b: Block, p, sep) -> i64
   q
 
 # True when the current field stands for a missing value.
-io csv_missing (b: Block) -> i64
+io csv_missing (b: Block) -> i64 effects(read)
   if b.fq; return 0; end
   if b.fl == 0; return 1; end
   t = b.w.ctx.null_tok
@@ -225,7 +225,7 @@ io csv_missing (b: Block) -> i64
 
 # Everything the fast path declined: nulls, quotes, exponents, CRLF, and values
 # that do not fit the column's type (recorded in w.need for a widened rescan).
-io csv_slow (b: Block, sc: Scan, f, p, dst, reg) -> i64
+io csv_slow (b: Block, sc: Scan, f, p, dst, reg) -> i64 effects(read, write, alloc, io, trap)
   w = b.w
   s: Csv = sc.src.file
   q = csv_field(b, p, s.sep)
@@ -263,7 +263,7 @@ io csv_slow (b: Block, sc: Scan, f, p, dst, reg) -> i64
   ptr_write_i64(dst, 0, v)
   q
 
-io csv_skip_record (b: Block, p) -> i64
+io csv_skip_record (b: Block, p) -> i64 effects(read)
   if b.hasq == 0; return p + mem_find_u8(p, b.e - p, '\n') + 1; end
   while p < b.e
     c = ptr_read_u8(p, 0)
@@ -276,7 +276,7 @@ io csv_skip_record (b: Block, p) -> i64
   p
 
 # Parse up to BATCH records into the registers named by `sc`; returns the count.
-io csv_batch (b: Block, sc: Scan) -> i64
+io csv_batch (b: Block, sc: Scan) -> i64 effects(read, write, alloc, io, trap)
   w = b.w
   s: Csv = sc.src.file
   p = b.p
@@ -405,7 +405,7 @@ io csv_batch (b: Block, sc: Scan) -> i64
 
 # Join the types of the values in b.p..b.e into w.need, for the fields `sc`
 # reads (all of them when sc is 0). `limit` bounds the bytes looked at.
-io csv_infer (b: Block, s: Csv, sc: Scan, limit)
+io csv_infer (b: Block, s: Csv, sc: Scan, limit) effects(read, write, alloc, trap)
   w = b.w
   p = b.p
   e = min(b.e, p + limit)
@@ -443,7 +443,7 @@ io csv_infer (b: Block, s: Csv, sc: Scan, limit)
   b.p = b.e
   0
 
-io csv_sniff_sep (p, n) -> i64
+io csv_sniff_sep (p, n) -> i64 effects(read)
   best = ','
   top = mem_count_u8(p, n, ',')
   for i in 0..3
@@ -458,7 +458,7 @@ io csv_sniff_sep (p, n) -> i64
 
 # Open a file (or "-" for stdin), read its header and infer types from a sample.
 # Every value is re-checked during the scan, so the sample is only a hint.
-io csv_open (c: Ctx, w: Worker, r: Src)
+io csv_open (c: Ctx, w: Worker, r: Src) effects(read, write, alloc, io, trap)
   s = alloc Csv
   s.src = r
   r.file = s
@@ -502,13 +502,13 @@ io csv_open (c: Ctx, w: Worker, r: Src)
 # ---- the pipeline ---------------------------------------------------------
 
 # Stream the file through a stage, see Src.
-io csv_scan (c: Ctx, s: Src, st: Stage, tests: Vec<Expr>)
+io csv_scan (c: Ctx, s: Src, st: Stage, tests: Vec<Expr>) effects(read, write, alloc, io, state, trap)
   p: Pool = c.pool
   if csv_start(c, s.file) == 0; return 0; end
   par_run(p, fn_ref(job_csv), st, s.size < 2 * p.block)
   0
 
-io job_csv (w: Worker, st: Stage)
+io job_csv (w: Worker, st: Stage) effects(read, write, alloc, io, state, trap)
   sc = st.scan
   s: Csv = sc.src.file
   b = block_of(w)
@@ -547,12 +547,12 @@ io job_csv (w: Worker, st: Stage)
   0
 
 # Look at every value for the types of the columns, see Src.
-io csv_learn (c: Ctx, s: Src) -> i64
+io csv_learn (c: Ctx, s: Src) -> i64 effects(read, write, alloc, io, state, trap)
   if csv_start(c, s.file) == 0; return 0; end
   par_run(c.pool, fn_ref(job_infer), s.file, 0)
   1
 
-io job_infer (w: Worker, s: Csv)
+io job_infer (w: Worker, s: Csv) effects(read, write, alloc, io, trap)
   b = block_of(w)
   need_reset(w, s.src.names.len)
   w.err = 0
@@ -561,7 +561,7 @@ io job_infer (w: Worker, s: Csv)
 
 # Records in the block when that is just its line count, else -1: quotes may
 # hide newlines, and blank lines are not records.
-io csv_count (b: Block) -> i64
+io csv_count (b: Block) -> i64 effects(read)
   p = b.p
   n = b.e - p
   if n == 0; return 0; end

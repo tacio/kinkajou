@@ -103,7 +103,7 @@ struct Wave
 end
 
 # Make `s` a columnar source. The format fills in the columns and the rest.
-io cols_new (s: Src, meta) -> ColFile
+io cols_new (s: Src, meta) -> ColFile effects(write, alloc, io)
   cf = alloc ColFile
   cf.rows = vec_new(16)
   cf.fields = vec_new(16)
@@ -114,7 +114,7 @@ io cols_new (s: Src, meta) -> ColFile
   s.scan = fn_ref(cols_scan)
   cf
 
-io part_add (ch: Chunk, first, n, own)
+io part_add (ch: Chunk, first, n, own) effects(read, write, alloc)
   pt = alloc Part
   pt.ch = ch
   pt.first = first
@@ -126,7 +126,7 @@ io part_add (ch: Chunk, first, n, own)
 # ---- problems -------------------------------------------------------------
 
 # Note a problem with column f; the first one is reported when the wave is done.
-io col_fault (r: Reader, f, what)
+io col_fault (r: Reader, f, what) effects(read, write)
   if r.fault == 0 || r.fault_f < 0
     r.fault = what
     r.fault_f = f
@@ -134,7 +134,7 @@ io col_fault (r: Reader, f, what)
   0
 
 # After converting values of column f: pass on what `convert` noticed.
-io col_notes (r: Reader, s: Src, f)
+io col_notes (r: Reader, s: Src, f) effects(read, write, io)
   w = r.w
   if r.wide
     need = w.need
@@ -150,7 +150,7 @@ io col_notes (r: Reader, s: Src, f)
   if r.fault && r.fault_f < 0; r.fault_f = f; end
   0
 
-io cols_faults (c: Ctx, p: Pool, s: Src) -> i64
+io cols_faults (c: Ctx, p: Pool, s: Src) -> i64 effects(read, write, alloc)
   for i in 0..p.nw
     r: Reader = p.workers[i].reader
     if r == 0; continue; end
@@ -172,7 +172,7 @@ io cols_faults (c: Ctx, p: Pool, s: Src) -> i64
 
 # ---- jobs -----------------------------------------------------------------
 
-io job_chunk (w: Worker, wv: Wave)
+io job_chunk (w: Worker, wv: Wave) effects(read, write, alloc, io, state, trap)
   r = reader_of(w)
   arena_rewind(r.wave)
   if w.need.len == 0; need_reset(w, wv.src.names.len); end
@@ -186,7 +186,7 @@ io job_chunk (w: Worker, wv: Wave)
   end
   0
 
-io job_part (w: Worker, wv: Wave)
+io job_part (w: Worker, wv: Wave) effects(read, write, alloc, io, state, trap)
   r = reader_of(w)
   while 1
     i = claim(w)
@@ -198,7 +198,7 @@ io job_part (w: Worker, wv: Wave)
   end
   0
 
-io job_rows (w: Worker, st: Stage)
+io job_rows (w: Worker, st: Stage) effects(read, write, alloc, io, state, trap)
   wv: Wave = st.feed
   stage_enter(w, st)
   regs = w.regs
@@ -230,7 +230,7 @@ io job_rows (w: Worker, st: Stage)
   0
 
 # Give the wave a chunk to read: column j of the scan, column f of the source.
-io wave_chunk (wv: Wave, g, j, f, ty)
+io wave_chunk (wv: Wave, g, j, f, ty) effects(read, write, alloc)
   if wv.nc == wv.chunks.len
     ch = alloc Chunk
     ch.parts = vec_new(16)
@@ -252,7 +252,7 @@ io wave_chunk (wv: Wave, g, j, f, ty)
   0
 
 # Stream the source through the stage, see Src.
-io cols_scan (c: Ctx, s: Src, st: Stage, tests: Vec<Expr>)
+io cols_scan (c: Ctx, s: Src, st: Stage, tests: Vec<Expr>) effects(read, write, alloc, io, state, trap)
   p: Pool = c.pool
   sc = st.scan
   cf: ColFile = s.file
@@ -309,7 +309,7 @@ io cols_scan (c: Ctx, s: Src, st: Stage, tests: Vec<Expr>)
   end
   0
 
-io wave_run (c: Ctx, p: Pool, st: Stage, wv: Wave, stop)
+io wave_run (c: Ctx, p: Pool, st: Stage, wv: Wave, stop) effects(read, write, alloc, io, state, trap)
   if wv.n > wv.cap
     wv.cap = wv.n + wv.n / 4
     for j in 0..wv.cells.len; vec_set(wv.cells, j, buf_alloc(wv.cap * 8 + PAD)); end

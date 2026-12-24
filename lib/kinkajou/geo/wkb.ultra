@@ -25,14 +25,14 @@ struct GeoIn
   p10: i64
 end
 
-io geo_type (p) -> i64
+io geo_type (p) -> i64 effects(read)
   rd_u32(p, 1)
 
-io geo_empty (p) -> i64
+io geo_empty (p) -> i64 effects(read)
   if rd_u32(p, 1) == Gt.Point; return (ptr_read_i64(p, 5) & F_ABS) > F_INF && (ptr_read_i64(p, 13) & F_ABS) > F_INF; end
   rd_u32(p, 5) == 0
 
-io geo_name (t) -> i64
+io geo_name (t) -> i64 effects(read)
   match t
     Gt.Point => return "POINT"
     Gt.Line => return "LINESTRING"
@@ -45,7 +45,7 @@ io geo_name (t) -> i64
   ""
 
 # The same in the spelling of GeoJSON.
-io geo_label (t) -> i64
+io geo_label (t) -> i64 effects(read)
   match t
     Gt.Point => return "Point"
     Gt.Line => return "LineString"
@@ -61,7 +61,7 @@ io geo_label (t) -> i64
 
 # Bytes taken by the geometry at p when it is well-formed little-endian 2D WKB
 # within n bytes, else -1. `want` restricts the type (0 for any).
-io wkb_size (p, n, want, depth) -> i64
+io wkb_size (p, n, want, depth) -> i64 effects(read)
   if n < 9 || ptr_read_u8(p, 0) != 1 || depth > GEO_DEPTH; return -1; end
   t = rd_u32(p, 1)
   if t < 1 || t > 7 || want != 0 && t != want; return -1; end
@@ -83,7 +83,7 @@ io wkb_size (p, n, want, depth) -> i64
   end
   at
 
-io in_u32 (r: GeoIn, le) -> i64
+io in_u32 (r: GeoIn, le) -> i64 effects(read, write)
   if r.e - r.p < 4
     r.bad = 1
     return 0
@@ -93,7 +93,7 @@ io in_u32 (r: GeoIn, le) -> i64
   if le then v else ushr(bswap(v), 32) end
 
 # Copy k points, leaving out all but the first two of `dims` coordinates.
-io in_points (r: GeoIn, b: bytes, k, dims, le)
+io in_points (r: GeoIn, b: bytes, k, dims, le) effects(read, write, alloc, trap)
   if k > (r.e - r.p) / (dims << 3)
     r.bad = 1
     return 0
@@ -108,7 +108,7 @@ io in_points (r: GeoIn, b: bytes, k, dims, le)
   0
 
 # Rewrite any flavour of WKB at the cursor into b as the canonical one.
-io wkb_in (r: GeoIn, b: bytes, want, depth)
+io wkb_in (r: GeoIn, b: bytes, want, depth) effects(read, write, alloc, trap)
   if r.e - r.p < 5 || depth > GEO_DEPTH || ptr_read_u8(r.p, 0) > 1
     r.bad = 1
     return 0
@@ -150,7 +150,7 @@ io wkb_in (r: GeoIn, b: bytes, want, depth)
   0
 
 # The cell for the WKB at p[0..n], or NUL when it is not valid.
-io geo_from_wkb (a: Arena, r: GeoIn, b: bytes, p, n) -> i64
+io geo_from_wkb (a: Arena, r: GeoIn, b: bytes, p, n) -> i64 effects(read, write, alloc, trap)
   if wkb_size(p, n, 0, 0) == n; return sv_new(a, p, n); end
   r.p = p
   r.e = p + n
@@ -160,7 +160,7 @@ io geo_from_wkb (a: Arena, r: GeoIn, b: bytes, p, n) -> i64
   if r.bad || r.p != r.e; return NUL; end
   sv_keep(a, b)
 
-io geo_point (a: Arena, x, y) -> i64
+io geo_point (a: Arena, x, y) -> i64 effects(read, write, alloc)
   q = arena_alloc(a, 21)
   ptr_write_u8(q, 0, 1)
   ptr_write_i32(q, 1, Gt.Point)
@@ -170,35 +170,35 @@ io geo_point (a: Arena, x, y) -> i64
 
 # ---- WKT in ---------------------------------------------------------------
 
-io wkt_space (r: GeoIn)
+io wkt_space (r: GeoIn) effects(read, write)
   while r.p < r.e && ptr_read_u8(r.p, 0) <= ' '; r.p = r.p + 1; end
   0
 
 # Take character c if it comes next.
-io wkt_eat (r: GeoIn, c) -> i64
+io wkt_eat (r: GeoIn, c) -> i64 effects(read, write)
   wkt_space(r)
   if r.p >= r.e || ptr_read_u8(r.p, 0) != c; return 0; end
   r.p = r.p + 1
   1
 
 # Length of the word at the cursor.
-io wkt_word (r: GeoIn) -> i64
+io wkt_word (r: GeoIn) -> i64 effects(read, write)
   wkt_space(r)
   n = 0
   while r.p + n < r.e && ule((ptr_read_u8(r.p, n) | 32) - 'a', 25); n += 1; end
   n
 
-io wkt_is (r: GeoIn, n, z) -> i64
+io wkt_is (r: GeoIn, n, z) -> i64 effects(read)
   n == str_len(z) && mem_cmp_ci(r.p, n, z, n) == 0
 
-io wkt_empty (r: GeoIn) -> i64
+io wkt_empty (r: GeoIn) -> i64 effects(read, write)
   n = wkt_word(r)
   if wkt_is(r, n, "empty") == 0; return 0; end
   r.p = r.p + n
   1
 
 # "x y", with any further numbers dropped.
-io wkt_xy (r: GeoIn, b: bytes)
+io wkt_xy (r: GeoIn, b: bytes) effects(read, write, alloc, trap)
   for i in 0..4
     wkt_space(r)
     n = 0
@@ -229,16 +229,16 @@ io wkt_xy (r: GeoIn, b: bytes)
   0
 
 # Leave room for a count and return where it goes.
-io count_open (b: bytes) -> i64
+io count_open (b: bytes) -> i64 effects(read, write, alloc)
   put_u32(b, 0)
   b.len - 4
 
-io count_close (b: bytes, at, k)
+io count_close (b: bytes, at, k) effects(read, write)
   ptr_write_i32(bytes_ptr(b), at, k)
   0
 
 # "(x y, x y, ...)" as a count and points.
-io wkt_path (r: GeoIn, b: bytes)
+io wkt_path (r: GeoIn, b: bytes) effects(read, write, alloc, trap)
   at = count_open(b)
   if wkt_empty(r); return 0; end
   if wkt_eat(r, '(') == 0
@@ -255,7 +255,7 @@ io wkt_path (r: GeoIn, b: bytes)
   count_close(b, at, k)
 
 # The part after the type name.
-io wkt_body (r: GeoIn, b: bytes, t, depth)
+io wkt_body (r: GeoIn, b: bytes, t, depth) effects(read, write, alloc, trap)
   bytes_push_u8(b, 1)
   put_u32(b, t)
   if t == Gt.Point
@@ -300,7 +300,7 @@ io wkt_body (r: GeoIn, b: bytes, t, depth)
   count_close(b, at, k)
 
 # One geometry with its type name, as in POLYGON Z ((...)).
-io wkt_in (r: GeoIn, b: bytes, depth)
+io wkt_in (r: GeoIn, b: bytes, depth) effects(read, write, alloc, trap)
   n = wkt_word(r)
   if depth > GEO_DEPTH; r.bad = 1; end
   t = 0
@@ -326,7 +326,7 @@ io wkt_in (r: GeoIn, b: bytes, depth)
   wkt_body(r, b, t, depth)
 
 # A geometry from text: WKT, EWKT or hexadecimal WKB; raw WKB works as well.
-io geo_from_text (a: Arena, r: GeoIn, b: bytes, p, n) -> i64
+io geo_from_text (a: Arena, r: GeoIn, b: bytes, p, n) -> i64 effects(read, write, alloc, trap)
   if n == 0; return NUL; end
   c = ptr_read_u8(p, 0)
   if c <= 1; return geo_from_wkb(a, r, b, p, n); end
@@ -356,25 +356,25 @@ io geo_from_text (a: Arena, r: GeoIn, b: bytes, p, n) -> i64
 
 # ---- out ------------------------------------------------------------------
 
-io coord_put (b: bytes, t, v, o: Num)
+io coord_put (b: bytes, t, v, o: Num) effects(read, write, alloc, trap)
   v = f_norm(v)
   f_put(b, t, v, o)
   # WKT and GeoJSON readers expect 30, not 30.0.
   if b.len > 2 && b[b.len - 1] == '0' && b[b.len - 2] == '.'; bytes_pop2(b); end
   0
 
-io bytes_pop2 (b: bytes)
+io bytes_pop2 (b: bytes) effects(read, write)
   # The length is the second word of the header.
   ptr_write_i64(b, 8, b.len - 2)
   0
 
-io xy_put (b: bytes, t, p, sep, o: Num)
+io xy_put (b: bytes, t, p, sep, o: Num) effects(read, write, alloc, trap)
   coord_put(b, t, ptr_read_i64(p, 0), o)
   bytes_push_u8(b, sep)
   coord_put(b, t, ptr_read_i64(p, 8), o)
   0
 
-io path_put (b: bytes, t, p, k, json, o: Num)
+io path_put (b: bytes, t, p, k, json, o: Num) effects(read, write, alloc, trap)
   bytes_push_u8(b, if json then '[' else '(' end)
   for i in 0..k
     if i > 0; push_z(b, if json then "," else ", " end); end
@@ -386,7 +386,7 @@ io path_put (b: bytes, t, p, k, json, o: Num)
   0
 
 # The coordinates of the WKB at p; returns where it ends.
-io body_put (b: bytes, t, p, json, o: Num) -> i64
+io body_put (b: bytes, t, p, json, o: Num) -> i64 effects(read, write, alloc, trap)
   ty = rd_u32(p, 1)
   if ty == Gt.Point
     if json; bytes_push_u8(b, '['); else bytes_push_u8(b, '('); end
@@ -419,7 +419,7 @@ io body_put (b: bytes, t, p, json, o: Num) -> i64
   bytes_push_u8(b, if json then ']' else ')' end)
   p
 
-io wkt_put (b: bytes, t, p, o: Num) -> i64
+io wkt_put (b: bytes, t, p, o: Num) -> i64 effects(read, write, alloc, trap)
   push_z(b, geo_name(rd_u32(p, 1)))
   if geo_empty(p)
     bytes_push(b, " EMPTY")
@@ -428,7 +428,7 @@ io wkt_put (b: bytes, t, p, o: Num) -> i64
   bytes_push_u8(b, ' ')
   body_put(b, t, p, 0, o)
 
-io geojson_put (b: bytes, t, p, o: Num) -> i64
+io geojson_put (b: bytes, t, p, o: Num) -> i64 effects(read, write, alloc, trap)
   ty = rd_u32(p, 1)
   bytes_push(b, "{\"type\":\"")
   push_z(b, geo_label(ty))
@@ -446,7 +446,7 @@ io geojson_put (b: bytes, t, p, o: Num) -> i64
 
 # A coordinate system is kept as it came: PROJJSON, or a code such as
 # "OGC:CRS84". This is its code, or 0 when it does not name one.
-io crs_id (s: bytes) -> bytes
+io crs_id (s: bytes) -> bytes effects(read, write, alloc)
   if s == 0; return 0; end
   if s.len == 0 || s[0] != '{'
     # A plain code has the form AUTHORITY:NUMBER.
@@ -464,17 +464,17 @@ io crs_id (s: bytes) -> bytes
   json_text(r, k)
   r
 
-io crs_name (s: bytes) -> bytes
+io crs_name (s: bytes) -> bytes effects(read, write, alloc)
   id = crs_id(s)
   if id != 0 then id else fmt "an unnamed one" end
 
 # Are both known, and not the same? Longitude always comes first here, so the
 # two names for plain WGS 84 mean the same thing.
-io crs_differ (a: bytes, b: bytes) -> i64
+io crs_differ (a: bytes, b: bytes) -> i64 effects(read, write, alloc)
   x = crs_id(a)
   y = crs_id(b)
   if x == 0 || y == 0 || str_eq(x, y); return 0; end
   (crs_lonlat(x) && crs_lonlat(y)) == 0
 
-io crs_lonlat (id: bytes) -> i64
+io crs_lonlat (id: bytes) -> i64 effects(read)
   str_eq(id, "OGC:CRS84") || str_eq(id, "EPSG:4326")

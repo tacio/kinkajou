@@ -28,29 +28,29 @@ struct Src
   dirty: i64
 end
 
-io src_new (path: bytes) -> Src
+io src_new (path: bytes) -> Src effects(write, alloc)
   s = alloc Src
   s.path = path
   s.names = vec_new(32)
   s.tys = vec_new(32)
   s
 
-io src_dirty (s: Src) -> i64
+io src_dirty (s: Src) -> i64 effects(read, io)
   atomic_load_i64(s, offsetof(Src, dirty))
 
-io src_set_dirty (s: Src, v)
+io src_set_dirty (s: Src, v) effects(write, io)
   atomic_store_i64(s, offsetof(Src, dirty), v)
   0
 
 # Column number of `name`, or -1.
-io src_field (s: Src, name: bytes) -> i64
+io src_field (s: Src, name: bytes) -> i64 effects(read)
   for i in 0..s.names.len
     if str_eq(s.names[i], name); return i; end
   end
   -1
 
 # Read exactly n bytes at `off`. Returns 0 when they are not there.
-io src_pread (s: Src, d, n, off) -> i64
+io src_pread (s: Src, d, n, off) -> i64 effects(read, write, io)
   if s.mem != 0
     if off < 0 || off + n > s.mem.len; return 0; end
     mem_copy(d, bytes_ptr(s.mem) + off, n)

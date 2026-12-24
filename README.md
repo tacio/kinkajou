@@ -5,7 +5,7 @@
 A small columnar dataframe engine written entirely in [UltraLang](https://github.com/leostera/ultralang):
 a pocket-sized Polars. It is a lazy, multithreaded, streaming query engine for CSV, Parquet, Arrow and
 GeoJSON files that knows about geometry, usable as a command and as a library. No dependencies: codecs,
-file formats and geometry are all in here, in a static binary of about 730 KB that starts in under a millisecond.
+file formats and geometry are all in here, in a static binary of about 750 KB that starts in under a millisecond.
 
 The command is `kj`. This is version 0.2: well tested, but not ready for production. The [roadmap](ROADMAP.md) says where
 it is going, and [docs/stability.md](docs/stability.md) what is missing.
@@ -165,7 +165,7 @@ Cacilhas  Rossio    2977
 ```
 use kinkajou
 
-io main ()
+io main () effects(read, write, alloc, io, state, trap)
   kj = kj_new(0)                       # 0 = one thread per CPU
   df = kj_query(kj, fmt "trips.csv | group city agg n = count()")
   if df == 0; println "{kj.err:s}"; exit(1); end
@@ -243,7 +243,8 @@ The layers meet in a few places where one side calls the other through a functio
 
 State that a worker keeps for one of these hangs off an untyped slot of `Worker`, which only the module that made it
 looks into. `tools/modules.py` checks the layers, that every module imports exactly what it uses and compiles on its
-own, and that nothing is left unused; `--fix` writes the imports. `make test` includes it.
+own, and that nothing is left unused; `--fix` writes the imports. `make test` includes it. Every function declares its
+effects; when one gains an effect, `tools/effects.py` adds it to everyone who calls it.
 
 Every cell is an `i64`: a number, the bits of a double, a day, or for text and geometry a 48-bit address and
 a 16-bit length, pointing into the read buffer until something has to keep them.
@@ -252,7 +253,7 @@ a 16-bit length, pointing into the read buffer until something has to keep them.
 
 - `tests/fuzz.py` generates random CSVs and pipelines and compares kinkajou byte for byte with a naive
   reference interpreter in Python, with block sizes down to one byte and 1 to 12 threads. The last
-  full run, 19,652 cases, had no mismatches.
+  full run, 19,631 cases, had no mismatches.
 - `tests/format_fuzz.py` writes random tables with PyArrow, Polars and DuckDB in random encodings, codecs and page
   layouts and compares what kinkajou reads; then the other way round, with kinkajou writing and the others reading.
   Filters on Parquet, where row groups are skipped, are compared with the same filters on Arrow, where none are.
@@ -324,10 +325,16 @@ The header of [bench/run.py](bench/run.py) says how to reproduce this.
 - `len`, `slice`, `lower` and `upper` work on bytes and ASCII letters.
 - Built and tested on Linux x86-64 only.
 
+## Experiments
+
+[experiments/rules](experiments/rules/README.md) is a prototype of where kinkajou may be going: business rules that are
+checked on every input they allow, and programs that can prove which rules they contain.
+
 ## About UltraLang
 
 Ultra is young and moves fast, which is why the compiler commit is pinned. It already ships `ultracsv` and
 `ultrasql` among its examples; kinkajou shares no code with them. Its repository got the MIT license on 2026-12-24,
-after the pinned commit, so move to a newer one before redistributing anything built with it.
+an hour after the commit that kinkajou is pinned to. Later ones do not work on Linux x86-64 yet; see
+[toolchain/README.md](toolchain/README.md).
 
 What writing kinkajou taught us about the language, good and bad, is in [docs/ultra-notes.md](docs/ultra-notes.md).

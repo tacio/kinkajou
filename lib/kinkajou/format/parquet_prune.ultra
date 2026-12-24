@@ -17,18 +17,18 @@ use ./convert
 use ./parquet_meta
 
 # May group g hold a row for which all tests are true?
-io pq_matches (c: Ctx, s: Src, g, tests: Vec<Expr>) -> i64
+io pq_matches (c: Ctx, s: Src, g, tests: Vec<Expr>) -> i64 effects(read, write, alloc, trap)
   for i in 0..tests.len
     if may_match(c, s, g, tests[i]) == 0; return 0; end
   end
   1
 
-io rows_of (s: Src, g) -> i64
+io rows_of (s: Src, g) -> i64 effects(read)
   cf: ColFile = s.file
   cf.rows[g]
 
 # Lower or upper bound of column f in group g as a cell, or OVF if unknown.
-io pq_bound (c: Ctx, s: Src, g, f, upper) -> i64
+io pq_bound (c: Ctx, s: Src, g, f, upper) -> i64 effects(read, write, alloc, trap)
   k = pq_chunk_of(s, g, f)
   cf: ColFile = s.file
   fld = cf.fields[f]
@@ -64,7 +64,7 @@ io pq_bound (c: Ctx, s: Src, g, f, upper) -> i64
   if bad then OVF else ptr_read_i64(cell, 0) end
 
 # One cell as a float.
-io cell_float (c: Ctx, v, ty, scale) -> i64
+io cell_float (c: Ctx, v, ty, scale) -> i64 effects(read, write, alloc)
   if ty == Ty.Float; return v; end
   d = buf_alloc(16)
   ptr_write_i64(d, 0, v)
@@ -72,7 +72,7 @@ io cell_float (c: Ctx, v, ty, scale) -> i64
   ptr_read_i64(d, 0)
 
 # Compare two cells of types that the language lets you compare: -1, 0 or 1.
-io cell_cmp (c: Ctx, x, tx, sx, y, ty, sy) -> i64
+io cell_cmp (c: Ctx, x, tx, sx, y, ty, sy) -> i64 effects(read, write, alloc, trap)
   if is_view(tx); return sv_cmp(x, y); end
   if tx == Ty.Float || ty == Ty.Float
     x = f_key(cell_float(c, x, tx, sx))
@@ -89,7 +89,7 @@ io cell_cmp (c: Ctx, x, tx, sx, y, ty, sy) -> i64
   end
   if x < y then -1 else x > y end
 
-io may_match (c: Ctx, s: Src, g, e: Expr) -> i64
+io may_match (c: Ctx, s: Src, g, e: Expr) -> i64 effects(read, write, alloc, trap)
   if e.kind != Ex.Op; return 1; end
   op = e.op
   a = e.args[0]
@@ -144,7 +144,7 @@ io may_match (c: Ctx, s: Src, g, e: Expr) -> i64
 
 # Bounds of the geometries that `e` stands for in group g: x0, y0, x1, y1 at d.
 # Returns 0 when they are not known.
-io group_box (c: Ctx, s: Src, g, e: Expr, d) -> i64
+io group_box (c: Ctx, s: Src, g, e: Expr, d) -> i64 effects(read, write, alloc, trap)
   if e.kind == Ex.Lit
     if e.ty != Ty.Geom || e.val == NUL; return 0; end
     pool: Pool = c.pool
@@ -200,7 +200,7 @@ io group_box (c: Ctx, s: Src, g, e: Expr, d) -> i64
   ptr_write_i64(d, 24, ptr_read_i64(box, 24))
   1
 
-io may_meet (c: Ctx, s: Src, g, e: Expr) -> i64
+io may_meet (c: Ctx, s: Src, g, e: Expr) -> i64 effects(read, write, alloc, trap)
   a = buf_alloc(32)
   b = buf_alloc(32)
   if group_box(c, s, g, e.args[0], a) == 0 || group_box(c, s, g, e.args[1], b) == 0; return 1; end

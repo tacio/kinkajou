@@ -8,7 +8,7 @@ use ./text_write
 
 # A FeatureCollection, or with `lines` one feature per line. The first geometry
 # column is the geometry, everything else a property.
-io write_geojson (c: Ctx, fr: Frame, o: Out, lines) -> i64
+io write_geojson (c: Ctx, fr: Frame, o: Out, lines) -> i64 effects(read, write, alloc, io, trap)
   b = o.b
   cols = fr.cols
   at = geo_col(fr)

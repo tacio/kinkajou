@@ -18,17 +18,17 @@ struct Rows
 end
 
 # Compile the sink.
-io collect_add (st: Stage)
+io collect_add (st: Stage) effects(write, io)
   stage_sink(st, 0, fn_ref(collect_open), fn_ref(collect_take), fn_ref(collect_finish))
 
-io collect_open (w: Worker, st: Stage)
+io collect_open (w: Worker, st: Stage) effects(write, alloc)
   r = alloc Rows
   r.pages = vec_new(16)
   r.segs = vec_new(16)
   w.sink = r
   0
 
-io collect_take (w: Worker, st: Stage, n)
+io collect_take (w: Worker, st: Stage, n) effects(read, write, alloc, io)
   r: Rows = w.sink
   env = st.env
   pages = r.pages
@@ -70,7 +70,7 @@ struct ConcatJob
   cols: Vec<Col>
 end
 
-io job_concat (w: Worker, j: ConcatJob)
+io job_concat (w: Worker, j: ConcatJob) effects(read, write, io)
   while 1
     t = claim(w) * 5
     if t >= j.segs.len; break; end
@@ -86,7 +86,7 @@ io job_concat (w: Worker, j: ConcatJob)
   end
   0
 
-io collect_finish (c: Ctx, p: Pool, st: Stage) -> Frame
+io collect_finish (c: Ctx, p: Pool, st: Stage) -> Frame effects(read, write, alloc, io, state, trap)
   rs: Vec<Rows> = vec_new(p.nw)
   for i in 0..p.nw
     if p.workers[i].sink != 0; vec_push(rs, p.workers[i].sink); end

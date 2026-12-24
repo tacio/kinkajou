@@ -12,7 +12,7 @@ use ./parquet_prune
 use ./thrift
 
 # Read the footer. Returns 0 on error.
-io pq_open (c: Ctx, s: Src) -> i64
+io pq_open (c: Ctx, s: Src) -> i64 effects(read, write, alloc, io)
   tail = buf_alloc(8 + PAD)
   if s.size < 12 || src_pread(s, tail, 8, s.size - 8) == 0; return pq_bad(c, s); end
   if ptr_read_i32(tail, 4) == 0x45524150; return fail(c, fmt "{s.path:s} is encrypted, which is not supported"); end

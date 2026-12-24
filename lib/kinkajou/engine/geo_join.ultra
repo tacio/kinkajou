@@ -31,7 +31,7 @@ struct SpatialT
 end
 
 # Boxes and decoded shapes of the right side.
-io job_geo_prep (w: Worker, s: SpatialT)
+io job_geo_prep (w: Worker, s: SpatialT) effects(read, write, alloc, io, trap)
   g = w.geo
   while 1
     lo = claim(w) * 256
@@ -60,7 +60,7 @@ io job_geo_prep (w: Worker, s: SpatialT)
   end
   0
 
-io spatial_build (p: Pool, s: SpatialT)
+io spatial_build (p: Pool, s: SpatialT) effects(read, write, alloc, io, state, trap)
   s.prep = buf_alloc(s.n * 8 + 8)
   s.boxes = buf_alloc(s.n * 32 + 32)
   par_run(p, fn_ref(job_geo_prep), s, s.n < 512)
@@ -68,7 +68,7 @@ io spatial_build (p: Pool, s: SpatialT)
   0
 
 # Rows on the right that match left cell v, in ascending order.
-io spatial_hits (w: Worker, s: SpatialT, v, hits: vec)
+io spatial_hits (w: Worker, s: SpatialT, v, hits: vec) effects(read, write, alloc, trap)
   vec_clear(hits)
   if v == NUL || s.tree.n == 0; return 0; end
   g = w.geo
@@ -151,7 +151,7 @@ io spatial_hits (w: Worker, s: SpatialT, v, hits: vec)
 
 # Compile a spatial join: build the tree over the right side and emit the probe.
 # The right side has run already.
-io geo_join_add (st: Stage, nd: Node) -> i64
+io geo_join_add (st: Stage, nd: Node) -> i64 effects(read, write, alloc, io, state, trap)
   c = st.c
   s = alloc SpatialT
   s.op = nd.geo.op
@@ -166,7 +166,7 @@ io geo_join_add (st: Stage, nd: Node) -> i64
 
 # Match the batch in the spatial join at `pc` and run the rest of the program on
 # the pairs, like join_probe.
-io geo_probe (w: Worker, st: Stage, pc, n)
+io geo_probe (w: Worker, st: Stage, pc, n) effects(read, write, alloc, io, state, trap)
   j: Join = st.prog[pc].join
   s: SpatialT = j.side
   regs = w.regs

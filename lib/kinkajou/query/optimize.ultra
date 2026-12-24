@@ -9,30 +9,30 @@ use ./bind
 
 # ---- what refers to what --------------------------------------------------
 
-io ex_refs (e: Expr, m: map)
+io ex_refs (e: Expr, m: map) effects(read, write, alloc)
   if e.kind == Ex.Col; map_set_i64(m, e.name, 1); end
   for i in 0..e.args.len; ex_refs(e.args[i], m); end
   0
 
 # Do all names in `m` appear in / avoid the given lists?
-io refs_in_cols (m: map, cols: Vec<Col>) -> i64
+io refs_in_cols (m: map, cols: Vec<Col>) -> i64 effects(read, write, alloc)
   for i in 0..map_len(m)
     if cols_find(cols, str_dup(map_key_ptr(m, i), map_key_len(m, i))) == 0; return 0; end
   end
   1
 
-io refs_hit_items (m: map, items: Vec<Item>) -> i64
+io refs_hit_items (m: map, items: Vec<Item>) -> i64 effects(read)
   for i in 0..items.len
     if map_has(m, items[i].name); return 1; end
   end
   0
 
-io refs_all_keys (m: map, keys: Vec<Item>) -> i64
+io refs_all_keys (m: map, keys: Vec<Item>) -> i64 effects(read)
   hits = 0
   for i in 0..keys.len; hits += map_has(m, keys[i].name); end
   hits == map_len(m)
 
-io key_uses (nd: Node, name: bytes) -> i64
+io key_uses (nd: Node, name: bytes) -> i64 effects(read)
   for j in 0..nd.keys.len
     if str_eq(nd.keys[j].ex.name, name); return 1; end
   end
@@ -43,7 +43,7 @@ io key_uses (nd: Node, name: bytes) -> i64
 # May a filter reading columns `m` run before node `nd` instead of after it?
 # `before` is the schema entering nd. Limits are the barrier that matters:
 # `head 10 | filter p` and `filter p | head 10` are different queries.
-io can_swap (m: map, nd: Node, before: Vec<Col>) -> i64
+io can_swap (m: map, nd: Node, before: Vec<Col>) -> i64 effects(read, write, alloc)
   match nd.kind
     Pk.Sort => return 1
     Pk.With => return refs_hit_items(m, nd.items) == 0
@@ -63,7 +63,7 @@ io can_swap (m: map, nd: Node, before: Vec<Col>) -> i64
 
 # `a and b` becomes two filters; the second still only sees rows that pass the
 # first, just as `and` would not look at b otherwise.
-io split_and (e: Expr, cols: Vec<Col>, out: Vec<Node>)
+io split_and (e: Expr, cols: Vec<Col>, out: Vec<Node>) effects(read, write, alloc)
   if e.kind == Ex.Op && e.op == Op.And
     split_and(e.args[0], cols, out)
     split_and(e.args[1], cols, out)
@@ -77,7 +77,7 @@ io split_and (e: Expr, cols: Vec<Col>, out: Vec<Node>)
 
 # Could evaluating `e` overflow? Such a filter must not be moved ahead of
 # anything that removes rows, or it could fail on rows it was never meant to see.
-io can_fail (e: Expr) -> i64
+io can_fail (e: Expr) -> i64 effects(read)
   if e.kind == Ex.Op
     op = e.op
     if op <= Op.Mod && e.ty != Ty.Str && e.ty != Ty.Float || op == Op.ToDec || op == Op.If || op == Op.Coalesce; return 1; end
@@ -90,7 +90,7 @@ io can_fail (e: Expr) -> i64
   0
 
 # Move filters as close to the source as their meaning allows.
-io push_filters (pl: Plan)
+io push_filters (pl: Plan) effects(read, write, alloc)
   flat: Vec<Node> = vec_new(8)
   for i in 0..pl.nodes.len
     if pl.nodes[i].kind == Pk.Filter; split_and(pl.nodes[i].pred, pl.nodes[i].out, flat); else vec_push(flat, pl.nodes[i]); end
@@ -143,7 +143,7 @@ io push_filters (pl: Plan)
   end
   0
 
-io right_only (m: map, nd: Node, left: Vec<Col>) -> i64
+io right_only (m: map, nd: Node, left: Vec<Col>) -> i64 effects(read, write, alloc)
   for i in 0..map_len(m)
     nm = str_dup(map_key_ptr(m, i), map_key_len(m, i))
     if has_name(left, nm) || join_is_key(nd, nm); return 0; end
@@ -152,19 +152,19 @@ io right_only (m: map, nd: Node, left: Vec<Col>) -> i64
 
 # ---- columns --------------------------------------------------------------
 
-io need_items (items: Vec<Item>, need: map) -> Vec<Item>
+io need_items (items: Vec<Item>, need: map) -> Vec<Item> effects(read, write, alloc)
   out: Vec<Item> = vec_new(items.len + 1)
   for i in 0..items.len
     if map_has(need, items[i].name); vec_push(out, items[i]); end
   end
   out
 
-io map_copy (m: map) -> map
+io map_copy (m: map) -> map effects(read, write, alloc)
   r = map_new
   for i in 0..map_len(m); map_set_i64(r, map_key_ptr(m, i), map_key_len(m, i), 1); end
   r
 
-io need_cols (cols: Vec<Col>) -> map
+io need_cols (cols: Vec<Col>) -> map effects(read, write, alloc)
   m = map_new
   for i in 0..cols.len; map_set_i64(m, cols[i].name, 1); end
   m
@@ -172,7 +172,7 @@ io need_cols (cols: Vec<Col>) -> map
 # Walk backwards, keeping only the columns something downstream reads. Each node
 # remembers the names live after it; what is left at the scan is all that has to
 # be read from the file.
-io drop_unused (pl: Plan, need: map)
+io drop_unused (pl: Plan, need: map) effects(read, write, alloc)
   i = pl.nodes.len - 1
   while i >= 0
     nd = pl.nodes[i]

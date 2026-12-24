@@ -42,20 +42,20 @@ struct Expr
   crs: bytes
 end
 
-io ex_new (kind, op) -> Expr
+io ex_new (kind, op) -> Expr effects(write, alloc)
   e = alloc Expr
   e.kind = kind
   e.op = op
   e.args = vec_new(2)
   e
 
-io ex_op (op, a: Expr, b: Expr) -> Expr
+io ex_op (op, a: Expr, b: Expr) -> Expr effects(read, write, alloc)
   e = ex_new(Ex.Op, op)
   vec_push(e.args, a)
   if b != 0; vec_push(e.args, b); end
   e
 
-io ex_col (name: bytes) -> Expr
+io ex_col (name: bytes) -> Expr effects(write, alloc)
   e = ex_new(Ex.Col, 0)
   e.name = name
   e
@@ -96,7 +96,7 @@ struct Plan
   order: Vec<Col>
 end
 
-io node_new (kind) -> Node
+io node_new (kind) -> Node effects(write, alloc)
   nd = alloc Node
   nd.kind = kind
   nd.items = vec_new(8)
@@ -104,17 +104,17 @@ io node_new (kind) -> Node
   nd.out = vec_new(8)
   nd
 
-io item_new (name: bytes, ex: Expr) -> Item
+io item_new (name: bytes, ex: Expr) -> Item effects(write, alloc)
   it = alloc Item
   it.name = name
   it.ex = ex
   it
 
-io plan_out (pl: Plan) -> Vec<Col>
+io plan_out (pl: Plan) -> Vec<Col> effects(read)
   pl.nodes[pl.nodes.len - 1].out
 
 # `sort | head k` keeps k rows per worker instead of sorting everything.
-io topk_of (pl: Plan, i) -> i64
+io topk_of (pl: Plan, i) -> i64 effects(read)
   if i + 1 >= pl.nodes.len; return 0; end
   nx = pl.nodes[i + 1]
   if pl.nodes[i].kind == Pk.Sort && nx.kind == Pk.Head && nx.n > 0 && nx.n <= 65536; return nx.n; end
@@ -122,7 +122,7 @@ io topk_of (pl: Plan, i) -> i64
 
 # ---- printing -------------------------------------------------------------
 
-io op_text (op) -> i64
+io op_text (op) -> i64 effects(read)
   match op
     Op.Add => return "+"
     Op.Sub => return "-"
@@ -192,7 +192,7 @@ io op_text (op) -> i64
   end
   ""
 
-io ag_text (op) -> i64
+io ag_text (op) -> i64 effects(read)
   match op
     Ag.Count => return "count"
     Ag.Sum => return "sum"
@@ -206,7 +206,7 @@ io ag_text (op) -> i64
   end
   ""
 
-io ex_put (b: bytes, e: Expr, nested)
+io ex_put (b: bytes, e: Expr, nested) effects(read, write, alloc, trap)
   if e.kind == Ex.Col
     bytes_push(b, e.name)
     return 0
@@ -252,7 +252,7 @@ io ex_put (b: bytes, e: Expr, nested)
   bytes_push_u8(b, ')')
   0
 
-io ex_text (e: Expr) -> bytes
+io ex_text (e: Expr) -> bytes effects(read, write, alloc, trap)
   b = bytes_new(64)
   ex_put(b, e, 0)
   b

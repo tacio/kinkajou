@@ -2,7 +2,7 @@
 
 use ./scratch
 
-io snappy_dec (p, n, d, cap) -> i64
+io snappy_dec (p, n, d, cap) -> i64 effects(read, write, trap)
   e = p + n
   len = 0
   sh = 0
@@ -71,10 +71,10 @@ io snappy_dec (p, n, d, cap) -> i64
 const SNAP_BITS = 14
 
 # Room that compressing n bytes may take.
-io snappy_bound (n) -> i64
+io snappy_bound (n) -> i64 effects(trap)
   32 + n + n / 6
 
-io snappy_lit (o, p, m) -> i64
+io snappy_lit (o, p, m) -> i64 effects(read, write)
   k = m - 1
   if k < 60
     ptr_write_u8(o, 0, k << 2)
@@ -89,7 +89,7 @@ io snappy_lit (o, p, m) -> i64
   o + m
 
 # Greedy matching of four-byte groups through a hash table, as in the original.
-io snappy_enc (z: Codec, p, n, d) -> i64
+io snappy_enc (z: Codec, p, n, d) -> i64 effects(read, write, alloc)
   if z.hash == 0; z.hash = buf_alloc(8 << SNAP_BITS); end
   tab = z.hash
   mem_set(tab, 0, 8 << SNAP_BITS)

@@ -12,7 +12,7 @@ use ./collections
 use ./program
 
 # Geometry from text or WKB; null when it cannot be read.
-io k_geo_in (w: Worker, a, d, n)
+io k_geo_in (w: Worker, a, d, n) effects(read, write, alloc, trap)
   for i in 0..n
     x = ptr_read_i64(a, i << 3)
     if x != NUL; x = geo_from_text(w.tmp, w.gin, w.wkb, sv_ptr(x), sv_len(x)); end
@@ -20,7 +20,7 @@ io k_geo_in (w: Worker, a, d, n)
   end
   0
 
-io k_point (w: Worker, a, b, d, n)
+io k_point (w: Worker, a, b, d, n) effects(read, write, alloc)
   for i in 0..n
     x = ptr_read_i64(a, i << 3)
     y = ptr_read_i64(b, i << 3)
@@ -30,7 +30,7 @@ io k_point (w: Worker, a, b, d, n)
   end
   0
 
-io k_geohash (w: Worker, a, b, d, n)
+io k_geohash (w: Worker, a, b, d, n) effects(read, write, alloc)
   t = w.text
   for i in 0..n
     x = ptr_read_i64(a, i << 3)
@@ -50,7 +50,7 @@ io k_geohash (w: Worker, a, b, d, n)
 
 # Functions of one geometry. Returns 2 when a lane could not be computed; it is
 # then marked OVF, see k_lift.
-io k_geo1 (w: Worker, i: Ins, a, d, n) -> i64
+io k_geo1 (w: Worker, i: Ins, a, d, n) -> i64 effects(read, write, alloc, trap)
   bad = 0
   op = i.op
   g = w.geo
@@ -99,7 +99,7 @@ io k_geo1 (w: Worker, i: Ins, a, d, n) -> i64
   bad
 
 # Coordinates that are not degrees. Only an error if the result gets used.
-io geo_err (w: Worker, i: Ins) -> i64
+io geo_err (w: Worker, i: Ins) -> i64 effects(read, write)
   if w.err == 0 && i.lazy == 0
     w.err = Er.Globe
     w.err_ex = i.ex
@@ -107,7 +107,7 @@ io geo_err (w: Worker, i: Ins) -> i64
   OVF
 
 # Functions of two geometries. When b is a literal, i.prep holds it decoded.
-io k_geo2 (w: Worker, i: Ins, a, b, e, d, n) -> i64
+io k_geo2 (w: Worker, i: Ins, a, b, e, d, n) -> i64 effects(read, write, alloc)
   bad = 0
   op = i.op
   g = w.geo

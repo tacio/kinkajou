@@ -58,7 +58,7 @@ const F_180 = 0x4066800000000000
 const F_90 = 0x4056800000000000
 const F_360 = 0x4076800000000000
 
-io shape_new () -> Shape
+io shape_new () -> Shape effects(read, write, alloc)
   s = alloc Shape
   s.cap = 64
   s.ed = buf_alloc(s.cap * 32)
@@ -67,7 +67,7 @@ io shape_new () -> Shape
   s.po = buf_alloc(s.pcap * 8 + 8)
   s
 
-io geo_new () -> Geo
+io geo_new () -> Geo effects(read, write, alloc)
   g = alloc Geo
   g.ex = buf_alloc(512)
   g.sa = shape_new
@@ -79,7 +79,7 @@ io geo_new () -> Geo
 
 # Add x to the expansion of k terms at e; returns the new count. Zero terms are
 # dropped, so the last one carries the sign.
-io ex_grow (e, k, x) -> i64
+io ex_grow (e, k, x) -> i64 effects(read, write)
   m = 0
   for i in 0..k
     y = ptr_read_i64(e, i << 3)
@@ -99,7 +99,7 @@ io ex_grow (e, k, x) -> i64
   m
 
 # Add a * b, exactly.
-io ex_mul (e, k, a, b) -> i64
+io ex_mul (e, k, a, b) -> i64 effects(read, write)
   p = fmul(a, b)
   c = fmul(F_SPLIT, a)
   ah = fsub(c, fsub(c, a))
@@ -111,7 +111,7 @@ io ex_mul (e, k, a, b) -> i64
   ex_grow(e, ex_grow(e, k, r), p)
 
 # 1 when c lies to the left of a -> b, -1 to the right, 0 on the line.
-io orient (g: Geo, ax, ay, bx, by, cx, cy) -> i64
+io orient (g: Geo, ax, ay, bx, by, cx, cy) -> i64 effects(read, write)
   l = fmul(fsub(ax, cx), fsub(by, cy))
   r = fmul(fsub(ay, cy), fsub(bx, cx))
   d = fsub(l, r)
@@ -129,7 +129,7 @@ io orient (g: Geo, ax, ay, bx, by, cx, cy) -> i64
 
 # ---- decoding -------------------------------------------------------------
 
-io shape_reset (s: Shape)
+io shape_reset (s: Shape) effects(write)
   s.dim = -1
   s.n = 0
   s.np = 0
@@ -140,7 +140,7 @@ io shape_reset (s: Shape)
   s.y1 = F_INF ^ NUL
   0
 
-io shape_edge (s: Shape, ax, ay, bx, by)
+io shape_edge (s: Shape, ax, ay, bx, by) effects(read, write, alloc)
   if s.n == s.cap
     s.cap = s.cap * 2
     q = buf_alloc(s.cap * 32)
@@ -155,7 +155,7 @@ io shape_edge (s: Shape, ax, ay, bx, by)
   s.n = s.n + 1
   0
 
-io shape_path (s: Shape, new)
+io shape_path (s: Shape, new) effects(read, write, alloc)
   if s.np == s.pcap
     s.ps = grow_buf(s.ps, s.np, s.pcap * 2 + 1)
     s.po = grow_buf(s.po, s.np, s.pcap * 2 + 1)
@@ -166,14 +166,14 @@ io shape_path (s: Shape, new)
   s.np = s.np + 1
   0
 
-io shape_grow_box (s: Shape, x, y)
+io shape_grow_box (s: Shape, x, y) effects(read, write)
   s.x0 = f_min(s.x0, x)
   s.y0 = f_min(s.y0, y)
   s.x1 = f_max(s.x1, x)
   s.y1 = f_max(s.y1, y)
   0
 
-io shape_points (s: Shape, p, k, dim, new)
+io shape_points (s: Shape, p, k, dim, new) effects(read, write, alloc)
   if k == 0; return 0; end
   s.dim = dim
   shape_path(s, new)
@@ -198,7 +198,7 @@ io shape_points (s: Shape, p, k, dim, new)
   0
 
 # Append the geometry at p (not a collection) to s; returns where it ends.
-io shape_add (s: Shape, p) -> i64
+io shape_add (s: Shape, p) -> i64 effects(read, write, alloc)
   t = rd_u32(p, 1)
   if t == Gt.Point
     x = ptr_read_i64(p, 5)
@@ -228,13 +228,13 @@ io shape_add (s: Shape, p) -> i64
   end
   p
 
-io shape_read (s: Shape, p) -> Shape
+io shape_read (s: Shape, p) -> Shape effects(read, write, alloc)
   shape_reset(s)
   shape_add(s, p)
   s
 
 # Bucket the edges by height so that a point only has to look at a few.
-io shape_index (s: Shape)
+io shape_index (s: Shape) effects(read, write, alloc, trap)
   if s.ns > 0 || s.dim != 2 || s.n < 24; return 0; end
   h = fsub(s.y1, s.y0)
   if flt(0, h) == 0 || h >= F_INF; return 0; end
@@ -280,5 +280,5 @@ io shape_index (s: Shape)
 
 # The bucket of height y. Rounding does not matter as long as it never goes
 # down when y goes up.
-io shape_slab (s: Shape, ns, y) -> i64
+io shape_slab (s: Shape, ns, y) -> i64 effects(read)
   max(0, min(ns - 1, f2i(fmul(fsub(y, s.y0), s.inv))))

@@ -10,7 +10,7 @@ use ./shape
 
 # Offer the point of segment q nearest to (x, y). `k` shrinks x distances, for
 # longitudes away from the equator.
-io try_segment (g: Geo, q, x, y, k)
+io try_segment (g: Geo, q, x, y, k) effects(read, write)
   ax = ptr_read_i64(q, 0)
   ay = ptr_read_i64(q, 8)
   dx = fmul(fsub(ptr_read_i64(q, 16), ax), k)
@@ -38,7 +38,7 @@ io try_segment (g: Geo, q, x, y, k)
   0
 
 # Offer every corner of a against every edge of b.
-io try_shapes (g: Geo, a: Shape, b: Shape, sphere)
+io try_shapes (g: Geo, a: Shape, b: Shape, sphere) effects(read, write)
   for i in 0..a.n
     p = a.ed + (i << 5)
     for e in 0..1 + (a.dim > 0)
@@ -51,7 +51,7 @@ io try_shapes (g: Geo, a: Shape, b: Shape, sphere)
   0
 
 # Great-circle distance in metres between two points in degrees (haversine).
-io arc (ax, ay, bx, by) -> i64
+io arc (ax, ay, bx, by) -> i64 effects(pure)
   s = f_sin(fmul(fmul(fsub(by, ay), F_RAD), F_HALF))
   u = f_sin(fmul(fmul(fsub(bx, ax), F_RAD), F_HALF))
   c = fmul(f_cos(fmul(ay, F_RAD)), f_cos(fmul(by, F_RAD)))
@@ -61,7 +61,7 @@ io arc (ax, ay, bx, by) -> i64
 # Shortest distance between a and b, 0 when they meet, NUL when one is empty.
 # On the sphere the nearest pair is found on a local flat map, then measured
 # along the great circle.
-io distance (g: Geo, a: Shape, b: Shape, sphere) -> i64
+io distance (g: Geo, a: Shape, b: Shape, sphere) -> i64 effects(read, write)
   if a.n == 0 || b.n == 0; return NUL; end
   if a.dim == 0 && b.dim == 0 && a.n == 1 && b.n == 1
     g.bx = ptr_read_i64(a.ed, 0)
@@ -77,7 +77,7 @@ io distance (g: Geo, a: Shape, b: Shape, sphere) -> i64
   if sphere; return arc(g.bx, g.by, g.cx, g.cy); end
   f_hypot(fsub(g.cx, g.bx), fsub(g.cy, g.by))
 
-io f_hypot (x, y) -> i64
+io f_hypot (x, y) -> i64 effects(pure)
   x = x & F_ABS
   y = y & F_ABS
   m = f_max(x, y)
@@ -88,13 +88,13 @@ io f_hypot (x, y) -> i64
   fmul(m, fsqrt(fadd(fmul(x, x), fmul(y, y))))
 
 # Longitude and latitude in degrees?
-io on_globe (s: Shape) -> i64
+io on_globe (s: Shape) -> i64 effects(read)
   if s.n == 0; return 1; end
   fle(F_360 ^ NUL, s.x0) && fle(s.x1, F_360) && fle(F_90 ^ NUL, s.y0) && fle(s.y1, F_90)
 
 # ---- measures -------------------------------------------------------------
 
-io shape_length (s: Shape, sphere) -> i64
+io shape_length (s: Shape, sphere) -> i64 effects(read)
   r = 0
   if s.dim != 1; return 0; end
   for i in 0..s.n
@@ -108,7 +108,7 @@ io shape_length (s: Shape, sphere) -> i64
   r
 
 # Twice the signed area of edges lo..hi, measured from their first corner.
-io ring_area (s: Shape, lo, hi, sphere) -> i64
+io ring_area (s: Shape, lo, hi, sphere) -> i64 effects(read)
   r = 0
   ox = ptr_read_i64(s.ed, lo << 5)
   oy = ptr_read_i64(s.ed, (lo << 5) + 8)
@@ -130,7 +130,7 @@ io ring_area (s: Shape, lo, hi, sphere) -> i64
   end
   r
 
-io shape_area (s: Shape, sphere) -> i64
+io shape_area (s: Shape, sphere) -> i64 effects(read)
   if s.dim != 2; return 0; end
   r = 0
   for k in 0..s.np
@@ -142,7 +142,7 @@ io shape_area (s: Shape, sphere) -> i64
   if sphere then fmul(fmul(r, EARTH), EARTH) else r end
 
 # Centre of mass into g.bx, g.by; 0 when s is empty.
-io centroid (g: Geo, s: Shape) -> i64
+io centroid (g: Geo, s: Shape) -> i64 effects(read, write)
   if s.n == 0; return 0; end
   ox = ptr_read_i64(s.ed, 0)
   oy = ptr_read_i64(s.ed, 8)
@@ -186,7 +186,7 @@ io centroid (g: Geo, s: Shape) -> i64
   1
 
 # A geohash of k letters. Bit by bit, halving the box, which stays exact in floats.
-io geohash_put (b: bytes, x, y, k)
+io geohash_put (b: bytes, x, y, k) effects(read, write, alloc)
   lox = F_180 ^ NUL
   hix = F_180
   loy = F_90 ^ NUL

@@ -559,5 +559,44 @@ fn rate (tier: 0..3) -> 0..12
 
 === check_finds_a_division_by_zero
 check may contain 0
-fn share (total: 0..100, n: 0..10) -> 0..100
+fn share (total: 0..100, n: 0..10) -> 0..100 effects(trap)
   div total n
+
+=== effects_are_required
+error missing effects(...) declaration
+io f () -> i64  # a comment here, so that facts.py leaves this line alone
+  1
+io main ()
+  exit(f())
+
+=== effects_must_cover_the_body
+error operation requires effects(io,trap)
+io f () effects(pure)
+  exit(3)
+io main ()
+  f()
+  exit(0)
+
+=== effects_must_cover_every_call
+error call to g requires effects(read)
+io g (p) -> i64 effects(read)
+  ptr_read_i64(p, 0)
+io f (p) -> i64 effects(pure)
+  g(p)
+io main ()
+  exit(f(buf_alloc(8)))
+
+=== more_effects_than_needed_are_fine
+out 3
+io f () -> i64 effects(read, write, io)
+  3
+io main ()
+  println "{f()}"
+  exit(0)
+
+=== a_call_through_a_reference_needs_everything
+error requires effects(read,write,alloc,io,state,trap)
+io one () -> i64 effects(pure)
+  1
+io main () effects(io, trap)
+  exit(fn_call(fn_ref(one)))

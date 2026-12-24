@@ -23,9 +23,9 @@ struct Ctx
 end
 
 # Record the first error; later ones are usually consequences of it. Returns 0.
-io fail (c: Ctx, msg: bytes) -> i64
+io fail (c: Ctx, msg: bytes) -> i64 effects(read, write, alloc)
   if c.err.len == 0; bytes_push(c.err, msg); end
   0
 
-io failed (c: Ctx) -> i64
+io failed (c: Ctx) -> i64 effects(read)
   c.err.len > 0

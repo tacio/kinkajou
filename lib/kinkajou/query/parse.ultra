@@ -29,7 +29,7 @@ struct Lex
   aggs: i64
 end
 
-io lex_space (l: Lex)
+io lex_space (l: Lex) effects(read, write)
   while l.pos < l.n
     c = ptr_read_u8(l.p, l.pos)
     if c == '#'
@@ -42,7 +42,7 @@ io lex_space (l: Lex)
   end
   0
 
-io lex_quoted (l: Lex, q)
+io lex_quoted (l: Lex, q) effects(read, write, alloc)
   i = l.pos + 1
   s = bytes_new(16)
   while i < l.n && ptr_read_u8(l.p, i) != q
@@ -66,10 +66,10 @@ io lex_quoted (l: Lex, q)
   end
   0
 
-io is_word (c) -> i64
+io is_word (c) -> i64 effects(pure)
   c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c >= 128
 
-io lex_next (l: Lex)
+io lex_next (l: Lex) effects(read, write, alloc)
   l.prev_end = l.pos
   lex_space(l)
   l.at = l.pos
@@ -139,22 +139,22 @@ io lex_next (l: Lex)
   0
 
 # Is the current token the bare word `w`? (Backquoted names never are.)
-io lex_is (l: Lex, w: bytes) -> i64
+io lex_is (l: Lex, w: bytes) -> i64 effects(read)
   l.tk == Tk.Ident && l.tp == l.p + l.at && str_eq(l.tp, l.tl, bytes_ptr(w), w.len)
 
-io syntax (l: Lex, want: bytes) -> i64
+io syntax (l: Lex, want: bytes) -> i64 effects(read, write, alloc)
   if l.tk == Tk.End; return fail(l.c, fmt "expected {want:s}, but the query ended"); end
   near = str_dup(l.p + l.at, min(24, l.n - l.at))
   fail(l.c, fmt "expected {want:s} at: {near:s}")
 
-io expect (l: Lex, tk, want: bytes) -> i64
+io expect (l: Lex, tk, want: bytes) -> i64 effects(read, write, alloc)
   if l.tk != tk; return syntax(l, want); end
   lex_next(l)
   1
 
 # ---- expressions ----------------------------------------------------------
 
-io ex_num (l: Lex, p, n, neg) -> Expr
+io ex_num (l: Lex, p, n, neg) -> Expr effects(read, write, alloc, trap)
   o = alloc Num
   num_scan(p, n, o)
   e = ex_new(Ex.Lit, 0)
@@ -181,7 +181,7 @@ io ex_num (l: Lex, p, n, neg) -> Expr
   e
 
 # Function name -> op | min args << 8 | max args << 16, or -1.
-io fn_lookup (p, n) -> i64
+io fn_lookup (p, n) -> i64 effects(read)
   one = 0x010100
   two = 0x020200
   match p n
@@ -237,7 +237,7 @@ io fn_lookup (p, n) -> i64
   end
   -1
 
-io ag_lookup (p, n) -> i64
+io ag_lookup (p, n) -> i64 effects(read)
   match p n
     "count" => return Ag.Count
     "sum" => return Ag.Sum
@@ -252,7 +252,7 @@ io ag_lookup (p, n) -> i64
   end
   -1
 
-io parse_args (l: Lex, e: Expr)
+io parse_args (l: Lex, e: Expr) effects(read, write, alloc, trap)
   lex_next(l)
   while l.tk != Tk.RParen
     vec_push(e.args, parse_expr(l, 0))
@@ -262,7 +262,7 @@ io parse_args (l: Lex, e: Expr)
   end
   expect(l, Tk.RParen, fmt "')'")
 
-io parse_call (l: Lex, p, n) -> Expr
+io parse_call (l: Lex, p, n) -> Expr effects(read, write, alloc, trap)
   name = str_dup(p, n)
   ag = ag_lookup(p, n)
   if ag >= 0
@@ -291,7 +291,7 @@ io parse_call (l: Lex, p, n) -> Expr
   end
   e
 
-io parse_atom (l: Lex) -> Expr
+io parse_atom (l: Lex) -> Expr effects(read, write, alloc, trap)
   if l.tk == Tk.Num
     e = ex_num(l, l.tp, l.tl, 0)
     lex_next(l)
@@ -349,7 +349,7 @@ io parse_atom (l: Lex) -> Expr
   ex_new(Ex.Lit, 0)
 
 # x in (a, b, c)  =>  x == a or x == b or x == c
-io parse_in (l: Lex, x: Expr) -> Expr
+io parse_in (l: Lex, x: Expr) -> Expr effects(read, write, alloc, trap)
   lex_next(l)
   e: Expr = 0
   if expect(l, Tk.LParen, fmt "'(' after in") == 0; return x; end
@@ -363,7 +363,7 @@ io parse_in (l: Lex, x: Expr) -> Expr
   e
 
 # Precedence climbing: or 1, and 2, not 3, comparisons 4, + - 5, * / % 6, unary - 7.
-io parse_expr (l: Lex, minp) -> Expr
+io parse_expr (l: Lex, minp) -> Expr effects(read, write, alloc, trap)
   a = parse_atom(l)
   while failed(l.c) == 0
     op = -1
@@ -420,7 +420,7 @@ io parse_expr (l: Lex, minp) -> Expr
 # ---- pipeline verbs -------------------------------------------------------
 
 # [name =] expr. Unnamed expressions are called by their own source text.
-io parse_item (l: Lex) -> Item
+io parse_item (l: Lex) -> Item effects(read, write, alloc, trap)
   start = l.at
   if l.tk == Tk.Ident
     nm = str_dup(l.tp, l.tl)
@@ -442,7 +442,7 @@ io parse_item (l: Lex) -> Item
   if e.kind == Ex.Col; return item_new(e.name, e); end
   item_new(str_dup(l.p + start, l.prev_end - start), e)
 
-io parse_items (l: Lex, out: Vec<Item>)
+io parse_items (l: Lex, out: Vec<Item>) effects(read, write, alloc, trap)
   while failed(l.c) == 0
     vec_push(out, parse_item(l))
     if l.tk != Tk.Comma; break; end
@@ -450,12 +450,12 @@ io parse_items (l: Lex, out: Vec<Item>)
   end
   0
 
-io parse_name (l: Lex) -> bytes
+io parse_name (l: Lex) -> bytes effects(read, write, alloc)
   nm = str_dup(l.tp, l.tl)
   expect(l, Tk.Ident, fmt "a column name")
   nm
 
-io parse_count (l: Lex) -> i64
+io parse_count (l: Lex) -> i64 effects(read, write, alloc, trap)
   if l.tk != Tk.Num; return syntax(l, fmt "a row count"); end
   e = ex_num(l, l.tp, l.tl, 0)
   if e.ty != Ty.Int; return syntax(l, fmt "a whole number"); end
@@ -463,7 +463,7 @@ io parse_count (l: Lex) -> i64
   e.val
 
 # Swap each aggregate inside `e` for a hidden column computed by the group node.
-io lift_aggs (e: Expr, aggs: Vec<Item>) -> Expr
+io lift_aggs (e: Expr, aggs: Vec<Item>) -> Expr effects(read, write, alloc, trap)
   if e.kind == Ex.Agg
     text = ex_text(e)
     for i in 0..aggs.len
@@ -479,7 +479,7 @@ io lift_aggs (e: Expr, aggs: Vec<Item>) -> Expr
   e
 
 # First column of `e` that is neither aggregated nor a key, or 0.
-io loose_col (e: Expr, keys: Vec<Item>) -> bytes
+io loose_col (e: Expr, keys: Vec<Item>) -> bytes effects(read)
   if e.kind == Ex.Agg; return 0; end
   if e.kind == Ex.Col
     for i in 0..keys.len
@@ -495,7 +495,7 @@ io loose_col (e: Expr, keys: Vec<Item>) -> bytes
 
 # Append `group keys agg items`, desugaring computed keys into a `with` before
 # it and arithmetic over aggregates into a `select` after it.
-io plan_group (l: Lex, pl: Plan, keys: Vec<Item>, aggs: Vec<Item>)
+io plan_group (l: Lex, pl: Plan, keys: Vec<Item>, aggs: Vec<Item>) effects(read, write, alloc, trap)
   pre = node_new(Pk.With)
   g = node_new(Pk.Group)
   for i in 0..keys.len
@@ -525,7 +525,7 @@ io plan_group (l: Lex, pl: Plan, keys: Vec<Item>, aggs: Vec<Item>)
   vec_push(pl.nodes, post)
   0
 
-io parse_group (l: Lex, pl: Plan, has_keys)
+io parse_group (l: Lex, pl: Plan, has_keys) effects(read, write, alloc, trap)
   keys: Vec<Item> = vec_new(4)
   aggs: Vec<Item> = vec_new(4)
   if has_keys
@@ -540,7 +540,7 @@ io parse_group (l: Lex, pl: Plan, has_keys)
   if failed(l.c); return 0; end
   plan_group(l, pl, keys, aggs)
 
-io parse_join (l: Lex, pl: Plan)
+io parse_join (l: Lex, pl: Plan) effects(read, write, alloc, trap)
   nd = node_new(Pk.Join)
   if lex_is(l, fmt "left"); nd.how = Jk.Left
   elif lex_is(l, fmt "semi"); nd.how = Jk.Semi
@@ -586,7 +586,7 @@ io parse_join (l: Lex, pl: Plan)
   0
 
 # Is the current token a word directly followed by a parenthesis?
-io lex_is_call (l: Lex) -> i64
+io lex_is_call (l: Lex) -> i64 effects(read)
   if l.tk != Tk.Ident || l.tp != l.p + l.at; return 0; end
   i = l.pos
   while i < l.n && ptr_read_u8(l.p, i) == ' '; i += 1; end
@@ -594,7 +594,7 @@ io lex_is_call (l: Lex) -> i64
 
 # join FILE on within(LEFT, RIGHT). LEFT may be any expression of the left side;
 # it is then computed into a hidden column first.
-io parse_on_geo (l: Lex, pl: Plan, nd: Node)
+io parse_on_geo (l: Lex, pl: Plan, nd: Node) effects(read, write, alloc, trap)
   e = parse_expr(l, 0)
   if failed(l.c); return 0; end
   if e.kind == Ex.Op && e.op == Op.Contains; e.op = Op.GeoContains; end
@@ -621,7 +621,7 @@ io parse_on_geo (l: Lex, pl: Plan, nd: Node)
   0
 
 # A file path (quoted if it has spaces), `-` for stdin, or @name for a frame.
-io parse_source (l: Lex) -> Node
+io parse_source (l: Lex) -> Node effects(read, write, alloc)
   nd = node_new(Pk.Scan)
   lex_space(l)
   l.at = l.pos
@@ -643,7 +643,7 @@ io parse_source (l: Lex) -> Node
   lex_next(l)
   nd
 
-io parse_verb (l: Lex, pl: Plan)
+io parse_verb (l: Lex, pl: Plan) effects(read, write, alloc, trap)
   p = l.tp
   n = l.tl
   verb = str_dup(l.p + l.at, min(24, l.n - l.at))
@@ -710,7 +710,7 @@ io parse_verb (l: Lex, pl: Plan)
   end
   0
 
-io parse_pipeline (l: Lex) -> Plan
+io parse_pipeline (l: Lex) -> Plan effects(read, write, alloc, trap)
   pl = alloc Plan
   pl.nodes = vec_new(8)
   vec_push(pl.nodes, parse_source(l))
@@ -720,7 +720,7 @@ io parse_pipeline (l: Lex) -> Plan
   end
   pl
 
-io parse_query (c: Ctx, q: bytes) -> Plan
+io parse_query (c: Ctx, q: bytes) -> Plan effects(read, write, alloc, trap)
   l = alloc Lex
   l.c = c
   l.p = bytes_ptr(q)

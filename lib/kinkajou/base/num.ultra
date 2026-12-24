@@ -13,7 +13,7 @@ struct Num
 end
 
 # a / b rounded half away from zero, for b in 1..10^18.
-io div_round (a, b) -> i64
+io div_round (a, b) -> i64 effects(trap)
   q = a / b
   r = a - q * b
   if r < 0
@@ -24,7 +24,7 @@ io div_round (a, b) -> i64
   q
 
 # Rescale the scanned number to `scale` digits; OVF past 10^18.
-io num_at (o: Num, scale) -> i64
+io num_at (o: Num, scale) -> i64 effects(read, write, trap)
   k = o.exp + scale
   m = o.mant
   if m == 0; return 0; end
@@ -43,7 +43,7 @@ io num_at (o: Num, scale) -> i64
 
 # Classify p[0..n] and decode it into `o`. A leading zero ("00501") makes the
 # value text: those are zip codes and account ids, not numbers.
-io num_scan (p, n, o: Num) -> i64
+io num_scan (p, n, o: Num) -> i64 effects(read, write, trap)
   o.kind = Ty.Str
   o.scale = 0
   o.mant = 0
@@ -135,7 +135,7 @@ io num_scan (p, n, o: Num) -> i64
   o.kind = if o.scale > 0 then Ty.Dec else Ty.Int end
   o.kind
 
-io num_put (b: bytes, v, scale)
+io num_put (b: bytes, v, scale) effects(read, write, alloc, trap)
   if scale == 0
     bytes_push_i64(b, v)
     return 0
@@ -156,7 +156,7 @@ io num_put (b: bytes, v, scale)
   0
 
 # |x| * |y| / 10^k through 128 bits, for products that do not fit in an i64.
-io mul_wide (x, y, k) -> i64
+io mul_wide (x, y, k) -> i64 effects(trap)
   neg = (x ^ y) < 0
   x = abs(x)
   y = abs(y)
@@ -190,7 +190,7 @@ io mul_wide (x, y, k) -> i64
   if neg then -q else q end
 
 # (hi * 2^32 + lo) * mul / div, rounded; mul and div must fit in 32 bits.
-io wide_div (hi, lo, mul, div) -> i64
+io wide_div (hi, lo, mul, div) -> i64 effects(trap)
   m = 0xFFFFFFFF
   hi += ushr(lo, 32)
   lo = lo & m
@@ -228,7 +228,7 @@ io wide_div (hi, lo, mul, div) -> i64
   if neg then -q else q end
 
 # a * 10^k / b, rounded half away from zero. b must be non-zero.
-io dec_div (a, b, k) -> i64
+io dec_div (a, b, k) -> i64 effects(trap)
   neg = (a ^ b) < 0
   a = abs(a)
   b = abs(b)

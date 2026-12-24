@@ -79,7 +79,7 @@ struct Worker
 end
 
 # Allocated on the worker's own thread so hot fields never share a cache line.
-io worker_init (w: Worker)
+io worker_init (w: Worker) effects(read, write, alloc, io)
   w.regs = vec_new(64)
   w.nf = vec_new(64)
   w.keep = arena_new(65536)
@@ -102,11 +102,11 @@ const SPINS = 20000
 # One turn of a waiting loop: spin at first, then sleep in 1 ms steps. Ultra has
 # neither futexes nor a sleep yet; an empty poll does the job. A spinning
 # hyperthread slows down the very thread it is waiting for, so give up early.
-io idle (w: Worker, spins) -> i64
+io idle (w: Worker, spins) -> i64 effects(read, write, alloc, io)
   if spins >= SPINS; net_poll_wait(w.pfd, w.pfds, w.pevs, 1); end
   spins + 1
 
-io worker_main (wp) -> i64
+io worker_main (wp) -> i64 effects(read, write, alloc, io, state, trap)
   w: Worker = wp
   p = w.pool
   worker_init(w)
@@ -121,7 +121,7 @@ io worker_main (wp) -> i64
   end
   0
 
-io pool_new (c: Ctx) -> Pool
+io pool_new (c: Ctx) -> Pool effects(read, write, alloc, io)
   p = alloc Pool
   n = cpu_count
   if c.threads > 0; n = min(n, c.threads); end
@@ -141,7 +141,7 @@ io pool_new (c: Ctx) -> Pool
   worker_init(p.workers[0])
   p
 
-io pool_start (p: Pool)
+io pool_start (p: Pool) effects(read, write, alloc, io, state, trap)
   p.started = 1
   up = 1
   for i in 1..p.nw
@@ -154,7 +154,7 @@ io pool_start (p: Pool)
 
 # Run a job on every worker and wait: a reference to an `io (w: Worker, arg)`,
 # which claims its tasks. Small jobs pass solo=1 and skip the wake-up.
-io par_run (p: Pool, job, arg, solo)
+io par_run (p: Pool, job, arg, solo) effects(read, write, alloc, io, state, trap)
   if solo == 0 && p.started == 0 && p.nw > 1; pool_start(p); end
   atomic_store_i64(p, offsetof(Pool, next), 0)
   if solo || p.nw == 1
@@ -172,12 +172,12 @@ io par_run (p: Pool, job, arg, solo)
   0
 
 # Claim the next task index of the current job.
-io claim (w: Worker) -> i64
+io claim (w: Worker) -> i64 effects(read, write, io)
   p = w.pool
   atomic_fetch_add_i64(p, offsetof(Pool, next), 1)
 
 # Forget what the workers learned about the n columns of a source.
-io need_reset (w: Worker, n)
+io need_reset (w: Worker, n) effects(read, write, alloc)
   need = w.need
   lossy = w.lossy
   vec_clear(need)

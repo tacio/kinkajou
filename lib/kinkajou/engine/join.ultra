@@ -34,7 +34,7 @@ end
 
 # Emit the probe of a join whose right side is ready: `probe` is what Op.Probe
 # refers to, and finds a Join in the instruction.
-io join_emit (st: Stage, nd: Node, probe, side) -> i64
+io join_emit (st: Stage, nd: Node, probe, side) -> i64 effects(read, write, alloc)
   fr = nd.rframe
   j = alloc Join
   j.how = nd.how
@@ -74,7 +74,7 @@ io join_emit (st: Stage, nd: Node, probe, side) -> i64
   1
 
 # Gather m matched pairs into fresh registers and run the rest of the program.
-io join_flush (w: Worker, st: Stage, pc, j: Join, m)
+io join_flush (w: Worker, st: Stage, pc, j: Join, m) effects(read, write, alloc, io, state, trap)
   regs = w.regs
   nf = w.nf
   l = regs[j.rl]
@@ -95,7 +95,7 @@ io join_flush (w: Worker, st: Stage, pc, j: Join, m)
   stage_run(w, st, pc + 1, m)
 
 # Keep the m rows that a semi or anti join picked, and run the rest of the program.
-io join_keep (w: Worker, st: Stage, pc, j: Join, m)
+io join_keep (w: Worker, st: Stage, pc, j: Join, m) effects(read, write, alloc, io, state, trap)
   if m == 0; return 0; end
   regs = w.regs
   l = regs[j.rl]
@@ -120,7 +120,7 @@ struct HashT
   parts: i64
 end
 
-io job_join_hash (w: Worker, h: HashT)
+io job_join_hash (w: Worker, h: HashT) effects(read, write, io)
   while 1
     lo = claim(w) * 16384
     if lo >= h.n; break; end
@@ -140,7 +140,7 @@ io job_join_hash (w: Worker, h: HashT)
 
 # Each task links the rows that fall in its own range of slots. Going backwards
 # leaves every chain in row order.
-io job_join_build (w: Worker, h: HashT)
+io job_join_build (w: Worker, h: HashT) effects(read, write, io, trap)
   size = h.mask + 1
   while 1
     q = claim(w)
@@ -159,7 +159,7 @@ io job_join_build (w: Worker, h: HashT)
   end
   0
 
-io join_build (p: Pool, h: HashT)
+io join_build (p: Pool, h: HashT) effects(read, write, alloc, io, state, trap)
   size = 1024
   while size < h.n * 2; size = size * 2; end
   h.mask = size - 1
@@ -174,7 +174,7 @@ io join_build (p: Pool, h: HashT)
 
 # Compile a join on equal keys: build the table of the right side and emit the
 # probe. The right side has run already.
-io join_add (st: Stage, nd: Node) -> i64
+io join_add (st: Stage, nd: Node) -> i64 effects(read, write, alloc, io, state, trap)
   c = st.c
   fr = nd.rframe
   h = alloc HashT
@@ -211,7 +211,7 @@ io join_add (st: Stage, nd: Node) -> i64
   h.rh = new_reg(st)
   join_emit(st, nd, fn_ref(join_probe), h)
 
-io join_same (h: HashT, regs: vec, i, r) -> i64
+io join_same (h: HashT, regs: vec, i, r) -> i64 effects(read)
   for c in 0..h.nk
     x = ptr_read_i64(regs[h.lkeys[c]], i << 3)
     y = ptr_read_i64(h.rkeys[c], r << 3)
@@ -222,7 +222,7 @@ io join_same (h: HashT, regs: vec, i, r) -> i64
   end
   1
 
-io join_probe (w: Worker, st: Stage, pc, n)
+io join_probe (w: Worker, st: Stage, pc, n) effects(read, write, alloc, io, state, trap)
   j: Join = st.prog[pc].join
   t: HashT = j.side
   regs = w.regs

@@ -28,7 +28,7 @@ should have used it on a rule of their own before milestone 0.5 is called finish
 ### Why Ultra
 
 It began as a way to try the language. What it turned out to give in return is step 3 and 4 above: every binary carries
-its source, the compiler is a single file of about 4 MB, and it rebuilds the whole engine in 0.2 seconds, byte for byte.
+its source, the compiler is a single file of about 4 MB, and it rebuilds the whole engine in half a second, byte for byte.
 To a user the language is otherwise a cost, and should never be something they have to care about. What we have learned
 about it is in [docs/ultra-notes.md](docs/ultra-notes.md).
 
@@ -37,7 +37,8 @@ about it is in [docs/ultra-notes.md](docs/ultra-notes.md).
 ### 0.3 Solid ground
 
 - [ ] Move to a current UltraLang. It has native floats, function references and a license now, so most of our compiler
-      patches can go. It needs a version that bootstraps on Linux x86-64, which the main branch did not on 2026-12-24.
+      patches can go. We are on the last commit that bootstraps on Linux x86-64, as of 2026-12-24; what comes after it
+      is in [toolchain/README.md](toolchain/README.md).
 - [ ] Give memory back after every query. Today nothing is freed before exit.
 - [ ] Running out of memory is an error with a message. Today it is a crash.
 - [ ] Output files appear complete or not at all. Today `-o` empties the old file before writing.
@@ -61,12 +62,12 @@ about it is in [docs/ultra-notes.md](docs/ultra-notes.md).
 - [ ] A receipt with the hashes of the inputs, the program and the result.
 - [ ] Sums of floats that do not depend on the number of threads. In rare cases their last digit does.
 
-What the prototype taught us:
+What the [prototype](experiments/rules/README.md) taught us:
 
 - Promises are not enough. They caught 17 of 40 small changes to a rule; with five worked examples it was 40 of 40.
   `kj check` should warn about a rule that has none.
-- It tried 230 million inputs per second on 12 threads, for up to three parameters. Two amounts of up to 10,000.00 in the
-  same rule are 10¹² cases, over an hour. That needs reasoning about ranges instead of trying them all, and is the open
+- It tried 300 million inputs per second on 12 threads, for up to three parameters. Two amounts of up to 10,000.00 in the
+  same rule are 10¹² cases, about an hour. That needs reasoning about ranges instead of trying them all, and is the open
   problem of this milestone.
 
 ### 0.6 Expressive
@@ -118,7 +119,7 @@ The ones in the README are ours: one machine, one data set. To add, with raw res
 
 ## Open to others
 
-Nothing has been published yet. Before it is:
+The source is on GitHub. Before we invite anyone:
 
 - [ ] A license; Apache 2.0 is the proposal.
 - [ ] `CONTRIBUTING`: how to build and test, and what a change needs. `SECURITY`: today, do not feed it hostile files.

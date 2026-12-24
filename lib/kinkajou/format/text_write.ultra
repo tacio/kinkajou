@@ -9,14 +9,14 @@ use ../core/frame
 use ../core/text
 use ./out
 
-io cell_put (o: Out, b: bytes, k: Col, i)
+io cell_put (o: Out, b: bytes, k: Col, i) effects(read, write, alloc, trap)
   v = ptr_read_i64(k.data, i << 3)
   if v != NUL; val_put(b, v, k.ty, k.scale, o.p10, o.num); end
   0
 
 # ---- CSV ------------------------------------------------------------------
 
-io csv_quote (b: bytes, p, n, force)
+io csv_quote (b: bytes, p, n, force) effects(read, write, alloc)
   need = force
   for i in 0..n
     c = ptr_read_u8(p, i)
@@ -35,7 +35,7 @@ io csv_quote (b: bytes, p, n, force)
   bytes_push_u8(b, '"')
   0
 
-io write_csv (fr: Frame, o: Out)
+io write_csv (fr: Frame, o: Out) effects(read, write, alloc, io, trap)
   b = o.b
   cols = fr.cols
   for c in 0..cols.len
@@ -69,7 +69,7 @@ io write_csv (fr: Frame, o: Out)
 
 # ---- JSON lines -----------------------------------------------------------
 
-io json_str (b: bytes, p, n)
+io json_str (b: bytes, p, n) effects(read, write, alloc)
   bytes_push_u8(b, '"')
   for i in 0..n
     c = ptr_read_u8(p, i)
@@ -92,7 +92,7 @@ io json_str (b: bytes, p, n)
   bytes_push_u8(b, '"')
   0
 
-io json_cell (o: Out, b: bytes, k: Col, i)
+io json_cell (o: Out, b: bytes, k: Col, i) effects(read, write, alloc, trap)
   v = ptr_read_i64(k.data, i << 3)
   if v == NUL
     bytes_push(b, "null")
@@ -112,7 +112,7 @@ io json_cell (o: Out, b: bytes, k: Col, i)
   end
   0
 
-io write_json (fr: Frame, o: Out)
+io write_json (fr: Frame, o: Out) effects(read, write, alloc, io, trap)
   b = o.b
   cols = fr.cols
   for i in 0..fr.n
@@ -132,23 +132,23 @@ io write_json (fr: Frame, o: Out)
 # ---- table ----------------------------------------------------------------
 
 # Do values of this type line up on the right in a table?
-io is_right (k: Col) -> i64
+io is_right (k: Col) -> i64 effects(read)
   k.ty == Ty.Int || k.ty == Ty.Dec || k.ty == Ty.Float
 
 # Display width: code points, which is right for everything but wide CJK.
-io text_width (p, n) -> i64
+io text_width (p, n) -> i64 effects(read)
   w = 0
   for i in 0..n; w += (ptr_read_u8(p, i) & 0xC0) != 0x80; end
   w
 
-io put_pad (b: bytes, n)
+io put_pad (b: bytes, n) effects(read, write, alloc)
   for i in 0..n; bytes_push_u8(b, ' '); end
   0
 
 const MAX_CELL = 40
 
 # One cell as shown: control characters blanked, long text cut with an ellipsis.
-io table_cell (o: Out, t: bytes, k: Col, i)
+io table_cell (o: Out, t: bytes, k: Col, i) effects(read, write, alloc, trap)
   bytes_clear(t)
   if ptr_read_i64(k.data, i << 3) == NUL
     bytes_push(t, "null")
@@ -172,7 +172,7 @@ io table_cell (o: Out, t: bytes, k: Col, i)
   bytes_push(t, "…")
   0
 
-io put_cell (b: bytes, p, n, w, right)
+io put_cell (b: bytes, p, n, w, right) effects(read, write, alloc)
   k = w - text_width(p, n)
   if right; put_pad(b, k); end
   bytes_push(b, p, n)
@@ -180,7 +180,7 @@ io put_cell (b: bytes, p, n, w, right)
   bytes_push(b, "  ")
   0
 
-io write_table (fr: Frame, o: Out, limit)
+io write_table (fr: Frame, o: Out, limit) effects(read, write, alloc, io, trap)
   b = o.b
   cols = fr.cols
   # Long results show both ends.

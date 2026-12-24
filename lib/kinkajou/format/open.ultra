@@ -14,7 +14,7 @@ use ./parquet
 enum Fk { Csv, Parquet, Arrow, ArrowStream, GeoJson }
 
 # The first bytes tell the formats apart, whatever the file is called.
-io sniff (s: Src) -> i64
+io sniff (s: Src) -> i64 effects(read, write, alloc, io)
   h = buf_alloc(16)
   n = min(s.size, 8)
   src_pread(s, h, n, 0)
@@ -31,7 +31,7 @@ io sniff (s: Src) -> i64
 
 # Open the file of a scan and find out its columns: as a source to stream, or as a
 # frame when the format has to be read whole. Returns 0 on error.
-io src_open (c: Ctx, w: Worker, nd: Node) -> i64
+io src_open (c: Ctx, w: Worker, nd: Node) -> i64 effects(read, write, alloc, io, trap)
   s = src_new(nd.path)
   nd.src = s
   s.fd = -1
@@ -67,7 +67,7 @@ io src_open (c: Ctx, w: Worker, nd: Node) -> i64
   failed(c) == 0
 
 # Open the sources a plan reads, so their schemas are known before binding.
-io plan_open (c: Ctx, w: Worker, pl: Plan) -> i64
+io plan_open (c: Ctx, w: Worker, pl: Plan) -> i64 effects(read, write, alloc, io, trap)
   for i in 0..pl.nodes.len
     nd = pl.nodes[i]
     if nd.kind == Pk.Scan && nd.src == 0 && nd.frame == 0

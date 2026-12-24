@@ -69,11 +69,11 @@ struct Ar
   joined: i64
 end
 
-io ar_unit (u) -> i64
+io ar_unit (u) -> i64 effects(pure)
   u * 3
 
 # Set up the layout and conversion of a type; 0 when it is not supported.
-io ar_type (b: Fb, x: ArField, ty, t) -> i64
+io ar_type (b: Fb, x: ArField, ty, t) -> i64 effects(read, write, alloc)
   f = alloc Field
   x.fld = f
   f.width = 8
@@ -158,7 +158,7 @@ io ar_type (b: Fb, x: ArField, ty, t) -> i64
   1
 
 # Extension types arrive as metadata of the field.
-io ar_meta (b: Fb, t, i, key: bytes) -> bytes
+io ar_meta (b: Fb, t, i, key: bytes) -> bytes effects(read, write, alloc)
   p = fb_vec(b, t, i, 4)
   n = b.n
   for k in 0..n
@@ -168,7 +168,7 @@ io ar_meta (b: Fb, t, i, key: bytes) -> bytes
   end
   0
 
-io ar_field (c: Ctx, s: Src, ar: Ar, b: Fb, t, up: ArField, prefix: bytes, gone, depth) -> ArField
+io ar_field (c: Ctx, s: Src, ar: Ar, b: Fb, t, up: ArField, prefix: bytes, gone, depth) -> ArField effects(read, write, alloc)
   x = alloc ArField
   x.up = up
   x.col = -1
@@ -253,7 +253,7 @@ io ar_field (c: Ctx, s: Src, ar: Ar, b: Fb, t, up: ArField, prefix: bytes, gone,
   vec_push(ar.leaves, x)
   x
 
-io ar_of (s: Src) -> Ar
+io ar_of (s: Src) -> Ar effects(read)
   cf: ColFile = s.file
   cf.meta
 
@@ -261,7 +261,7 @@ io ar_of (s: Src) -> Ar
 
 # Can a body of this size hold n rows? Every row takes at least a bit, except in
 # columns that are nothing but null.
-io ar_rows_ok (top: Vec<ArField>, n, size) -> i64
+io ar_rows_ok (top: Vec<ArField>, n, size) -> i64 effects(read)
   if n < 0 || n > MAX_GROUP; return 0; end
   if n <= 8 * max_unpacked(size); return 1; end
   for i in 0..top.len
@@ -269,12 +269,12 @@ io ar_rows_ok (top: Vec<ArField>, n, size) -> i64
   end
   1
 
-io ar_bad (c: Ctx, s: Src) -> i64
+io ar_bad (c: Ctx, s: Src) -> i64 effects(read, write, alloc)
   fail(c, fmt "{s.path:s}: the Arrow metadata is damaged")
 
 # The functions from here to ar_open return 0 when the metadata is damaged.
 
-io ar_schema_in (c: Ctx, s: Src, ar: Ar, b: Fb, t) -> i64
+io ar_schema_in (c: Ctx, s: Src, ar: Ar, b: Fb, t) -> i64 effects(read, write, alloc)
   if fb_i16(b, t, 0, 0) != 0; return fail(c, fmt "{s.path:s} is big-endian, which is not supported"); end
   v = fb_vec(b, t, 1, 4)
   n = b.n
@@ -283,7 +283,7 @@ io ar_schema_in (c: Ctx, s: Src, ar: Ar, b: Fb, t) -> i64
 
 # Take in the message at `at`. Returns where the next one starts, or -1 if this
 # marks the end of the stream.
-io ar_message_in (c: Ctx, s: Src, ar: Ar, at) -> i64
+io ar_message_in (c: Ctx, s: Src, ar: Ar, at) -> i64 effects(read, write, alloc, io)
   h = ar.head
   if at < 0 || s.size - at < 8; return 0; end
   if src_pread(s, h, 8, at) == 0; return 0; end
@@ -328,7 +328,7 @@ io ar_message_in (c: Ctx, s: Src, ar: Ar, at) -> i64
   end
   if b.bad then 0 else at + size end
 
-io ar_stream (c: Ctx, s: Src, ar: Ar) -> i64
+io ar_stream (c: Ctx, s: Src, ar: Ar) -> i64 effects(read, write, alloc, io)
   at = 0
   # The marker at the end is optional.
   while s.size - at >= 8
@@ -340,7 +340,7 @@ io ar_stream (c: Ctx, s: Src, ar: Ar) -> i64
 
 # Only the footer says where things are: what comes first in the file need not
 # be a stream.
-io ar_file (c: Ctx, s: Src, ar: Ar) -> i64
+io ar_file (c: Ctx, s: Src, ar: Ar) -> i64 effects(read, write, alloc, io)
   h = ar.head
   ends = s.size >= 18 && src_pread(s, h, 10, s.size - 10)
   if ends; ends = ptr_read_i32(h, 4) == 0x4F525241 && ptr_read_u8(h, 8) == 'W' && ptr_read_u8(h, 9) == '1'; end
@@ -363,7 +363,7 @@ io ar_file (c: Ctx, s: Src, ar: Ar) -> i64
   b.bad == 0
 
 # Read the headers of a file, or of a stream. Returns 0 on error.
-io ar_open (c: Ctx, s: Src, file) -> i64
+io ar_open (c: Ctx, s: Src, file) -> i64 effects(read, write, alloc, io)
   ar = alloc Ar
   ar.top = vec_new(16)
   ar.leaves = vec_new(16)
@@ -388,7 +388,7 @@ io ar_open (c: Ctx, s: Src, file) -> i64
 
 # Step ar past field x and everything below it, following the layout of the
 # batch. Stops at `goal` and returns 1 when it gets there.
-io ar_walk (ar: Ar, a: ArBatch, vars, x: ArField, goal: ArField) -> i64
+io ar_walk (ar: Ar, a: ArBatch, vars, x: ArField, goal: ArField) -> i64 effects(read, write)
   if x == goal; return 1; end
   ar.node = ar.node + 1
   own = match x.lay
@@ -412,7 +412,7 @@ io ar_walk (ar: Ar, a: ArBatch, vars, x: ArField, goal: ArField) -> i64
 
 # Buffer number i of a batch, read and decompressed into memory that lasts for
 # the wave. Its length is left in r.got; missing buffers come back as 0.
-io ar_buffer (r: Reader, s: Src, a: ArBatch, bufs, nb, i) -> i64
+io ar_buffer (r: Reader, s: Src, a: ArBatch, bufs, nb, i) -> i64 effects(read, write, alloc, io, trap)
   r.got = 0
   if i < 0 || i >= nb
     r.fault = Fault.Corrupt
@@ -466,7 +466,7 @@ end
 
 # Fetch what the n rows of field x in batch a need. `top` holds the fields to walk
 # through, or is 0 if x is all there is. Problems are left in r.fault.
-io ar_fetch (r: Reader, s: Src, a: ArBatch, top: Vec<ArField>, x: ArField, n) -> ArBufs
+io ar_fetch (r: Reader, s: Src, a: ArBatch, top: Vec<ArField>, x: ArField, n) -> ArBufs effects(read, write, alloc, io, trap)
   # Workers walk at the same time, so each needs its own position.
   ar = alloc Ar
   b = alloc Fb
@@ -566,7 +566,7 @@ io ar_fetch (r: Reader, s: Src, a: ArBatch, top: Vec<ArField>, x: ArField, n) ->
 
 const AR_ROWS = 65536
 
-io ar_chunk (r: Reader, ch: Chunk)
+io ar_chunk (r: Reader, ch: Chunk) effects(read, write, alloc, io, trap)
   s = ch.src
   ar = ar_of(s)
   ch.own = ar_fetch(r, s, ar.batches[ch.group], ar.top, ar.leaves[ch.f], ch.n)
@@ -580,7 +580,7 @@ io ar_chunk (r: Reader, ch: Chunk)
 
 # Mark the rows lo..lo+n of field x that are there in r.lev and count them. The
 # number is n when nothing is missing, and r.lev is not filled in then.
-io ar_valid (r: Reader, bufs: ArBufs, x: ArField, lo, n) -> i64
+io ar_valid (r: Reader, bufs: ArBufs, x: ArField, lo, n) -> i64 effects(read, write, alloc)
   maps = bufs.maps
   # A column of type null has no buffers, not even to say so.
   some = x.lay != Lay.Null
@@ -599,7 +599,7 @@ io ar_valid (r: Reader, bufs: ArBufs, x: ArField, lo, n) -> i64
   end
   m
 
-io ar_part (r: Reader, ch: Chunk, pt: Part)
+io ar_part (r: Reader, ch: Chunk, pt: Part) effects(read, write, alloc, trap)
   x = ar_of(ch.src).leaves[ch.f]
   d = ch.out + (pt.first << 3)
   m = ar_values(r, ch.own, x, pt.first, pt.n, d)
@@ -627,7 +627,7 @@ io ar_part (r: Reader, ch: Chunk, pt: Part)
 
 # Lay down the values of rows lo..lo+n that are not null, one after the other.
 # Returns how many there are.
-io ar_values (r: Reader, bufs: ArBufs, x: ArField, lo, n, d) -> i64
+io ar_values (r: Reader, bufs: ArBufs, x: ArField, lo, n, d) -> i64 effects(read, write, alloc)
   m = ar_valid(r, bufs, x, lo, n)
   all = m == n
   lev = r.lev
@@ -728,7 +728,7 @@ io ar_values (r: Reader, bufs: ArBufs, x: ArField, lo, n, d) -> i64
 # ---- dictionaries ---------------------------------------------------------
 
 # Decode dictionary message k, on the main thread, for as long as the file lives.
-io ar_dict (r: Reader, s: Src, x: ArField, a: ArBatch)
+io ar_dict (r: Reader, s: Src, x: ArField, a: ArBatch) effects(read, write, alloc, io, trap)
   if a.cells != 0; return 0; end
   wave = r.wave
   r.wave = ar_of(s).keep
@@ -751,7 +751,7 @@ io ar_dict (r: Reader, s: Src, x: ArField, a: ArBatch)
 
 # Find the dictionary that batch g uses for a chunk: the last one before it, plus
 # what was added since. A file may also keep them further on.
-io ar_dicts (r: Reader, ch: Chunk)
+io ar_dicts (r: Reader, ch: Chunk) effects(read, write, alloc, io, trap)
   s = ch.src
   ar = ar_of(s)
   x = ar.leaves[ch.f]

@@ -11,13 +11,13 @@ A probe takes milliseconds:
 
 ```bash
 .claude/skills/ultra/scripts/probe.py <<'END'
-io main ()
+io main () effects(read, write, alloc, io, state, trap)
   println "{-7 / 2} {-7 >> 1}"
   exit(0)
 END
 ```
 
-Everything below was checked that way against the pinned compiler, `.toolchain/ultra` (commit `75a9184` plus the
+Everything below was checked that way against the pinned compiler, `.toolchain/ultra` (commit `8227b69` plus the
 patches in `toolchain/`). `scripts/facts.py` checks it again; run it after changing the compiler. **When Ultra surprises
 you, add a fact there**, and if its author should know, a line in [docs/ultra-notes.md](../../../docs/ultra-notes.md).
 
@@ -43,20 +43,20 @@ struct Node                       # one 8-byte slot per field, whatever its type
   kids: Vec<Node>
 end
 
-# Parameters without a type are i64. The last expression is the result.
-io node_new (name: bytes, size) -> Node
+# Parameters without a type are i64. The last expression is the result. Effects come last.
+io node_new (name: bytes, size) -> Node effects(write, alloc)
   n = alloc Node                  # zeroed, and never freed
   n.name = name
   n.size = size
   n.kids = vec_new(4)
   n
 
-io total (n: Node) -> i64
+io total (n: Node) -> i64 effects(read)
   sum = n.size
   for i in 0..n.kids.len; sum += total(n.kids[i]); end
   sum
 
-io main ()
+io main () effects(read, write, alloc, io, trap)
   root = node_new(fmt "root", 1)  # fmt makes `bytes`; a plain "..." is only a pointer
   vec_push(root.kids, node_new(fmt "leaf", 2))
   kind = if root.kids.len > 0 then Kind.Number else Kind.None end
@@ -69,7 +69,11 @@ io main ()
   exit(0)                         # or main's last value becomes the exit code
 ```
 
-- `io` functions do everything; `fn` functions are pure scalar code, called `f(x)` like the others. Ranges such as
+- **Every function declares its effects**, and the compiler checks them against its body and everything it calls: `pure`,
+  or some of `read write alloc io state trap`. Dividing and `exit` need `trap`; `thread_spawn` and `fn_call` need all six,
+  since they can run anything. More than needed is allowed. Do not work them out by hand: write `effects(pure)` and run
+  `tools/effects.py`, which asks the compiler and also updates the callers.
+- `io` functions do everything; `fn` functions are scalar code, called `f(x)` like the others. Ranges such as
   `fn rate (tier: 0..3) -> 0..12` are documentation: nothing enforces them, and `ultra check` accepts a function that
   leaves its range. It only finds a division by zero. To rely on a range, test it yourself.
 - There is one runtime type, the 64-bit integer. A struct, `vec`, `map` or `bytes` is a handle, so assignment shares
@@ -103,7 +107,7 @@ format, function, sink or kind of join.
    higher layer hands it an `fn_ref`: see `Src.scan`, `stage_sink`, `ColFile`, `join_emit` and `WriteJob`.
 2. Do not write `use` lines by hand: `tools/modules.py --fix`. Without `--fix` it checks layers, imports, cycles,
    duplicate and unused names, and compiles every module alone.
-3. `make && ./kj '...'` takes under a second.
+3. Then `tools/effects.py`, if a function does more than before. `make && ./kj '...'` takes under a second.
 4. `make -j test` after every change. `make -j fuzz` for changes to parsing, types or the engine, and `make -j formats`
    for files and geometry (needs `uv`). Reproduce a failure with the seed it prints.
 5. For speed, compare two binaries in alternating runs on the same data. Be suspicious of anything under 20 %: moving the
@@ -122,5 +126,5 @@ worker's own thread, and is 0 for a worker that never ran.
 - Copy fields that a loop reads into locals first.
 - An array field such as `[i64; 7]` takes a single slot in a normal struct, so it does not pad anything. Counters that
   threads fight over would need an allocation of their own; for kinkajou's, separating them made no measurable difference.
-- `mem_find_u8`, `mem_count_u8`, `mem_eq` and `mem_copy` are fast. `mem_find` with a short needle was 25 to 40
+- `mem_find_u8`, `mem_count_u8`, `mem_eq` and `mem_copy` are fast. `mem_find` with a short needle was 20
   times slower than `mem_find_u8`.

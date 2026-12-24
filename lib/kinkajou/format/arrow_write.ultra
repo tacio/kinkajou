@@ -14,7 +14,7 @@ use ./text_write
 
 const AR_GROUP = 131072
 
-io ar_kv (b: bytes, t, i, n, keys: Vec<bytes>)
+io ar_kv (b: bytes, t, i, n, keys: Vec<bytes>) effects(read, write, alloc)
   at = fw_refs(b, t, i, n)
   for k in 0..n
     fw_align(b)
@@ -26,7 +26,7 @@ io ar_kv (b: bytes, t, i, n, keys: Vec<bytes>)
   end
   0
 
-io ar_schema (b: bytes, at, fr: Frame)
+io ar_schema (b: bytes, at, fr: Frame) effects(read, write, alloc, trap)
   s = fw_ref_table(b, at, 2, 3)
   nc = fr.cols.len
   refs = fw_refs(b, s, 1, nc)
@@ -94,7 +94,7 @@ io ar_schema (b: bytes, at, fr: Frame)
   0
 
 # Start a message and return the position of its table.
-io ar_message (b: bytes, kind, body) -> i64
+io ar_message (b: bytes, kind, body) -> i64 effects(read, write, alloc)
   bytes_clear(b)
   put_u32(b, 0xFFFFFFFF)
   put_u32(b, 0)
@@ -108,27 +108,27 @@ io ar_message (b: bytes, kind, body) -> i64
   fw_set(b, t, 3, body)
   t
 
-io ar_send (o: Out, b: bytes)
+io ar_send (o: Out, b: bytes) effects(read, write, alloc, io)
   fw_align(b)
   ptr_write_i32(bytes_ptr(b), 4, b.len - 8)
   out_bytes(o, b)
 
-io ar_pad (b: bytes)
+io ar_pad (b: bytes) effects(read, write, alloc)
   while (b.len & 63) != 0; bytes_push_u8(b, 0); end
   0
 
 # A chunk keeps the offset and the length of each of its buffers.
-io ar_bufs (ch: WChunk) -> vec
+io ar_bufs (ch: WChunk) -> vec effects(read, write, alloc)
   if ch.own == 0; ch.own = vec_new(8); end
   ch.own
 
-io ar_buf_end (ch: WChunk, from)
+io ar_buf_end (ch: WChunk, from) effects(read, write, alloc)
   bs = ar_bufs(ch)
   vec_push(bs, from)
   vec_push(bs, ch.b.len - from)
   ar_pad(ch.b)
 
-io ar_encode (w: Worker, ch: WChunk, k: Col, d, n)
+io ar_encode (w: Worker, ch: WChunk, k: Col, d, n) effects(read, write, alloc)
   b = ch.b
   vec_clear(ar_bufs(ch))
   nulls = 0
@@ -183,7 +183,7 @@ io ar_encode (w: Worker, ch: WChunk, k: Col, d, n)
   0
 
 # As a stream, or with `file` as a file, which has an index of its batches.
-io write_arrow (c: Ctx, fr: Frame, o: Out, file) -> i64
+io write_arrow (c: Ctx, fr: Frame, o: Out, file) -> i64 effects(read, write, alloc, io, state, trap)
   p: Pool = c.pool
   nc = fr.cols.len
   b = bytes_new(4096)

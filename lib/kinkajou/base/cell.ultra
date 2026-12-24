@@ -23,18 +23,18 @@ const POW10 = [1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 10
 enum Ty { Nil, Bool, Int, Dec, Str, Float, Date, Time, Utc, Geom }
 
 # Types whose cells are views into memory somewhere else.
-fn is_view (ty: i64) -> i64
+fn is_view (ty: i64) -> i64 effects(pure)
   return (ty == 4) | (ty == 9)
 end
 
 # A column type travels as one code: ty | scale << 8.
-fn ty_code (ty: i64, scale: i64) -> i64
+fn ty_code (ty: i64, scale: i64) -> i64 effects(pure)
   return ty | (scale << 8)
 end
 
 # Smallest type that holds both. Nil is the identity, Str absorbs everything,
 # and Int widens to Dec. Order-independent, so parallel workers agree.
-fn ty_join (a: i64, b: i64) -> i64
+fn ty_join (a: i64, b: i64) -> i64 effects(pure)
   ta = a & 255
   tb = b & 255
   num = (ta == 2 || ta == 3) && (tb == 2 || tb == 3)
@@ -42,7 +42,7 @@ fn ty_join (a: i64, b: i64) -> i64
   return sel (a == b) a (sel (ta == 0) b (sel (tb == 0) a (sel num dec 4)))
 end
 
-io ty_put (b: bytes, ty, scale)
+io ty_put (b: bytes, ty, scale) effects(read, write, alloc)
   match ty
     Ty.Nil => bytes_push(b, "null")
     Ty.Bool => bytes_push(b, "bool")
@@ -60,7 +60,7 @@ io ty_put (b: bytes, ty, scale)
   end
   0
 
-io ty_name (ty, scale) -> bytes
+io ty_name (ty, scale) -> bytes effects(read, write, alloc)
   b = bytes_new(16)
   ty_put(b, ty, scale)
   b

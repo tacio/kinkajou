@@ -48,7 +48,7 @@ struct Writer
   ids: i64
 end
 
-io writer_of (w: Worker) -> Writer
+io writer_of (w: Worker) -> Writer effects(read, write, alloc)
   if w.writer == 0
     wr = alloc Writer
     wr.codec = codec_new
@@ -61,7 +61,7 @@ io writer_of (w: Worker) -> Writer
   w.writer
 
 # Note nulls, bounds, and for geometries their extent and types.
-io pq_survey (w: Worker, ch: WChunk, k: Col, d, n)
+io pq_survey (w: Worker, ch: WChunk, k: Col, d, n) effects(read, write)
   x: ChunkInfo = ch.own
   nulls = 0
   lo = NUL
@@ -128,7 +128,7 @@ io pq_survey (w: Worker, ch: WChunk, k: Col, d, n)
   0
 
 # Grow the extent in s by every coordinate of the WKB at p; returns its end.
-io wkb_extent (s: Shape, p) -> i64
+io wkb_extent (s: Shape, p) -> i64 effects(read, write)
   t = geo_type(p)
   if t == Gt.Point
     if geo_empty(p) == 0; shape_grow_box(s, ptr_read_i64(p, 5), ptr_read_i64(p, 13)); end
@@ -157,7 +157,7 @@ const DICT_TEXT = 1048576
 
 # Try to number the distinct values among d[0..n]: their numbers go to `ids`, the
 # values to wr.vals. Returns how many there are, or 0 if a dictionary will not pay.
-io dict_try (wr: Writer, d, n, text) -> i64
+io dict_try (wr: Writer, d, n, text) -> i64 effects(read, write)
   ids = wr.ids
   tab = wr.tab
   mask = 2 * DICT_MAX - 1
@@ -195,7 +195,7 @@ io dict_try (wr: Writer, d, n, text) -> i64
   nd
 
 # Append values, leaving out nulls, in PLAIN encoding.
-io pq_plain (b: bytes, k: Col, d, n)
+io pq_plain (b: bytes, k: Col, d, n) effects(read, write, alloc)
   if k.ty == Ty.Bool
     acc = 0
     at = 0
@@ -241,7 +241,7 @@ io pq_plain (b: bytes, k: Col, d, n)
   bytes_cut(b, at + j * z)
 
 # Append a page: header, then `wr.body` compressed.
-io pq_put_page (wr: Writer, ch: WChunk, kind, n, enc)
+io pq_put_page (wr: Writer, ch: WChunk, kind, n, enc) effects(read, write, alloc, trap)
   x: ChunkInfo = ch.own
   body = wr.body
   n0 = body.len
@@ -269,7 +269,7 @@ io pq_put_page (wr: Writer, ch: WChunk, kind, n, enc)
   bytes_push(b, wr.page, m)
   0
 
-io pq_encode (w: Worker, ch: WChunk, k: Col, d, n)
+io pq_encode (w: Worker, ch: WChunk, k: Col, d, n) effects(read, write, alloc, trap)
   wr = writer_of(w)
   if ch.own == 0
     x = alloc ChunkInfo
@@ -326,7 +326,7 @@ io pq_encode (w: Worker, ch: WChunk, k: Col, d, n)
   0
 
 # The numbers of the rows that are not null, bw bits each, in groups of eight.
-io put_packed (b: bytes, ids, d, n, bw)
+io put_packed (b: bytes, ids, d, n, bw) effects(read, write, alloc)
   acc = 0
   nb = 0
   k = 0
@@ -354,7 +354,7 @@ io put_packed (b: bytes, ids, d, n, bw)
 
 # ---- metadata -------------------------------------------------------------
 
-io pq_elem_put (b: bytes, k: Col)
+io pq_elem_put (b: bytes, k: Col) effects(read, write, alloc, trap)
   phys = match k.ty
     Ty.Bool => Pt.Bool
     Ty.Nil | Ty.Date => Pt.Int32
@@ -399,19 +399,19 @@ io pq_elem_put (b: bytes, k: Col)
   0
 
 # A logical type without parameters.
-io pq_logic_put (b: bytes, last, id)
+io pq_logic_put (b: bytes, last, id) effects(read, write, alloc)
   tw_field(b, last, 10, Tt.Struct)
   pq_logic_end(b, id)
 
 # Member `id` of a union, an empty struct, and the end of the union.
-io pq_logic_end (b: bytes, id)
+io pq_logic_end (b: bytes, id) effects(read, write, alloc)
   tw_field(b, 0, id, Tt.Struct)
   bytes_push_u8(b, 0)
   bytes_push_u8(b, 0)
   0
 
 # A bound in PLAIN encoding; returns 0 when it is better left out.
-io pq_stat (t: bytes, k: Col, v, upper) -> i64
+io pq_stat (t: bytes, k: Col, v, upper) -> i64 effects(read, write, alloc)
   bytes_clear(t)
   if v == NUL; return 0; end
   match k.ty
@@ -436,7 +436,7 @@ io pq_stat (t: bytes, k: Col, v, upper) -> i64
   end
   1
 
-io pq_chunk_meta (b: bytes, ch: WChunk, k: Col, n, off)
+io pq_chunk_meta (b: bytes, ch: WChunk, k: Col, n, off) effects(read, write, alloc)
   x: ChunkInfo = ch.own
   t = bytes_new(80)
   tw_i64(b, 0, 2, 0)
@@ -482,7 +482,7 @@ io pq_chunk_meta (b: bytes, ch: WChunk, k: Col, n, off)
   0
 
 # What GeoParquet wants to know about the geometry columns.
-io geo_json (c: Ctx, fr: Frame, kinds: vec, boxes, o: Out) -> bytes
+io geo_json (c: Ctx, fr: Frame, kinds: vec, boxes, o: Out) -> bytes effects(read, write, alloc, trap)
   b = bytes_new(256)
   first = 1
   for i in 0..fr.cols.len
@@ -538,10 +538,10 @@ io geo_json (c: Ctx, fr: Frame, kinds: vec, boxes, o: Out) -> bytes
   bytes_push(b, "}}")
   b
 
-io box_lonlat (q) -> i64
+io box_lonlat (q) -> i64 effects(read)
   fle(F_180 ^ NUL, ptr_read_i64(q, 0)) && fle(ptr_read_i64(q, 8), F_180) && fle(F_90 ^ NUL, ptr_read_i64(q, 16)) && fle(ptr_read_i64(q, 24), F_90)
 
-io write_parquet (c: Ctx, fr: Frame, o: Out) -> i64
+io write_parquet (c: Ctx, fr: Frame, o: Out) -> i64 effects(read, write, alloc, io, state, trap)
   p: Pool = c.pool
   nc = fr.cols.len
   j = write_job(fr, fn_ref(pq_encode), PQ_GROUP)

@@ -29,7 +29,7 @@ inv nobody_left_behind expr phase == 1 || (a_seen == epoch && b_seen == epoch)
 # RUN_SOLO this fails: the fuzzer found that bug before this model existed.
 inv gathers_own_results expr phase != 2 || ((a_out == 0 || a_out == run) && (b_out == 0 || b_out == run))
 
-tx RUN_PARALLEL ()
+tx RUN_PARALLEL () effects(state)
   guard phase == 0 && run < 3
   run += 1
   a_out = 0
@@ -38,40 +38,40 @@ tx RUN_PARALLEL ()
   epoch += 1
   phase = 1
 
-tx RUN_SOLO ()
+tx RUN_SOLO () effects(state)
   guard phase == 0 && run < 3
   run += 1
   a_out = 0
   b_out = 0
   phase = 2
 
-tx A_WAKE ()
+tx A_WAKE () effects(state)
   guard a == 0 && a_seen < epoch
   a_seen += 1
   a = 1
 
-tx A_FINISH ()
+tx A_FINISH () effects(state)
   guard a == 1
   a_out = run
   a = 0
   done += 1
 
-tx B_WAKE ()
+tx B_WAKE () effects(state)
   guard b == 0 && b_seen < epoch
   b_seen += 1
   b = 1
 
-tx B_FINISH ()
+tx B_FINISH () effects(state)
   guard b == 1
   b_out = run
   b = 0
   done += 1
 
-tx ALL_DONE ()
+tx ALL_DONE () effects(state)
   guard phase == 1 && done == 2
   phase = 2
 
-tx GATHERED ()
+tx GATHERED () effects(state)
   guard phase == 2
   phase = 0
 end

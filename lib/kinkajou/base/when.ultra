@@ -12,12 +12,12 @@ use ./cell
 const DAY = 86400
 
 # Quotient rounded down, for b > 0.
-io floor_div (a, b) -> i64
+io floor_div (a, b) -> i64 effects(trap)
   q = a / b
   if a - q * b < 0; q -= 1; end
   q
 
-io days_from (y, m, d) -> i64
+io days_from (y, m, d) -> i64 effects(trap)
   if m <= 2; y -= 1; end
   era = floor_div(y, 400)
   yoe = y - era * 400
@@ -25,7 +25,7 @@ io days_from (y, m, d) -> i64
   era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
 
 # year << 16 | month << 8 | day
-io civil (days) -> i64
+io civil (days) -> i64 effects(trap)
   z = days + 719468
   era = floor_div(z, 146097)
   doe = z - era * 146097
@@ -35,12 +35,12 @@ io civil (days) -> i64
   m = if mp < 10 then mp + 3 else mp - 9 end
   ((yoe + era * 400 + (m <= 2)) << 16) | (m << 8) | (doy - (153 * mp + 2) / 5 + 1)
 
-io put2 (b: bytes, v)
+io put2 (b: bytes, v) effects(read, write, alloc, trap)
   bytes_push_u8(b, '0' + v / 10)
   bytes_push_u8(b, '0' + v % 10)
   0
 
-io date_put (b: bytes, days)
+io date_put (b: bytes, days) effects(read, write, alloc, trap)
   c = civil(days)
   y = c >> 16
   if y >= 0 && y <= 9999
@@ -56,7 +56,7 @@ io date_put (b: bytes, days)
   0
 
 # ISO 8601; a zero fraction is left out.
-io time_put (b: bytes, v, scale, utc)
+io time_put (b: bytes, v, scale, utc) effects(read, write, alloc, trap)
   p = POW10[scale]
   s = floor_div(v, p)
   f = v - s * p
@@ -69,7 +69,7 @@ io time_put (b: bytes, v, scale, utc)
   0
 
 # HH:MM:SS[.fff]
-io clock_put (b: bytes, s, f, scale)
+io clock_put (b: bytes, s, f, scale) effects(read, write, alloc, trap)
   put2(b, s / 3600)
   bytes_push_u8(b, ':')
   put2(b, s / 60 % 60)
@@ -86,7 +86,7 @@ io clock_put (b: bytes, s, f, scale)
   0
 
 # k digits at p, or -1.
-io digits_at (p, k) -> i64
+io digits_at (p, k) -> i64 effects(read)
   v = 0
   for i in 0..k
     c = ptr_read_u8(p, i) - '0'
@@ -96,7 +96,7 @@ io digits_at (p, k) -> i64
   v
 
 # YYYY-MM-DD at the start of p[0..n], alone or followed by a time. NUL otherwise.
-io date_parse (p, n) -> i64
+io date_parse (p, n) -> i64 effects(read, trap)
   if n < 10; return NUL; end
   s = ptr_read_u8(p, 4)
   if s != '-' && s != '/' || ptr_read_u8(p, 7) != s; return NUL; end
@@ -112,7 +112,7 @@ io date_parse (p, n) -> i64
 
 # A date with an optional time and zone, as 10^-scale seconds. A zone offset is
 # applied, so the result is then in UTC. Further decimals are cut off.
-io time_parse (p, n, scale) -> i64
+io time_parse (p, n, scale) -> i64 effects(read, trap)
   d = date_parse(p, n)
   if d == NUL; return NUL; end
   if n == 10; return d * DAY * POW10[scale]; end

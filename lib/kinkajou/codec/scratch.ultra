@@ -31,12 +31,12 @@ struct Codec
   hash: i64
 end
 
-io codec_new () -> Codec
+io codec_new () -> Codec effects(alloc)
   z = alloc Codec
   z
 
 # Copy m bytes from `off` back, where the two may overlap.
-io copy_back (o, off, m)
+io copy_back (o, off, m) effects(read, write, trap)
   i = 0
   if off < 8
     # Repeat the pattern until it is at least eight bytes long.

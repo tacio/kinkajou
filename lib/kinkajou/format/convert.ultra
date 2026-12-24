@@ -32,7 +32,7 @@ end
 enum Fault { None, Corrupt, Range, Wkb, Codec, Encoding, Read }
 
 # Type code of the cells of a field.
-io field_ty (f: Field) -> i64
+io field_ty (f: Field) -> i64 effects(read)
   s = min(f.scale, MAX_SCALE)
   match f.cv
     Cv.Bool => return Ty.Bool
@@ -49,7 +49,7 @@ io field_ty (f: Field) -> i64
   0
 
 # Unsigned 64-bit number in decimal.
-io put_unsigned (b: bytes, v)
+io put_unsigned (b: bytes, v) effects(read, write, alloc, trap)
   if v < 0
     q = ushr(v, 1) / 5
     bytes_push_i64(b, q)
@@ -61,7 +61,7 @@ io put_unsigned (b: bytes, v)
 
 # A 128-bit integer divided by 10^k, rounding half away from zero, as a cell;
 # OVF when it does not fit.
-io dec128 (hi, lo, k) -> i64
+io dec128 (hi, lo, k) -> i64 effects(trap)
   neg = hi < 0
   if neg
     lo = -lo
@@ -89,7 +89,7 @@ io dec128 (hi, lo, k) -> i64
   lo += up
   if neg then -lo else lo end
 
-io f16to64 (v) -> i64
+io f16to64 (v) -> i64 effects(pure)
   s = (v & 0x8000) << 48
   x = (v >> 10) & 31
   m = v & 1023
@@ -120,7 +120,7 @@ struct Reader
   lossy: i64
 end
 
-io reader_of (w: Worker) -> Reader
+io reader_of (w: Worker) -> Reader effects(read, write, alloc)
   if w.reader == 0
     r = alloc Reader
     r.w = w
@@ -133,7 +133,7 @@ io reader_of (w: Worker) -> Reader
 
 # Turn n raw values at d into cells of type ty, in place; text and geometry that
 # have to be written out go to `a`. Values too big for a number set r.wide.
-io convert (r: Reader, f: Field, d, n, ty, a: Arena)
+io convert (r: Reader, f: Field, d, n, ty, a: Arena) effects(read, write, alloc, trap)
   t = r.w.text
   match f.cv
     Cv.Text | Cv.Bool => return 0
@@ -265,7 +265,7 @@ io convert (r: Reader, f: Field, d, n, ty, a: Arena)
   0
 
 # Move m values at d apart to where `lev` is 1, with nulls in between.
-io spread (d, lev, m, n)
+io spread (d, lev, m, n) effects(read, write)
   i = n - 1
   while i >= 0
     if ptr_read_i64(lev, i << 3)

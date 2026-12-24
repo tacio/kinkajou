@@ -5,7 +5,7 @@ use ./scratch
 
 # Decode one block to o, with everything from d on as history. Returns the end of
 # the output or -1.
-io lz4_dec (p, n, d, o, oe) -> i64
+io lz4_dec (p, n, d, o, oe) -> i64 effects(read, write, trap)
   e = p + n
   while p < e
     t = ptr_read_u8(p, 0)
@@ -55,7 +55,7 @@ io lz4_dec (p, n, d, o, oe) -> i64
   end
   if n == 0 then o else -1 end
 
-io lz4_frame_dec (p, n, d, cap) -> i64
+io lz4_frame_dec (p, n, d, cap) -> i64 effects(read, write, trap)
   e = p + n
   if n < 7 || (ptr_read_i32(p, 0) & 0xFFFFFFFF) != 0x184D2204; return -1; end
   f = ptr_read_u8(p, 4)
@@ -82,7 +82,7 @@ io lz4_frame_dec (p, n, d, cap) -> i64
 
 # What Parquet used to call LZ4: blocks preceded by their sizes, output first, as
 # big-endian numbers. Some writers left those out.
-io lz4_hadoop_dec (p, n, d, cap) -> i64
+io lz4_hadoop_dec (p, n, d, cap) -> i64 effects(read, write, trap)
   e = p + n
   o = d
   while e - p >= 8

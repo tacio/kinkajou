@@ -14,23 +14,23 @@ end
 
 enum Tt { Stop, True, False, Byte, I16, I32, I64, Double, Bin, List, Set, Map, Struct }
 
-io th_new (p, n) -> Th
+io th_new (p, n) -> Th effects(write, alloc)
   t = alloc Th
   t.p = p
   t.e = p + n
   t
 
-io th_fail (t: Th) -> i64
+io th_fail (t: Th) -> i64 effects(read, write)
   t.bad = 1
   t.p = t.e
   0
 
-io th_u8 (t: Th) -> i64
+io th_u8 (t: Th) -> i64 effects(read, write)
   if t.p >= t.e; return th_fail(t); end
   t.p = t.p + 1
   ptr_read_u8(t.p, -1)
 
-io th_varint (t: Th) -> i64
+io th_varint (t: Th) -> i64 effects(read, write)
   v = 0
   sh = 0
   while sh < 70
@@ -41,13 +41,13 @@ io th_varint (t: Th) -> i64
   end
   th_fail(t)
 
-io th_int (t: Th) -> i64
+io th_int (t: Th) -> i64 effects(read, write)
   v = th_varint(t)
   ushr(v, 1) ^ -(v & 1)
 
 # Next field of a struct given the id of the one before; 0 at its end. Its type
 # is left in t.ty.
-io th_field (t: Th, last) -> i64
+io th_field (t: Th, last) -> i64 effects(read, write)
   c = th_u8(t)
   t.ty = c & 15
   if t.ty == Tt.Stop || t.bad; return 0; end
@@ -55,7 +55,7 @@ io th_field (t: Th, last) -> i64
   th_int(t)
 
 # Header of a list: element type in t.ty, length returned.
-io th_list (t: Th) -> i64
+io th_list (t: Th) -> i64 effects(read, write)
   c = th_u8(t)
   t.ty = c & 15
   n = c >> 4
@@ -65,7 +65,7 @@ io th_list (t: Th) -> i64
   n
 
 # A string or binary: address returned, size in t.len.
-io th_bin (t: Th) -> i64
+io th_bin (t: Th) -> i64 effects(read, write)
   n = th_varint(t)
   t.len = 0
   if ugt(n, t.e - t.p); return th_fail(t); end
@@ -73,11 +73,11 @@ io th_bin (t: Th) -> i64
   t.p = t.p + n
   t.p - n
 
-io th_str (t: Th) -> bytes
+io th_str (t: Th) -> bytes effects(read, write, alloc)
   p = th_bin(t)
   str_dup(p, t.len)
 
-io th_skip (t: Th, ty, depth)
+io th_skip (t: Th, ty, depth) effects(read, write)
   if depth > 32; return th_fail(t); end
   match ty
     Tt.True | Tt.False => 0
@@ -118,7 +118,7 @@ io th_skip (t: Th, ty, depth)
 
 # ---- writing --------------------------------------------------------------
 
-io tw_varint (b: bytes, v)
+io tw_varint (b: bytes, v) effects(read, write, alloc)
   while ugt(v, 127)
     bytes_push_u8(b, (v & 127) | 128)
     v = ushr(v, 7)
@@ -126,31 +126,31 @@ io tw_varint (b: bytes, v)
   bytes_push_u8(b, v)
   0
 
-io tw_int (b: bytes, v)
+io tw_int (b: bytes, v) effects(read, write, alloc)
   tw_varint(b, (v << 1) ^ (v >> 63))
 
 # Field header; ids go up by less than sixteen everywhere we write.
-io tw_field (b: bytes, last, id, ty) -> i64
+io tw_field (b: bytes, last, id, ty) -> i64 effects(read, write, alloc)
   bytes_push_u8(b, ((id - last) << 4) | ty)
   id
 
-io tw_i32 (b: bytes, last, id, v) -> i64
+io tw_i32 (b: bytes, last, id, v) -> i64 effects(read, write, alloc)
   tw_field(b, last, id, Tt.I32)
   tw_int(b, v)
   id
 
-io tw_i64 (b: bytes, last, id, v) -> i64
+io tw_i64 (b: bytes, last, id, v) -> i64 effects(read, write, alloc)
   tw_field(b, last, id, Tt.I64)
   tw_int(b, v)
   id
 
-io tw_bin (b: bytes, last, id, p, n) -> i64
+io tw_bin (b: bytes, last, id, p, n) -> i64 effects(read, write, alloc)
   tw_field(b, last, id, Tt.Bin)
   tw_varint(b, n)
   bytes_push(b, p, n)
   id
 
-io tw_list (b: bytes, last, id, ty, n) -> i64
+io tw_list (b: bytes, last, id, ty, n) -> i64 effects(read, write, alloc)
   tw_field(b, last, id, Tt.List)
   if n < 15
     bytes_push_u8(b, (n << 4) | ty)

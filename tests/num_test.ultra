@@ -1,7 +1,7 @@
 # Numbers, string views and the type lattice.
 use kinkajou
 
-io scan (s: bytes) -> bytes
+io scan (s: bytes) -> bytes effects(read, write, alloc, trap)
   o = alloc Num
   num_scan(bytes_ptr(s), s.len, o)
   b = bytes_new(64)
@@ -84,7 +84,7 @@ test wide_sums_divide_exactly
   assert_eq(wide_div(hi, lo, 1, 5), 4000000000000000000)
 end
 
-io code_at (i) -> i64
+io code_at (i) -> i64 effects(pure)
   if i < 3; return i; end
   if i == 3; return 4; end
   ty_code(Ty.Dec, i - 4)
