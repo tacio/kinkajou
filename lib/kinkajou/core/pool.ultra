@@ -1,10 +1,11 @@
 // core/pool: a persistent worker pool.
 //
-// Workers live until the process exits, because `thread_join` unmaps a thread's
-// heap and results have to outlive the job that made them. A job is published
-// by bumping `epoch`; every worker runs it exactly once and bumps `done`. The
+// Workers live until the process exits. What they allocate for a query comes from a
+// heap of their own, which core/run takes away when the query is done. A job is
+// published by bumping `epoch`; every worker runs it exactly once and bumps `done`. The
 // protocol is model-checked in models/pool.ultra.
 
+use ../base/heap
 use ../base/mem
 use ../base/num
 use ../geo/shape
@@ -40,6 +41,12 @@ struct Worker
   ctx: Ctx
   pool: Pool
   seen: i64
+  // For sleeping, see idle.
+  pfd: i64
+  pfds: i64
+  pevs: i64
+  // The memory of the running query. Everything below it is made anew with it.
+  heap: Heap
   // The first thing that went wrong, and the expression to blame.
   err: i64
   err_ex: i64
@@ -50,7 +57,7 @@ struct Worker
   // Vector registers, and whether each may hold nulls in the current batch.
   regs: vec
   nf: vec
-  // Memory that lives as long as the session, and as long as the batch.
+  // Memory that lives as long as the query, and as long as the batch.
   keep: Arena
   tmp: Arena
   // Scratch space for numbers, text and geometries.
@@ -63,10 +70,6 @@ struct Worker
   // whether decimals were cut off.
   need: vec
   lossy: vec
-  // For sleeping, see idle.
-  pfd: i64
-  pfds: i64
-  pevs: i64
   // State that belongs to other modules. Each makes its own on first use, on the
   // worker's thread, and is alone in knowing what it is: the sink of the running
   // stage, engine/stage, engine/geo_join, format/csv, format/convert and
@@ -79,8 +82,20 @@ struct Worker
   writer: i64
 end
 
-// Allocated on the worker's own thread so hot fields never share a cache line.
-fn worker_init (w: Worker) effects(read, write, alloc, io)
+// Once, on the worker's thread.
+fn worker_start (w: Worker) effects(read, write, alloc, io)
+  w.pfd = net_poll_new
+  w.pfds = buf_alloc(64)
+  w.pevs = buf_alloc(64)
+  0
+
+// Make a worker's heap the active allocator of this thread, and return the one that
+// was. The first time in a query the worker gets a new heap and starts afresh.
+// Every worker does this on its own thread, so hot fields never share a cache line.
+fn worker_enter (w: Worker) -> i64 effects(read, write, alloc, io, trap)
+  if w.heap != 0; return alloc_set(w.heap); end
+  w.heap = heap_new()
+  old = alloc_set(w.heap)
   w.regs = vec_new(64)
   w.nf = vec_new(64)
   w.keep = arena_new(65536)
@@ -93,9 +108,38 @@ fn worker_init (w: Worker) effects(read, write, alloc, io)
   w.wkb = bytes_new(256)
   w.need = vec_new(64)
   w.lossy = vec_new(64)
-  w.pfd = net_poll_new
-  w.pfds = buf_alloc(64)
-  w.pevs = buf_alloc(64)
+  old
+
+// Take the heap away from a worker, with every pointer into it. A worker may sit out
+// the next query, and those who gather what the workers did look at all of them.
+fn worker_leave (w: Worker) effects(write)
+  w.heap = 0
+  w.err = 0
+  w.err_ex = 0
+  w.regs = 0
+  w.nf = 0
+  w.keep = 0
+  w.tmp = 0
+  w.num = 0
+  w.text = 0
+  w.geo = 0
+  w.gin = 0
+  w.wkb = 0
+  w.need = 0
+  w.lossy = 0
+  w.sink = 0
+  w.lanes = 0
+  w.hits = 0
+  w.block = 0
+  w.reader = 0
+  w.writer = 0
+  0
+
+// Run a job on this thread, as worker w.
+fn job_run (w: Worker, job, arg) effects(read, write, alloc, io, state, trap)
+  old = worker_enter(w)
+  call_ind(job, w, arg)
+  alloc_set(old)
   0
 
 const SPINS = 20000
@@ -110,14 +154,14 @@ fn idle (w: Worker, spins) -> i64 effects(read, write, alloc, io)
 fn worker_main (wp) -> i64 effects(read, write, alloc, io, state, trap)
   w: Worker = wp
   p = w.pool
-  worker_init(w)
+  worker_start(w)
   while 1
     spins = 0
     while atomic_load_i64(p, offsetof(Pool, epoch)) == w.seen
       spins = idle(w, spins)
     end
     w.seen = w.seen + 1
-    call_ind(p.job, w, p.arg)
+    job_run(w, p.job, p.arg)
     atomic_fetch_add_i64(p, offsetof(Pool, done), 1)
   end
   0
@@ -142,7 +186,7 @@ fn pool_new (c: Ctx) -> Pool effects(read, write, alloc, io)
     w.pool = p
     vec_push(p.workers, w)
   end
-  worker_init(worker_at(p, 0))
+  worker_start(worker_at(p, 0))
   p
 
 fn pool_start (p: Pool) effects(read, write, alloc, io, state, trap)
@@ -162,14 +206,14 @@ fn par_run (p: Pool, job, arg, solo) effects(read, write, alloc, io, state, trap
   if solo == 0 && p.started == 0 && p.nw > 1; pool_start(p); end
   atomic_store_i64(p, offsetof(Pool, next), 0)
   if solo || p.nw == 1
-    call_ind(job, worker_at(p, 0), arg)
+    job_run(worker_at(p, 0), job, arg)
     return 0
   end
   p.job = job
   p.arg = arg
   atomic_store_i64(p, offsetof(Pool, done), 0)
   atomic_fetch_add_i64(p, offsetof(Pool, epoch), 1)
-  call_ind(job, worker_at(p, 0), arg)
+  job_run(worker_at(p, 0), job, arg)
   while atomic_load_i64(p, offsetof(Pool, done)) < p.nw - 1
     0
   end

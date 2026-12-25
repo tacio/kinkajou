@@ -9,7 +9,8 @@ struct Src
   // `tys` may start out as a guess; set once every row has been looked at.
   known: i64
   size: i64
-  // A file is read through `fd`, standard input from memory.
+  // A file is read through `fd`, standard input from memory. `fd` is closed when the
+  // query is done, and -1 while there is none.
   fd: i64
   mem: bytes
   // The format: its own data, and references to two functions.
@@ -31,6 +32,7 @@ end
 fn src_new (path: bytes) -> Src effects(write, alloc)
   s = alloc Src
   s.path = path
+  s.fd = -1
   s.names = vec_new(32)
   s.tys = vec_new(32)
   s

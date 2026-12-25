@@ -163,7 +163,7 @@ fn join_build (p: Pool, h: HashT) effects(read, write, alloc, io, state, trap)
   size = 1024
   while size < h.n * 2; size = size * 2; end
   h.mask = size - 1
-  h.heads = buf_alloc(size * 8)
+  h.heads = slots_new(size)
   h.next = buf_alloc(h.n * 8 + 8)
   h.hash = buf_alloc(h.n * 8 + 8)
   solo = h.n < p.cutoff

@@ -16,6 +16,13 @@ fn grow_buf (p, old, new) -> i64 effects(read, write, alloc)
   if old > 0; mem_copy(q, p, old * 8); end
   q
 
+// n empty slots of a hash table. Every page is written to at once: a slot is read
+// before it is filled, and a new page that is read first costs two page faults.
+fn slots_new (n) -> i64 effects(read, write, alloc)
+  p = buf_alloc(n * 8)
+  for i in 0..(n + 511) >> 9; ptr_write_i64(p, i << 12, 0); end
+  p
+
 fn rd_u32 (p, off) -> i64 effects(read)
   ptr_read_i32(p, off) & 0xFFFFFFFF
 

@@ -1,0 +1,169 @@
+// A session that lives long: memory and files are given back after every query.
+//   ultra test tests/session_test.ultra
+use kinkajou
+use kinkajou/base/heap
+
+// The number that follows `key` in /proc/self/status.
+fn status (key: bytes) -> i64 effects(read, write, alloc, io)
+  b = file_read("/proc/self/status")
+  at = mem_find(bytes_ptr(b), b.len, bytes_ptr(key), key.len) + key.len
+  while b[at] < '0' || b[at] > '9'; at += 1; end
+  n = 0
+  while b[at] >= '0' && b[at] <= '9'
+    n = n * 10 + b[at] - '0'
+    at += 1
+  end
+  n
+
+fn open_files () -> i64 effects(read, write, alloc, io)
+  b = dir_list("/proc/self/fd")
+  mem_count_u8(bytes_ptr(b), b.len, '\n')
+
+fn temp (ext: bytes) -> bytes effects(read, write, alloc, io)
+  fmt "/tmp/kinkajou_session_{clock_ns}{ext:s}"
+
+fn run (c: Ctx, q: bytes) -> Frame effects(read, write, alloc, io, state, trap)
+  fr = kj_query(c, q)
+  if fr == 0; println "{q:s}: {c.err:s}"; end
+  assert(fr != 0)
+  fr
+
+// One of everything. The answers have to be the same every time.
+fn round (c: Ctx, dir: Vec<bytes>, first: vec, k) effects(read, write, alloc, io, state, trap)
+  h = heap_new()
+  old = alloc_set(h)
+  sum = 0
+  for i in 0..dir.len
+    p = dir[i]
+    qs: Vec<bytes> = vec_new(8)
+    vec_push(qs, fmt "{p:s} | filter id % 3 == 0 | select id, name")
+    vec_push(qs, fmt "{p:s} | group name agg n = count(), s = sum(x), m = median(x), u = n_unique(id) | sort name")
+    vec_push(qs, fmt "{p:s} | sort name desc, id | head 5")
+    vec_push(qs, fmt "{p:s} | sort name desc, id")
+    vec_push(qs, fmt "{p:s} | join (@last | select id, y = x) on id | with t = upper(name) | tail 7")
+    for j in 0..qs.len
+      fr = run(c, qs[j])
+      t = kj_csv(c, fr)
+      sum = mem_hash(bytes_ptr(t), t.len) ^ (sum * 31)
+      b = bytes_new(16)
+      kj_put(c, b, fr, 0, 0)
+      assert(str_eq(b, kj_text(c, fr, 0, 0)))
+      kj_free(fr)
+    end
+    out = temp(if k & 1 then fmt ".parquet" else fmt ".arrow" end)
+    fr = run(c, fmt "{p:s} | select id, x, name")
+    assert_eq(kj_save(c, fr, out), 1)
+    // Registered under the name that this very round reads from.
+    kj_register(c, fmt "last", fr)
+    kj_free(fr)
+    fr = run(c, fmt "{out:s} | join semi @last on id | agg n = count()")
+    sum = sum * 31 + kj_int(fr, 0, 0)
+    kj_free(fr)
+    fr = run(c, fmt "@last | filter id >= 0")
+    kj_register(c, fmt "last", fr)
+    kj_free(fr)
+    _ = path_remove(out)
+  end
+  // Mistakes at every stage: reading, typing and running.
+  assert_eq(kj_query(c, fmt "/nowhere.csv | head 1"), 0)
+  assert_eq(kj_query(c, fmt "{dir[0]:s} | filter nope > 1"), 0)
+  assert_eq(kj_query(c, fmt "{dir[0]:s} | with z = id * 900000000000000000 | agg s = sum(z)"), 0)
+  assert(c.err.len > 0)
+  assert(kj_explain(c, fmt "{dir[0]:s} | sort x | head 3") != 0)
+  if first.len == 0; vec_push(first, sum); end
+  assert_eq(first[0], sum)
+  alloc_set(old)
+  heap_drop(h)
+
+fn files (c: Ctx, n) -> Vec<bytes> effects(read, write, alloc, io, state, trap)
+  b = bytes_new(1 << 20)
+  bytes_push(b, "id,name,x\n")
+  for i in 0..n; bytes_push(b, fmt "{i},name {(i * 7919) % 101},{(i * 31) % 1000}.{i % 10}\n"); end
+  dir: Vec<bytes> = vec_new(8)
+  csv = temp(fmt ".csv")
+  assert_eq(file_write(csv, b), 0)
+  vec_push(dir, csv)
+  fr = run(c, csv)
+  ge = run(c, fmt "{csv:s} | with g = point(x, id)")
+  exts: Vec<bytes> = vec_new(4)
+  vec_push(exts, fmt ".parquet")
+  vec_push(exts, fmt ".arrow")
+  vec_push(exts, fmt ".arrows")
+  vec_push(exts, fmt ".geojson")
+  for i in 0..exts.len
+    p = temp(exts[i])
+    assert_eq(kj_save(c, if i == 3 then ge else fr end, p), 1)
+    vec_push(dir, p)
+  end
+  kj_register(c, fmt "last", fr)
+  kj_free(fr)
+  kj_free(ge)
+  dir
+
+fn soak (threads, block, n, rounds) effects(read, write, alloc, io, state, trap)
+  c = kj_new(threads)
+  if block > 0; kj_stress(c, block); end
+  dir = files(c, n)
+  first = vec_new(1)
+  // The first rounds may still find tables and stacks to fill.
+  for k in 0..4; round(c, dir, first, k); end
+  mem = status(fmt "VmRSS:")
+  size = status(fmt "VmSize:")
+  fds = open_files()
+  held = c.heap.held
+  for k in 0..rounds; round(c, dir, first, k); end
+  for i in 0..dir.len; _ = path_remove(dir[i]); end
+  mem2 = status(fmt "VmRSS:")
+  size2 = status(fmt "VmSize:")
+  println "{rounds * 44} queries, resident {mem} -> {mem2} kB, mapped {size} -> {size2} kB"
+  assert_eq(open_files(), fds)
+  assert_eq(c.heap.held, held)
+  // Threads that happen to take more or fewer tasks make some difference.
+  assert(mem2 < mem + 4096)
+  assert(size2 < size + 16384)
+  0
+
+test a_session_does_not_grow
+  soak(0, 0, 3000, 20)
+end
+
+test nor_with_tiny_blocks
+  soak(3, 700, 300, 20)
+end
+
+test results_outlive_what_they_came_from
+  c = kj_new(0)
+  h = heap_new()
+  old = alloc_set(h)
+  b = bytes_new(100)
+  bytes_push(b, "k,v\n")
+  for i in 0..100000; bytes_push(b, fmt "{i},{i * 3}\n"); end
+  path = temp(fmt ".csv")
+  assert_eq(file_write(path, b), 0)
+  // A large result keeps the memory of its query, a small one is copied.
+  q1 = fmt "{path:s} | with t = \"constant text\" | rename value = v"
+  q2 = fmt "{path:s} | with t = \"constant text\" | rename value = v | head 3"
+  large = run(c, q1)
+  small = run(c, q2)
+  kj_register(c, fmt "large", large)
+  part = run(c, fmt "@large | filter k == 7")
+  kj_free(large)
+  // Now neither the text of the queries nor the names are there any more.
+  for i in 0..q1.len; ptr_write_u8(bytes_ptr(q1), i, 'X'); end
+  for i in 0..q2.len; ptr_write_u8(bytes_ptr(q2), i, 'X'); end
+  _ = path_remove(path)
+  alloc_set(old)
+  heap_drop(h)
+  t = kj_csv(c, small)
+  assert(str_eq(t, "k,value,t\n0,0,constant text\n1,3,constant text\n2,6,constant text\n"))
+  // The registration alone keeps the large one.
+  last = run(c, fmt "@large | tail 1")
+  t = kj_csv(c, last)
+  assert(str_eq(t, "k,value,t\n99999,299997,constant text\n"))
+  kj_register(c, fmt "large", 0)
+  assert_eq(kj_query(c, fmt "@large | head 1"), 0)
+  t = kj_csv(c, part)
+  assert(str_eq(t, "k,value,t\n7,21,constant text\n"))
+  t = kj_csv(c, last)
+  assert(str_eq(t, "k,value,t\n99999,299997,constant text\n"))
+end

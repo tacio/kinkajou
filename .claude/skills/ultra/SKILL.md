@@ -88,7 +88,8 @@ fn main () effects(read, write, alloc, io, trap)
 ## The six that bite most
 
 1. **Memory belongs to whoever is active.** A container that was made without an allocator grows in the one that is active
-   at that moment, and dangles when that is dropped.
+   at that moment, and dangles when that is dropped. During a query that is the heap of the worker, which is gone afterwards.
+   What outlives the query is made in the session's heap (`kj_new`), or copied (`run_result`).
 2. **`&` and `|` bind looser than `==`**, as in C: write `(x & 1) == 0`.
 3. **No quotes inside the holes of a string**, `"{f("x")}"`. It is an error now, but a confusing one. Use a variable.
 4. **Out of range depends on what you read.** `v[i]` ends the program and names the line, `b[i]` of `bytes` gives 0, and
@@ -122,7 +123,10 @@ worker's own thread, and is 0 for a worker that never ran.
 ## Fast code
 
 - Hot loops read cells with `ptr_read_i64(p, i << 3)`; `v[i]` checks bounds on every access.
-- Memory is never given back. Allocate per batch from an `Arena` that is reset, and reuse `bytes` with `bytes_clear`.
+- Memory comes back when the query ends (`core/run`), not before, except for containers that have outgrown a block of 1 MB.
+  Allocate per batch from an `Arena` that is reset, and reuse `bytes` with `bytes_clear`.
+- New memory has not been touched yet. Make hash tables with `slots_new`: a page that is read before it is written costs
+  two page faults.
 - Copy fields that a loop reads into locals first.
 - Counters that threads fight over can be kept apart with a field such as `[i64; 7]`; for kinkajou's it made no measurable
   difference.

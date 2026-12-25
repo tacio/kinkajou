@@ -38,8 +38,9 @@ about it is in [docs/ultra-notes.md](docs/ultra-notes.md).
 
 - [x] Move to a current UltraLang: v0.89, with native floats, function references and a license. Two small
       [patches](toolchain/README.md) are left.
-- [ ] Give memory back after every query. Today nothing is freed before exit.
-- [ ] Running out of memory is an error with a message. Today it is a crash.
+- [x] Give memory back after every query, and close its files. A session stays as large as the frames it keeps.
+- [ ] Running out of memory fails the query, and a limit can be set. Today it ends the program, with a message. For `kj`
+      that is the same, for a program that uses the library it is not.
 - [ ] Output files appear complete or not at all. Today `-o` empties the old file before writing.
 
 ### 0.4 Public
@@ -77,7 +78,7 @@ What the [prototype](experiments/rules/README.md) taught us:
 
 ### 0.7 Fast, and larger than memory
 
-- [ ] Narrower cells and dictionary codes. On Parquet, grouping and sorting take 3 to 4 times as long as in DuckDB, and
+- [ ] Narrower cells and dictionary codes. On Parquet, grouping and sorting take about 3 times as long as in DuckDB, and
       eight bytes for every cell are the likely reason.
 - [ ] Sorts, groups and joins that spill to disk.
 

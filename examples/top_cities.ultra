@@ -20,6 +20,8 @@ fn main () effects(read, write, alloc, io, state, trap)
     exit(1)
   end
   kj_register(kj, fmt "busy", busy)
+  // Its name keeps it alive.
+  kj_free(busy)
 
   df = kj_query(kj, fmt "{trips:s} | join semi @busy on city | group city agg fare = mean(fare), tips = sum(tip) | sort tips desc")
   if df == 0
@@ -29,4 +31,5 @@ fn main () effects(read, write, alloc, io, state, trap)
   for row in 0..df.n
     println "{kj_text(kj, df, row, 0):s}: mean fare {kj_text(kj, df, row, 1):s}, tips {kj_text(kj, df, row, 2):s}"
   end
+  kj_free(df)
   exit(0)

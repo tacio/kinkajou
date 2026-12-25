@@ -2,7 +2,7 @@
 """Compare kinkajou with DuckDB and Polars on CSV or Parquet, and with GeoPandas.
 
     uv run --with duckdb --with polars bench/run.py ./kj [--parquet] [--rows N] [--runs K]
-    uv run --with duckdb --with polars --with geopandas bench/run.py ./kj --geo
+    uv run --with geopandas --with pyarrow bench/run.py ./kj --geo
 
 Every measurement is a fresh process reading the file from a warm page cache;
 the best of K runs is shown with its peak memory. For kinkajou the time covers the

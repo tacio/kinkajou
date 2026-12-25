@@ -1,0 +1,143 @@
+// base/heap: memory that is given back to the system all at once.
+//
+// Ultra's own allocator never frees anything. While a heap is the active allocator
+// of a thread, everything that the thread allocates comes from it: structs, vecs,
+// maps, bytes, buffers. `heap_drop` gives it all back.
+//
+//   old = alloc_set(h)  ...  alloc_set(old)
+//
+// Two things about containers, that is bytes, vecs and maps:
+//
+//   - One that was made while a heap was active grows in that heap for good, no
+//     matter which thread lets it grow. Hence the lock.
+//   - One that was made while none was active grows in whatever heap is active at
+//     that moment, and is broken once that is dropped. So whatever outlives a
+//     heap, and grows, has to be made in another heap.
+
+// The first chunk, and the largest. Each is twice as large as the one before.
+const HEAP_MIN = 1 << 18
+const HEAP_MAX = 1 << 24
+// Blocks from this size on get a mapping of their own, which goes back as soon as
+// the container that it belongs to has outgrown it.
+const HEAP_OWN = 1 << 20
+const PAGE = 4096
+// Loops that take eight bytes at a time read past the end of what they are given.
+const SLACK = 64
+
+struct Heap
+  // What the runtime looks at, see alloc_set. These five have to come first.
+  alloc_fn: i64
+  free_fn: i64
+  mark_fn: i64
+  reset_fn: i64
+  ctx: i64
+  lock: i64
+  // The free part of the current chunk, and the size of the next.
+  cur: i64
+  lim: i64
+  chunk: i64
+  // The newest mapping, and how many bytes all of them have.
+  maps: i64
+  held: i64
+  // How many blocks have a mapping of their own.
+  own: i64
+end
+
+// At the start of every mapping.
+struct Mapping
+  next: i64
+  prev: i64
+  size: i64
+  // Its own address, to tell it from the middle of a chunk.
+  self: i64
+end
+
+fn heap_new () -> Heap effects(read, write, alloc, io, trap)
+  m = mapping_new(HEAP_MIN)
+  p = m.self + size_of(Mapping)
+  h = ptr_cast(Heap, p)
+  h.alloc_fn = fn_ref(heap_take)
+  h.free_fn = fn_ref(heap_give)
+  h.ctx = h
+  h.maps = m
+  h.held = HEAP_MIN
+  h.cur = (p + size_of(Heap) + 63) & -64
+  h.lim = m.self + HEAP_MIN - SLACK
+  h.chunk = HEAP_MIN * 2
+  h
+
+fn mapping_new (size) -> Mapping effects(read, write, alloc, io, trap)
+  m: Mapping = mem_map(size)
+  if m == 0
+    // Whoever asked for this has no way to go on without it.
+    io_write(2, "kj: out of memory\n")
+    exit(1)
+  end
+  m.size = size
+  m.self = m
+  m
+
+fn heap_lock (h: Heap) effects(read, write, io)
+  while atomic_cas_i64(h, offsetof(Heap, lock), 0, 1) != 0
+    while atomic_load_i64(h, offsetof(Heap, lock)) != 0; 0; end
+  end
+  0
+
+fn heap_unlock (h: Heap) effects(write, io)
+  atomic_store_i64(h, offsetof(Heap, lock), 0)
+  0
+
+// n zeroed bytes. New pages are zero, and nothing is used twice.
+fn heap_take (h: Heap, n, align) -> i64 effects(read, write, alloc, io, trap)
+  n = (n + 15) & -16
+  heap_lock(h)
+  p = h.cur
+  if n >= HEAP_OWN || p + n > h.lim
+    // Start at a different place in every mapping: columns that are read side by
+    // side must not all compete for the same lines of the cache.
+    h.own = h.own + 1
+    at = 64 + ((h.own * 320) & (PAGE / 2 - 1))
+    size = (at + n + SLACK + PAGE - 1) & -PAGE
+    if n < HEAP_OWN; size = max(size, h.chunk); end
+    m = mapping_new(size)
+    old: Mapping = h.maps
+    m.next = old
+    old.prev = m
+    h.maps = m
+    h.held = h.held + size
+    p = m.self + at
+    if n < HEAP_OWN
+      h.lim = m.self + size - SLACK
+      h.chunk = min(size * 2, HEAP_MAX)
+    end
+  end
+  if n < HEAP_OWN; h.cur = p + n; end
+  heap_unlock(h)
+  p
+
+// A container has moved on from a block. Only large ones are worth the trouble.
+fn heap_give (h: Heap, p, n) -> i64 effects(read, write, alloc, io, trap)
+  if n < HEAP_OWN; return 0; end
+  m = ptr_cast(Mapping, p & -PAGE)
+  if m.self != m; return 0; end
+  heap_lock(h)
+  next: Mapping = m.next
+  prev: Mapping = m.prev
+  if next != 0; next.prev = prev; end
+  if prev != 0; prev.next = next; else h.maps = next; end
+  size = m.size
+  h.held = h.held - size
+  heap_unlock(h)
+  mem_unmap(m, size)
+
+// Give everything back, the heap itself included.
+fn heap_drop (h: Heap) effects(read, write, alloc, io, trap)
+  if h == 0; return 0; end
+  m: Mapping = h.maps
+  while m != 0
+    // The heap lives in its first mapping, which is the last one here.
+    next = m.next
+    mem_unmap(m, m.size)
+    m = next
+  end
+  0

@@ -1,6 +1,11 @@
 // core/ctx: a session, and its sticky error.
 
+use ../base/heap
+use ../base/num
+
 struct Ctx
+  // Where everything lives that outlasts a query.
+  heap: Heap
   err: bytes
   note: bytes
   // How to read CSV: the separator, 0 to detect it, and what else means null.
@@ -11,6 +16,10 @@ struct Ctx
   pool: i64
   // Registered frames by name.
   frames: map
+  // During a query: the files it has opened, and whether it reads a registered
+  // frame. See core/run.
+  srcs: vec
+  shares: i64
   // About the last query: scans started again with wider types, row groups seen,
   // and row groups read.
   restarts: i64
@@ -20,6 +29,7 @@ struct Ctx
   type_err: i64
   // Powers of ten for reading and printing floats, see base/flt.
   p10: i64
+  num: Num
 end
 
 // Record the first error; later ones are usually consequences of it. Returns 0.

@@ -1,17 +1,17 @@
 --- a/lib/kinkajou/core/ctx.ultra
 +++ b/lib/kinkajou/core/ctx.ultra
-@@ -11,6 +11,8 @@
+@@ -16,6 +16,8 @@
    pool: i64
    // Registered frames by name.
    frames: map
 +  // Business rules, see core/rule; 0 without any.
 +  rules: vec
-   // About the last query: scans started again with wider types, row groups seen,
-   // and row groups read.
-   restarts: i64
+   // During a query: the files it has opened, and whether it reads a registered
+   // frame. See core/run.
+   srcs: vec
 --- a/lib/kinkajou/core/pool.ultra
 +++ b/lib/kinkajou/core/pool.ultra
-@@ -33,7 +33,7 @@
+@@ -34,7 +34,7 @@
    next: i64
  end
  
@@ -348,11 +348,13 @@
      nf[i.dst] = out
 --- a/lib/kinkajou/lib.ultra
 +++ b/lib/kinkajou/lib.ultra
-@@ -25,9 +25,11 @@
+@@ -28,11 +28,13 @@
  use ./core/ctx
  use ./core/frame
  use ./core/pool
 +use ./core/rule
+ use ./core/run
+ use ./core/text
  use ./query/ast
  use ./query/explain
  use ./query/parse
@@ -360,10 +362,10 @@
  use ./engine/run
  use ./format/open
  use ./format/out
-@@ -132,3 +134,44 @@
+@@ -191,3 +193,46 @@
    o = out_new(c, -1)
    write_json(fr, o)
-   o.b
+   run_text(c, old, o.b)
 +
 +// ---- business rules (prototype) -------------------------------------------
 +
@@ -390,7 +392,9 @@
 +      continue
 +    end
 +    t0 = clock_ns
++    old = run_begin(c)
 +    x = rule_sweep(c.pool, r, total)
++    run_end(c, old)
 +    ms = (clock_ns - t0) / 1000000
 +    if x < 0
 +      bytes_push(b, fmt "holds    {what:s}: all {total} inputs, {ms} ms\n")
@@ -404,7 +408,7 @@
 +
 +// The frame as CSV on standard output.
 +fn kj_print (c: Ctx, fr: Frame) -> i64 effects(read, write, alloc, io, state, trap)
-+  write_as(c, fr, out_new(c, 1), Of.Csv, 0)
++  kj_write(c, fr, 1, Of.Csv, 0)
 --- a/lib/kinkajou/query/ast.ultra
 +++ b/lib/kinkajou/query/ast.ultra
 @@ -4,6 +4,7 @@

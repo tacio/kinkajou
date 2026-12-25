@@ -85,7 +85,9 @@ except `exit`, `end`, `if`, `match` and `use`.
 - A container that was made while an allocator was active grows there for good, also from another thread. So an allocator
   whose containers are shared needs a lock.
 - **A container made without one grows in whatever is active at that moment**, and dangles when that is dropped. What
-  outlives an allocator has to be made in another one.
+  outlives a query has to be made in a heap of its own; see `lib/kinkajou/base/heap.ultra`.
+- Memory from `mem_map` is untouched. A page that is read before it is written costs two page faults, which made
+  grouping by a hash table 20 % slower: touch such memory at once, as `slots_new` does.
 - `thread_join` returns the result of the thread and unmaps its heap: `bytes`, structs and vectors made there are gone.
 
 ## Files, time, tools

@@ -48,7 +48,7 @@ fn pairs_new (set, cap) -> Pairs effects(read, write, alloc)
   s.val = buf_alloc(s.cap * 8)
   if set
     s.mask = cap * 2 - 1
-    s.slots = buf_alloc(cap * 16)
+    s.slots = slots_new(cap * 2)
     s.hsh = buf_alloc(s.cap * 8)
   end
   s
@@ -60,7 +60,7 @@ fn pairs_grow (s: Pairs) effects(read, write, alloc)
   if s.slots == 0; return 0; end
   s.hsh = grow_buf(s.hsh, s.n, s.cap)
   s.mask = s.cap * 2 - 1
-  s.slots = buf_alloc(s.cap * 16)
+  s.slots = slots_new(s.cap * 2)
   for i in 0..s.n
     h = hash_mix(ptr_read_i64(s.hsh, i << 3), ptr_read_i64(s.gid, i << 3)) & s.mask
     while ptr_read_i64(s.slots, h << 3) != 0; h = (h + 1) & s.mask; end
@@ -116,7 +116,7 @@ fn table_new (sp: GroupSpec, cap) -> Table effects(read, write, alloc)
   t = alloc Table
   t.cap = cap
   t.mask = cap * 2 - 1
-  t.slots = buf_alloc((t.mask + 1) * 8)
+  t.slots = slots_new(cap * 2)
   t.hash = buf_alloc(t.cap * 8)
   t.ord = buf_alloc(t.cap * 8)
   t.keys = vec_new(sp.nk + 1)
@@ -143,7 +143,7 @@ fn table_reserve (t: Table, extra) effects(read, write, alloc)
   for i in 0..st.len; st[i] = grow_buf(st[i], t.n, cap); end
   t.cap = cap
   t.mask = cap * 2 - 1
-  t.slots = buf_alloc(cap * 16)
+  t.slots = slots_new(cap * 2)
   for g in 0..t.n
     h = ptr_read_i64(t.hash, g << 3) & t.mask
     while ptr_read_i64(t.slots, h << 3) != 0; h = (h + 1) & t.mask; end

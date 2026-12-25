@@ -1,0 +1,102 @@
+// core/run: the memory of a query.
+//
+// A query allocates freely and frees nothing: every worker takes what it needs from
+// a heap of its own, and at the end the heaps are dropped. Only the result stays,
+// until `kj_free`. It is copied when it is small next to what the query used, or
+// when it may point into a registered frame; otherwise it keeps the heaps.
+
+use ../base/heap
+use ../base/mem
+use ./ctx
+use ./frame
+use ./pool
+use ./source
+
+// Heaps that go back together, once nobody refers to them any more.
+struct Mem
+  refs: i64
+  // The first one is where this lives itself.
+  heaps: vec
+end
+
+// How many times the size of the result a query may hold on to.
+const KEEP = 4
+
+// Start using the memory of a new query. Returns what `run_end` needs.
+fn run_begin (c: Ctx) -> i64 effects(read, write, alloc, io, trap)
+  p: Pool = c.pool
+  old = worker_enter(worker_at(p, 0))
+  c.srcs = vec_new(4)
+  c.shares = 0
+  old
+
+// Close the files, and give back all memory that no result has taken over.
+fn run_end (c: Ctx, old) effects(read, write, alloc, io, trap)
+  p: Pool = c.pool
+  for i in 0..c.srcs.len
+    s: Src = c.srcs[i]
+    if s.fd >= 0; io_close(s.fd); end
+  end
+  c.srcs = 0
+  alloc_set(old)
+  for i in 0..p.workers.len
+    w = worker_at(p, i)
+    h = w.heap
+    worker_leave(w)
+    heap_drop(h)
+  end
+  0
+
+// Make the result of the running query independent of it.
+fn run_result (c: Ctx, fr: Frame) -> Frame effects(read, write, alloc, io, trap)
+  p: Pool = c.pool
+  held = 0
+  for i in 0..p.workers.len
+    h = worker_at(p, i).heap
+    if h != 0; held += h.held; end
+  end
+  if c.shares || frame_size(fr, held / KEEP) <= held / KEEP
+    h = heap_new()
+    old = alloc_set(h)
+    out = frame_copy(fr)
+    m = mem_new
+    vec_push(m.heaps, h)
+    out.mem = m
+    alloc_set(old)
+    return out
+  end
+  m = mem_new
+  for i in 0..p.workers.len
+    w = worker_at(p, i)
+    if w.heap != 0; vec_push(m.heaps, w.heap); end
+    worker_leave(w)
+  end
+  fr.mem = m
+  fr
+
+fn mem_new () -> Mem effects(write, alloc)
+  m = alloc Mem
+  m.refs = 1
+  m.heaps = vec_new(16)
+  m
+
+fn mem_retain (m: Mem) effects(read, write)
+  if m != 0; m.refs = m.refs + 1; end
+  0
+
+fn mem_release (m: Mem) effects(read, write, alloc, io, trap)
+  if m == 0; return 0; end
+  m.refs = m.refs - 1
+  if m.refs > 0; return 0; end
+  hs = m.heaps
+  for i in 1..hs.len; heap_drop(hs[i]); end
+  heap_drop(hs[0])
+
+// End a run whose result is text, or 0. The text goes to the caller.
+fn run_text (c: Ctx, old, b: bytes) -> bytes effects(read, write, alloc, io, trap)
+  mine = alloc_set(old)
+  out: bytes = 0
+  if b != 0; out = str_dup(bytes_ptr(b), b.len); end
+  alloc_set(mine)
+  run_end(c, old)
+  out

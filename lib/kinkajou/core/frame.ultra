@@ -1,6 +1,8 @@
 // core/frame: tables in memory, column by column.
 
 use ../base/cell
+use ../base/mem
+use ../base/view
 
 struct Col
   name: bytes
@@ -14,6 +16,8 @@ end
 struct Frame
   n: i64
   cols: Vec<Col>
+  // The Mem that it lives in, see core/run; 0 while its query is running.
+  mem: i64
 end
 
 fn col_new (name: bytes, ty, scale) -> Col effects(write, alloc)
@@ -46,6 +50,50 @@ fn frame_pick (fr: Frame, cols: Vec<Col>, lo, n) -> Frame effects(read, write, a
     k = col_new(s.name, s.ty, s.scale)
     k.data = s.data + (lo << 3)
     k.crs = cols[i].crs
+    vec_push(out.cols, k)
+  end
+  out
+
+// How much memory a copy takes, or something above `most` when it is more than that.
+fn frame_size (fr: Frame, most) -> i64 effects(read)
+  sum = fr.n * fr.cols.len * 8
+  for i in 0..fr.cols.len
+    k = fr.cols[i]
+    if is_view(k.ty) == 0; continue; end
+    was = NUL
+    for r in 0..fr.n
+      if sum > most; return sum; end
+      v = ptr_read_i64(k.data, r << 3)
+      if v != was && v != NUL; sum += sv_len(v) + 8; end
+      was = v
+    end
+  end
+  sum
+
+// A copy that shares nothing with `fr`.
+fn frame_copy (fr: Frame) -> Frame effects(read, write, alloc)
+  a = arena_new(4096)
+  out = alloc Frame
+  out.n = fr.n
+  out.cols = vec_new(fr.cols.len + 1)
+  for i in 0..fr.cols.len
+    s = fr.cols[i]
+    k = col_new(str_dup(bytes_ptr(s.name), s.name.len), s.ty, s.scale)
+    if s.crs != 0; k.crs = str_dup(bytes_ptr(s.crs), s.crs.len); end
+    k.data = buf_alloc(fr.n * 8 + 8)
+    if is_view(s.ty)
+      // Sorted and grouped rows often repeat the text before.
+      was = NUL
+      now = NUL
+      for r in 0..fr.n
+        v = ptr_read_i64(s.data, r << 3)
+        if v != was; now = sv_dup(a, v); end
+        was = v
+        ptr_write_i64(k.data, r << 3, now)
+      end
+    else
+      mem_copy(k.data, s.data, fr.n * 8)
+    end
     vec_push(out.cols, k)
   end
   out

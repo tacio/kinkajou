@@ -1,0 +1,89 @@
+// Memory that is given back.
+//   ultra test tests/heap_test.ultra
+use kinkajou/base/heap
+
+const SIZES = [16, 1, 100, 4096, 70000, 900000, 1048560, 1048576, 1048577, 5000000]
+
+fn fill (v: vec, n) effects(read, write, alloc)
+  for i in 0..n; vec_push(v, i * 7); end
+  0
+
+fn sum (v: vec) -> i64 effects(read)
+  s = 0
+  for i in 0..v.len; s += v[i]; end
+  s
+
+fn grow (v) -> i64 effects(read, write, alloc)
+  fill(v, 300000)
+
+test blocks_are_zeroed_and_do_not_overlap
+  h = heap_new()
+  old = alloc_set(h)
+  ps = vec_new(64)
+  for r in 0..4
+    for i in 0..10
+      n = SIZES[i]
+      p = buf_alloc(n)
+      assert_eq(p & 15, 0)
+      k = 0
+      while k + 8 <= n
+        assert_eq(ptr_read_i64(p, k), 0)
+        ptr_write_i64(p, k, p)
+        k += 8
+      end
+      vec_push(ps, p)
+      vec_push(ps, n)
+    end
+  end
+  for i in 0..ps.len / 2
+    k = 0
+    while k + 8 <= ps[2 * i + 1]
+      assert_eq(ptr_read_i64(ps[2 * i], k), ps[2 * i])
+      k += 8
+    end
+  end
+  alloc_set(old)
+  heap_drop(h)
+end
+
+test what_a_container_has_outgrown_goes_back_at_once
+  h = heap_new()
+  old = alloc_set(h)
+  v = vec_new(16)
+  fill(v, 4000000)
+  assert_eq(sum(v), 7 * 4000000 * 3999999 / 2)
+  // 32 MB of numbers, in at most twice that and the small steps before it.
+  assert(h.held < 80 << 20)
+  alloc_set(old)
+  heap_drop(h)
+end
+
+test memory_does_not_pile_up
+  // 60 GB in total
+  for r in 0..2000
+    h = heap_new()
+    old = alloc_set(h)
+    p = buf_alloc(30 << 20)
+    ptr_write_i64(p, 0, r)
+    b = bytes_new(8)
+    bytes_push(b, "kept with the heap that was active when it was made")
+    alloc_set(old)
+    heap_drop(h)
+  end
+end
+
+test threads_can_grow_the_containers_of_one_heap
+  h = heap_new()
+  old = alloc_set(h)
+  vs: Vec<vec> = vec_new(8)
+  ts = vec_new(8)
+  for i in 0..8; vec_push(vs, vec_new(1)); end
+  for i in 0..8; vec_push(ts, thread_spawn(grow, vs[i])); end
+  for i in 0..8; thread_join(ts[i]); end
+  for i in 0..8
+    assert_eq(vs[i].len, 300000)
+    assert_eq(sum(vs[i]), 7 * 300000 * 299999 / 2)
+  end
+  alloc_set(old)
+  heap_drop(h)
+end

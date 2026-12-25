@@ -21,7 +21,6 @@ struct Csv
   sep: i64
   // where records start, after the header
   body: i64
-  fd: i64
   mem: bytes
   mpos: i64
   // the end of the last block, which belongs to the next one
@@ -68,9 +67,10 @@ fn csv_start (c: Ctx, s: Csv) -> i64 effects(read, write, alloc, io)
   s.mpos = 0
   src_set_dirty(s.src, 0)
   if s.mem != 0; return 1; end
-  if s.fd > 0; io_close(s.fd); end
-  s.fd = fd_open(s.src.path, 0)
-  if s.fd < 0; return fail(c, fmt "cannot open {s.src.path:s}"); end
+  src = s.src
+  if src.fd >= 0; io_close(src.fd); end
+  src.fd = fd_open(src.path, 0)
+  if src.fd < 0; return fail(c, fmt "cannot open {src.path:s}"); end
   1
 
 fn csv_read (s: Csv, dst, cap) -> i64 effects(read, write, io)
@@ -80,7 +80,8 @@ fn csv_read (s: Csv, dst, cap) -> i64 effects(read, write, io)
     s.mpos = s.mpos + n
     return n
   end
-  io_read(s.fd, dst, cap)
+  src = s.src
+  io_read(src.fd, dst, cap)
 
 // Length of the longest prefix of p[0..n] that ends a record, or 0.
 fn csv_cut (b: Block, p, n) -> i64 effects(read, write)

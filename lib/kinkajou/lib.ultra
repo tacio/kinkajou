@@ -1,11 +1,12 @@
 // kinkajou: a small columnar dataframe engine in pure UltraLang.
 //
 //   use kinkajou
-//   io main ()
+//   fn main ()
 //     kj = kj_new(0)
 //     df = kj_query(kj, fmt "trips.csv | filter fare > 10 | group city agg n = count()")
 //     if df == 0; println "{kj.err:s}"; exit(1); end
 //     for i in 0..df.n; println "{kj_text(kj, df, i, 0):s} {kj_int(df, i, 1)}"; end
+//     kj_free(df)
 //
 // See README.md for the query language.
 //
@@ -22,9 +23,13 @@
 
 use ./base/cell
 use ./base/flt
+use ./base/heap
+use ./base/num
 use ./core/ctx
 use ./core/frame
 use ./core/pool
+use ./core/run
+use ./core/text
 use ./query/ast
 use ./query/explain
 use ./query/parse
@@ -35,16 +40,22 @@ use ./format/text_write
 use ./format/write
 
 // A session: options, the worker pool and registered frames. threads = 0 means
-// one per CPU.
+// one per CPU. Between queries it holds only the registered frames, so it can live
+// as long as the program.
 fn kj_new (threads) -> Ctx effects(read, write, alloc, io, trap)
+  h = heap_new()
+  old = alloc_set(h)
   c = alloc Ctx
+  c.heap = h
   c.err = bytes_new(128)
   c.note = bytes_new(128)
   c.null_tok = bytes_new(16)
   c.threads = threads
   c.frames = map_new
   c.p10 = p10_new
+  c.num = alloc Num
   c.pool = pool_new(c)
+  alloc_set(old)
   c
 
 // Testing aid: read tiny blocks and take every parallel path, however small the
@@ -58,8 +69,8 @@ fn kj_stress (c: Ctx, block) effects(read, write, trap)
   if block & 1; p.cached = 0; end
   0
 
-// Parse, bind and optimize a query without running it. Returns 0 on error.
-fn kj_plan (c: Ctx, q: bytes) -> Plan effects(read, write, alloc, io, state, trap)
+// Parse, bind and optimize a query. Returns 0 on error.
+fn plan_of (c: Ctx, q: bytes) -> Plan effects(read, write, alloc, io, state, trap)
   bytes_clear(c.err)
   bytes_clear(c.note)
   c.restarts = 0
@@ -72,25 +83,47 @@ fn kj_plan (c: Ctx, q: bytes) -> Plan effects(read, write, alloc, io, state, tra
   if plan_prepare(c, pl) == 0; return 0; end
   pl
 
-// The plan as text, a line per step.
-fn kj_explain (pl: Plan) -> bytes effects(read, write, alloc, trap)
-  b = bytes_new(1024)
-  plan_explain(b, pl, 0)
-  b
+// How a query would be run, as text with a line per step. Returns 0 on error.
+fn kj_explain (c: Ctx, q: bytes) -> bytes effects(read, write, alloc, io, state, trap)
+  old = run_begin(c)
+  pl = plan_of(c, q)
+  b: bytes = 0
+  if pl != 0
+    b = bytes_new(1024)
+    plan_explain(b, pl, 0)
+  end
+  run_text(c, old, b)
 
-// Run a query. Returns 0 on error, with the message in c.err.
+// Run a query. Returns 0 on error, with the message in c.err. The frame is the
+// caller's, until `kj_free`.
 fn kj_query (c: Ctx, q: bytes) -> Frame effects(read, write, alloc, io, state, trap)
-  pl = kj_plan(c, q)
-  if pl == 0; return 0; end
-  fr = exec_plan(c, pl, pl)
-  if failed(c); return 0; end
-  frame_pick(fr, pl.order, 0, fr.n)
+  old = run_begin(c)
+  fr: Frame = 0
+  pl = plan_of(c, q)
+  if pl != 0; fr = exec_plan(c, pl, pl); end
+  out: Frame = 0
+  if failed(c) == 0; out = run_result(c, frame_pick(fr, pl.order, 0, fr.n)); end
+  run_end(c, old)
+  out
 
-// Make a frame available to queries as @name.
-fn kj_register (c: Ctx, name: bytes, fr: Frame) effects(read, write, alloc)
-  frames = c.frames
-  map_set_i64(frames, name, fr)
+// Give back the memory of a frame, which must not be used after this. If it is
+// registered, queries can go on using it by its name.
+fn kj_free (fr: Frame) effects(read, write, alloc, io, trap)
+  if fr != 0; mem_release(fr.mem); end
   0
+
+// Make a frame available to queries as @name, in place of the one that had the name
+// before. Without a frame, that is with 0, the name is free again.
+fn kj_register (c: Ctx, name: bytes, fr: Frame) effects(read, write, alloc, io, trap)
+  frames = c.frames
+  was: Frame = map_get_i64(frames, name, 0)
+  if fr != 0
+    mem_retain(fr.mem)
+    map_set_i64(frames, name, fr)
+  else
+    map_del(frames, name)
+  end
+  kj_free(was)
 
 fn kj_int (fr: Frame, row, col) -> i64 effects(read)
   ptr_read_i64(fr.cols[col].data, row << 3)
@@ -98,10 +131,18 @@ fn kj_int (fr: Frame, row, col) -> i64 effects(read)
 fn kj_is_null (fr: Frame, row, col) -> i64 effects(read)
   kj_int(fr, row, col) == NUL
 
+// The text of a cell; empty for a missing value.
 fn kj_text (c: Ctx, fr: Frame, row, col) -> bytes effects(read, write, alloc, trap)
   b = bytes_new(32)
-  cell_put(out_new(c, -1), b, fr.cols[col], row)
+  kj_put(c, b, fr, row, col)
   b
+
+// Add the text of a cell to b, which can be cleared and used again.
+fn kj_put (c: Ctx, b: bytes, fr: Frame, row, col) effects(read, write, alloc, trap)
+  k = fr.cols[col]
+  v = ptr_read_i64(k.data, row << 3)
+  if v != NUL; val_put(b, v, k.ty, k.scale, c.p10, c.num); end
+  0
 
 // Write the frame to a file, in the format that its name asks for: .parquet,
 // .arrow, .arrows, .geojson, .geojsonl, .json, or else CSV. Returns 0 on error.
@@ -110,6 +151,12 @@ fn kj_save (c: Ctx, fr: Frame, path: bytes) -> i64 effects(read, write, alloc, i
 
 fn kj_save_as (c: Ctx, fr: Frame, path: bytes, mode) -> i64 effects(read, write, alloc, io, state, trap)
   bytes_clear(c.err)
+  old = run_begin(c)
+  ok = save(c, fr, path, mode)
+  run_end(c, old)
+  ok
+
+fn save (c: Ctx, fr: Frame, path: bytes, mode) -> i64 effects(read, write, alloc, io, state, trap)
   if write_check(c, fr, mode) == 0; return 0; end
   // Opening for writing neither creates a file nor empties it. Pipes and devices
   // have no size and are left alone. If this fails, so does opening it.
@@ -121,14 +168,26 @@ fn kj_save_as (c: Ctx, fr: Frame, path: bytes, mode) -> i64 effects(read, write,
   if ok == 0; return fail(c, fmt "writing {path:s} failed"); end
   1
 
+// Write the frame to an open file, in one of the formats `Of`. A table has at most
+// `rows` rows, or all of them for 0. Returns 0 on error.
+fn kj_write (c: Ctx, fr: Frame, fd, mode, rows) -> i64 effects(read, write, alloc, io, state, trap)
+  bytes_clear(c.err)
+  old = run_begin(c)
+  ok = write_check(c, fr, mode)
+  if ok && write_as(c, fr, out_new(c, fd), mode, rows) == 0; ok = fail(c, fmt "write failed"); end
+  run_end(c, old)
+  ok
+
 // The frame as CSV text.
 fn kj_csv (c: Ctx, fr: Frame) -> bytes effects(read, write, alloc, io, trap)
+  old = run_begin(c)
   o = out_new(c, -1)
   write_csv(fr, o)
-  o.b
+  run_text(c, old, o.b)
 
 // The frame as JSON lines.
 fn kj_json (c: Ctx, fr: Frame) -> bytes effects(read, write, alloc, io, trap)
+  old = run_begin(c)
   o = out_new(c, -1)
   write_json(fr, o)
-  o.b
+  run_text(c, old, o.b)

@@ -5,7 +5,7 @@
 A small columnar dataframe engine written entirely in [UltraLang](https://github.com/leostera/ultralang):
 a pocket-sized Polars. It is a lazy, multithreaded, streaming query engine for CSV, Parquet, Arrow and
 GeoJSON files that knows about geometry, usable as a command and as a library. No dependencies: codecs,
-file formats and geometry are all in here, in a static binary of about 470 KB that starts in under a millisecond.
+file formats and geometry are all in here, in a static binary of about 480 KB that starts in under a millisecond.
 
 The command is `kj`. This is version 0.2: well tested, but not ready for production. The [roadmap](ROADMAP.md) says where
 it is going, and [docs/stability.md](docs/stability.md) what is missing.
@@ -172,10 +172,15 @@ fn main () effects(read, write, alloc, io, state, trap)
   for row in 0..df.n
     println "{kj_text(kj, df, row, 0):s} {kj_int(df, row, 1)}"
   end
+  kj_free(df)
 ```
 
-`kj_register(kj, name, df)` makes a result available to later queries as `@name`, and
-`kj_save(kj, df, path)` writes it in the format the name asks for.
+A frame is yours until `kj_free`. Everything else that a query used is given back when it ends, so a session can run
+queries for as long as the program lives. Texts from `kj_text` and the like are made with your program's allocator, and
+Ultra's own never frees; in a long loop, clear one `bytes` and let `kj_put` fill it.
+
+`kj_register(kj, name, df)` makes a result available to later queries as `@name`, also after `kj_free`, until the name
+is given to another frame, or to 0 for none. `kj_save(kj, df, path)` writes it in the format the name asks for.
 [examples/top_cities.ultra](examples/top_cities.ultra) is a complete program.
 
 ## Semantics worth knowing
@@ -214,10 +219,10 @@ this table. `lib.ultra` on top of them is the public API, and the command line i
 
 | layer | | modules |
 |---|---|---|
-| `base` | what a cell is, and what can be done with one | `cell` types and limits, `view` text, `num` decimals with 128-bit multiply and divide, `flt` floats, their text and trigonometry, `when` the calendar, `json`, `mem` |
+| `base` | what a cell is, and what can be done with one | `cell` types and limits, `view` text, `num` decimals with 128-bit multiply and divide, `flt` floats, their text and trigonometry, `when` the calendar, `json`, `mem`, `heap` memory that is given back at once |
 | `codec` | decompression | `snappy` (both ways), `lz4`, `inflate`, `zstd` |
 | `geo` | geometries | `wkb` WKB, WKT and GeoJSON, `shape` decoded edges and exact orientation, `relate` predicates, `measure` |
-| `core` | what the layers below share | `ctx` the session and its error, `pool` threads, `frame` tables in memory, `source` a file being read |
+| `core` | what the layers below share | `ctx` the session and its error, `pool` threads, `run` the memory of a query, `frame` tables in memory, `source` a file being read |
 | `query` | from text to a typed plan | `parse`, `ast`, `types` and `bind`, `optimize`, `explain` |
 | `engine` | running a plan | `run` cuts it into stages and restarts them when a type was wrong; `program` compiles a stage to code over registers, `stage` runs it, `kernels` do the work; `collect`, `group` and `topk` are the sinks, `join` and `geo_join` the probes, `sort` a parallel merge sort |
 | `format` | files | `open` finds the reader: `csv`, `parquet`, `arrow` or `geojson`; `columnar` is what Parquet and Arrow share, `convert` turns their types into kinkajou's; `write` finds the writer, `encode` is what the binary ones share |
@@ -228,6 +233,8 @@ this table. `lib.ultra` on top of them is the public API, and the command line i
 - **Grouping** uses hash tables per worker, closed early when they do not reduce the data, then a merge partitioned by hash.
 - **Sorting** merges runs sorted per worker with merge-path splitting. `sort | head K` is a streaming top-K.
 - **Joins** build the right side once, as a hash table or an R-tree; the left side streams through it.
+- **Memory** of a query comes from one heap per worker, and the heaps are dropped when it ends. A small result is copied
+  out of them first; a large one keeps them.
 
 ### Adding to it
 
@@ -253,7 +260,7 @@ a 16-bit length, pointing into the read buffer until something has to keep them.
 
 - `tests/fuzz.py` generates random CSVs and pipelines and compares kinkajou byte for byte with a naive
   reference interpreter in Python, with block sizes down to one byte and 1 to 12 threads. The last
-  full run, 19,631 cases, had no mismatches.
+  full run, 19,611 cases, had no mismatches.
 - `tests/format_fuzz.py` writes random tables with PyArrow, Polars and DuckDB in random encodings, codecs and page
   layouts and compares what kinkajou reads; then the other way round, with kinkajou writing and the others reading.
   Filters on Parquet, where row groups are skipped, are compared with the same filters on Arrow, where none are.
@@ -271,35 +278,35 @@ CSV, 5 million rows, 232 MB:
 
 | query | kinkajou | DuckDB | Polars |
 |---|---:|---:|---:|
-| count | 67 ms, 15 MB | 382 ms, 307 MB | 23 ms, 288 MB |
-| sum + mean | 151 ms, 18 MB | 436 ms, 339 MB | 137 ms, 336 MB |
-| filter, 8 groups | 201 ms, 19 MB | 516 ms, 310 MB | 194 ms, 428 MB |
-| 1M groups, top 10 | 735 ms, 636 MB | 633 ms, 616 MB | 248 ms, 457 MB |
-| distinct users per city | 580 ms, 834 MB | 615 ms, 572 MB | 226 ms, 489 MB |
-| median per city | 431 ms, 232 MB | 511 ms, 380 MB | 306 ms, 548 MB |
-| join, group | 231 ms, 17 MB | 472 ms, 374 MB | 174 ms, 404 MB |
-| top 10 | 172 ms, 17 MB | 685 ms, 370 MB | 255 ms, 503 MB |
-| full sort | 737 ms, 384 MB | 647 ms, 519 MB | 497 ms, 674 MB |
+| count | 64 ms, 12 MB | 416 ms, 329 MB | 24 ms, 287 MB |
+| sum + mean | 148 ms, 15 MB | 462 ms, 338 MB | 141 ms, 334 MB |
+| filter, 8 groups | 213 ms, 16 MB | 574 ms, 340 MB | 215 ms, 428 MB |
+| 1M groups, top 10 | 794 ms, 593 MB | 664 ms, 574 MB | 289 ms, 462 MB |
+| distinct users per city | 617 ms, 789 MB | 696 ms, 538 MB | 260 ms, 495 MB |
+| median per city | 429 ms, 218 MB | 562 ms, 369 MB | 339 ms, 547 MB |
+| join, group | 245 ms, 18 MB | 536 ms, 342 MB | 188 ms, 408 MB |
+| top 10 | 190 ms, 19 MB | 716 ms, 302 MB | 284 ms, 493 MB |
+| full sort | 653 ms, 360 MB | 696 ms, 554 MB | 539 ms, 673 MB |
 
 The same rows as Parquet, written by DuckDB, 73 MB:
 
 | query | kinkajou | DuckDB | Polars |
 |---|---:|---:|---:|
-| count | 9 ms, 2 MB | 36 ms, 72 MB | 6 ms, 71 MB |
-| sum + mean | 58 ms, 56 MB | 49 ms, 105 MB | 31 ms, 151 MB |
-| filter, 8 groups | 117 ms, 80 MB | 58 ms, 135 MB | 51 ms, 186 MB |
-| 1M groups, top 10 | 741 ms, 707 MB | 220 ms, 414 MB | 186 ms, 331 MB |
-| distinct users per city | 619 ms, 876 MB | 197 ms, 350 MB | 164 ms, 363 MB |
-| median per city | 362 ms, 254 MB | 87 ms, 152 MB | 268 ms, 583 MB |
-| join, group | 155 ms, 56 MB | 71 ms, 118 MB | 99 ms, 323 MB |
-| top 10 | 168 ms, 131 MB | 72 ms, 162 MB | 72 ms, 306 MB |
-| full sort | 770 ms, 432 MB | 230 ms, 305 MB | 449 ms, 471 MB |
+| count | 8 ms, 1 MB | 36 ms, 71 MB | 6 ms, 70 MB |
+| sum + mean | 40 ms, 25 MB | 47 ms, 104 MB | 32 ms, 174 MB |
+| filter, 8 groups | 92 ms, 42 MB | 66 ms, 134 MB | 52 ms, 181 MB |
+| 1M groups, top 10 | 726 ms, 618 MB | 246 ms, 418 MB | 196 ms, 323 MB |
+| distinct users per city | 574 ms, 794 MB | 205 ms, 347 MB | 152 ms, 356 MB |
+| median per city | 303 ms, 219 MB | 84 ms, 149 MB | 272 ms, 581 MB |
+| join, group | 136 ms, 24 MB | 71 ms, 117 MB | 99 ms, 359 MB |
+| top 10 | 101 ms, 84 MB | 73 ms, 160 MB | 80 ms, 306 MB |
+| full sort | 615 ms, 380 MB | 223 ms, 304 MB | 474 ms, 465 MB |
 
 Two million points in Parquet, joined to 2,500 polygons of 64 corners in GeoJSON, counted per polygon:
 
 | kinkajou | kinkajou, 1 thread | GeoPandas 1.2.1 |
 |---:|---:|---:|
-| 425 ms, 90 MB | 1,820 ms, 77 MB | 2,839 ms |
+| 411 ms, 66 MB | 1,966 ms, 58 MB | 2,895 ms |
 
 i7-9750H (6 cores, 12 threads), files in the page cache, DuckDB 2.0.1, Polars 2.2.0, best of 5 fresh processes.
 All engines return the same rows. The Python engines' times leave out interpreter start-up and imports, but
@@ -307,8 +314,8 @@ their memory includes them.
 
 - On CSV, queries that stream (scans, filters, joins to a small table, top-K) are roughly level with Polars,
   apart from a bare `count`, ahead of DuckDB, and need under 20 MB, however large the file.
-- On Parquet kinkajou is the slowest of the three in nearly every query: about level to 2.5 times slower than DuckDB when streaming,
-  3 to 4 times when grouping or sorting. Eight bytes for every cell is simple, but it is a lot of memory to move.
+- On Parquet kinkajou is the slowest of the three in most queries: level with DuckDB to 2 times slower when streaming,
+  about 3 times when grouping or sorting. Eight bytes for every cell is simple, but it is a lot of memory to move.
 - High-cardinality grouping is the weak spot everywhere, and hungrier than both.
 - This is one machine and one data set.
 
@@ -319,8 +326,8 @@ The header of [bench/run.py](bench/run.py) says how to reproduce this.
 - One file per source: no globs, no partitioned datasets, no object storage. No Brotli, no encrypted Parquet.
 - No lists or maps, no conversion between coordinate systems, no buffers, unions or intersections of shapes, and of
   GeoArrow's own layouts only points.
-- Everything after a `sort`, `group` or the right side of a `join` lives in memory. Nothing spills to
-  disk, and memory is not returned before exit, so a long-lived process should not run queries forever.
+- Everything after a `sort`, `group` or the right side of a `join` lives in memory, and nothing spills to
+  disk. When memory runs out, the program ends with a message.
 - No regular expressions, window functions, pivots or standard deviation.
 - `len`, `slice`, `lower` and `upper` work on bytes and ASCII letters.
 - Built and tested on Linux x86-64 only.

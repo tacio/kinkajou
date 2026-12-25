@@ -10,8 +10,8 @@ skill can run against another compiler, see [Keeping this up to date](#keeping-t
 
 ## What works well
 
-- **A whole query engine in Ultra.** 15,500 lines, 62 modules, no dependencies: decompression, Parquet, Arrow,
-  geometry, a thread pool, a query language. It builds in half a second to 470 KB, and queries that stream over CSV are
+- **A whole query engine in Ultra.** 16,000 lines, 64 modules, no dependencies: decompression, Parquet, Arrow,
+  geometry, a thread pool, a query language. It builds in half a second to 480 KB, and queries that stream over CSV are
   about level with Polars.
 - **A binary that proves where it came from.** `ultra pull`, build, compare: byte-identical, with nothing but the
   compiler, in under a second. We changed one constant in the machine code of such a program; it still ran and gave wrong
@@ -31,6 +31,7 @@ We moved from a commit of 2026-12-24 to v0.89 of the next day. Better for us:
 - **Native floats, `call_ind`, `bswap`.** Our patches went from 300 lines to 130.
 - **The binary shrank** from 751 to 473 KB, at the same speed.
 - **`ultra tidy --only legacy-syntax`** rewrote 70 files without a mistake.
+- **`alloc_set`** made it possible to give memory back, see [below](#allocators).
 - The compiler builds itself again on Linux x86-64. The commits we tried between `1fb31ad` and `17bf75b` did not.
 
 ## Mistakes that pass in silence
@@ -50,6 +51,22 @@ these cost us time because nothing was said.
 | `b[i]` out of range, for `bytes` | 0, while a `vec` ends the program |
 
 For ranges, see the next section. For the rest a warning, or a `--strict` mode, would do.
+
+## Allocators
+
+With `alloc_set` we gave every query a heap per worker, which is dropped at the end
+([base/heap](../lib/kinkajou/base/heap.ultra)). A session that ran 8,800 queries stayed at 1.5 MB. That this took 250 lines
+of Ultra, and next to nothing in the engine itself, speaks for the design. What we ran into:
+
+- **Containers remember their allocator only if there was one.** One that was made under the default allocator grows in
+  whatever is active at the moment it grows. Everywhere else a container stays where it was made, so this is a surprise,
+  and the crash comes much later. Remembering "the default" as well would fix it.
+- **The default allocator gives nothing back.** `vec_free` does nothing, and a `vec` that grows leaves all its old blocks
+  behind. A program that runs for long needs its own allocator from the start, and the documentation should say so.
+- **There is nothing to build one on.** An allocator needs memory from the system, and a way to return it. We had to add
+  `mem_map` and `mem_unmap` to the compiler.
+- An allocator that is shared by threads needs a lock, and since containers grow where they were made, sharing happens
+  without anyone asking for it. One sentence in the specification would help.
 
 ## A direction to suggest
 
@@ -91,7 +108,7 @@ prove that it is the one that was checked.*
 | typed references, more than four arguments | nobody counts the arguments | no |
 | read at a position | threads that share a file | our patch |
 | high half of a product, `clz`, `ctz` | exact decimals, decompression | our patch |
-| memory from the system, and back | allocators of our own | our patch |
+| memory from the system, and back | allocators, see above | our patch |
 | a futex, or a sleep | idle threads wait on an empty poll. `sleep_us` is in the specification, but does not compile | no |
 | fast search for short text | separators, `contains` | `mem_find` with two bytes is 16 times slower than `mem_find_u8` |
 | printing an `f64` | `"{x}"` shows the bits as a whole number, and there is no hint for floats | no |
