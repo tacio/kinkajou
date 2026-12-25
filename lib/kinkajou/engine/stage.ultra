@@ -1,4 +1,4 @@
-# engine/stage: running a program, batch by batch.
+// engine/stage: running a program, batch by batch.
 
 use ../base/cell
 use ../base/mem
@@ -8,12 +8,12 @@ use ./geo_kernels
 use ./kernels
 use ./program
 
-# Scratch space for one batch.
+// Scratch space for one batch.
 struct Lanes
-  # rows that pass a filter
+  // rows that pass a filter
   sel: i64
-  # Set while some lanes hold OVF from a branch that may not be taken; `mark`
-  # says which, and the others hold operands with those lanes blanked.
+  // Set while some lanes hold OVF from a branch that may not be taken; `mark`
+  // says which, and the others hold operands with those lanes blanked.
   poison: i64
   mark: i64
   a: i64
@@ -21,7 +21,7 @@ struct Lanes
   c: i64
 end
 
-io lanes_new () -> Lanes effects(write, alloc)
+fn lanes_new () -> Lanes effects(write, alloc)
   v = alloc Lanes
   v.sel = buf_alloc(BATCH * 8)
   v.mark = buf_alloc(BATCH * 8)
@@ -30,9 +30,9 @@ io lanes_new () -> Lanes effects(write, alloc)
   v.c = buf_alloc(BATCH * 8)
   v
 
-# Get a worker ready for this stage: size its register file, load the constants,
-# and open the sink. A second call for the same stage leaves the sink alone.
-io stage_enter (w: Worker, st: Stage) effects(read, write, alloc, io, state, trap)
+// Get a worker ready for this stage: size its register file, load the constants,
+// and open the sink. A second call for the same stage leaves the sink alone.
+fn stage_enter (w: Worker, st: Stage) effects(read, write, alloc, io, state, trap)
   regs = w.regs
   nf = w.nf
   while regs.len < st.nregs
@@ -46,18 +46,18 @@ io stage_enter (w: Worker, st: Stage) effects(read, write, alloc, io, state, tra
     nf[cr[i]] = cv[i] == NUL
   end
   if w.lanes == 0; w.lanes = lanes_new; end
-  if w.sink == 0; fn_call(st.open, w, st); end
+  if w.sink == 0; call_ind(st.open, w, st); end
   0
 
-io overflowed (w: Worker, i: Ins) effects(read, write)
+fn overflowed (w: Worker, i: Ins) effects(read, write)
   if w.err == 0
     w.err = Er.Overflow
     w.err_ex = i.ex
   end
   0
 
-# Run the program from `pc` over n rows, then hand them to the sink.
-io stage_run (w: Worker, st: Stage, pc, n) effects(read, write, alloc, io, state, trap)
+// Run the program from `pc` over n rows, then hand them to the sink.
+fn stage_run (w: Worker, st: Stage, pc, n) effects(read, write, alloc, io, state, trap)
   v: Lanes = w.lanes
   if pc == 0; v.poison = 0; end
   regs = w.regs
@@ -80,7 +80,7 @@ io stage_run (w: Worker, st: Stage, pc, n) effects(read, write, alloc, io, state
       pc += 1
       continue
     end
-    if op == Op.Probe; return fn_call(i.probe, w, st, pc, n); end
+    if op == Op.Probe; return call_ind(i.probe, w, st, pc, n); end
     a = regs[i.a]
     b = regs[i.b]
     d = regs[i.dst]
@@ -178,15 +178,15 @@ io stage_run (w: Worker, st: Stage, pc, n) effects(read, write, alloc, io, state
     nf[i.dst] = out
     pc += 1
   end
-  fn_call(st.take, w, st, n)
+  call_ind(st.take, w, st, n)
 
-# Morsels are claimed in order, so once enough rows exist the finished ones
-# always cover the first `limit` rows of the input.
-io have_enough (st: Stage) -> i64 effects(read, io)
+// Morsels are claimed in order, so once enough rows exist the finished ones
+// always cover the first `limit` rows of the input.
+fn have_enough (st: Stage) -> i64 effects(read, io)
   st.limit > 0 && atomic_load_i64(st, offsetof(Stage, rows)) >= st.limit
 
-# Job: stream the frame of the stage.
-io job_frame (w: Worker, st: Stage) effects(read, write, alloc, io, state, trap)
+// Job: stream the frame of the stage.
+fn job_frame (w: Worker, st: Stage) effects(read, write, alloc, io, state, trap)
   stage_enter(w, st)
   fr = st.frame
   size = w.pool.morsel

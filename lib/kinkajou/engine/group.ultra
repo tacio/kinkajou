@@ -1,12 +1,12 @@
-# engine/group: hash aggregation.
-#
-# Every worker aggregates into its own tables, which are then merged by hash
-# partition, so the merge is parallel too and needs no locks. Groups come out in
-# order of first appearance, whatever the thread count.
-#
-# A table that outgrows the cache without shrinking the data much is closed and
-# a new one started: when most keys are new, finding that out in a big table
-# costs more than leaving it to the merge.
+// engine/group: hash aggregation.
+//
+// Every worker aggregates into its own tables, which are then merged by hash
+// partition, so the merge is parallel too and needs no locks. Groups come out in
+// order of first appearance, whatever the thread count.
+//
+// A table that outgrows the cache without shrinking the data much is closed and
+// a new one started: when most keys are new, finding that out in a big table
+// costs more than leaving it to the merge.
 
 use ../base/cell
 use ../base/flt
@@ -21,8 +21,8 @@ use ./program
 use ./sort
 use ./table
 
-# One worker's entries bucketed by hash partition: bucket q is
-# idx[off[q]] .. idx[off[q + 1]].
+// One worker's entries bucketed by hash partition: bucket q is
+// idx[off[q]] .. idx[off[q + 1]].
 struct Split
   h: i64
   n: i64
@@ -47,10 +47,10 @@ struct GroupJob
   err: i64
 end
 
-# ---- the sink -------------------------------------------------------------
+// ---- the sink -------------------------------------------------------------
 
-# One worker's tables, the last of which is open, and the group and the key hash of
-# each row of a batch.
+// One worker's tables, the last of which is open, and the group and the key hash of
+// each row of a batch.
 struct Groups
   tab: Table
   tabs: Vec<Table>
@@ -58,7 +58,7 @@ struct Groups
   hash: i64
 end
 
-io group_open (w: Worker, st: Stage) effects(read, write, alloc)
+fn group_open (w: Worker, st: Stage) effects(read, write, alloc)
   r = alloc Groups
   r.tabs = vec_new(4)
   r.gid = buf_alloc(BATCH * 8)
@@ -66,14 +66,14 @@ io group_open (w: Worker, st: Stage) effects(read, write, alloc)
   w.sink = r
   table_open(r, st.sink, 2 * BATCH)
 
-io table_open (r: Groups, sp: GroupSpec, cap) effects(read, write, alloc)
+fn table_open (r: Groups, sp: GroupSpec, cap) effects(read, write, alloc)
   r.tab = table_new(sp, cap)
   vec_push(r.tabs, r.tab)
   0
 
-# Get ready for one more batch: grow the table, or give up on it once it holds more
-# than about `big` groups.
-io table_ready (r: Groups, sp: GroupSpec, big) -> Table effects(read, write, alloc, trap)
+// Get ready for one more batch: grow the table, or give up on it once it holds more
+// than about `big` groups.
+fn table_ready (r: Groups, sp: GroupSpec, big) -> Table effects(read, write, alloc, trap)
   t = r.tab
   full = big == 0 && t.rows > 0 || t.n + BATCH > t.cap && t.n >= big / 2 && t.rows < 2 * t.n
   for i in 0..t.ext.len
@@ -87,7 +87,7 @@ io table_ready (r: Groups, sp: GroupSpec, big) -> Table effects(read, write, all
   table_reserve(t, BATCH)
   t
 
-io group_take (w: Worker, st: Stage, n) effects(read, write, alloc, trap)
+fn group_take (w: Worker, st: Stage, n) effects(read, write, alloc, trap)
   r: Groups = w.sink
   sp: GroupSpec = st.sink
   t = table_ready(r, sp, w.pool.cached)
@@ -136,12 +136,12 @@ io group_take (w: Worker, st: Stage, n) effects(read, write, alloc, trap)
   for i in 0..sp.aggs.len; agg_batch(w, t, sp.aggs[i], gid, n, base); end
   0
 
-# Sums are split into v >> 32 and v & 0xFFFFFFFF halves, which cannot overflow
-# for any row count that fits in memory; the exact total is rebuilt at the end.
-# Float sums keep the rounding error of every addition in the second word. That
-# makes them as good as computed in twice the precision, so the order in which
-# threads add things up does not show in the result.
-io agg_batch (w: Worker, t: Table, a: AggSpec, gid, n, base) effects(read, write, alloc)
+// Sums are split into v >> 32 and v & 0xFFFFFFFF halves, which cannot overflow
+// for any row count that fits in memory; the exact total is rebuilt at the end.
+// Float sums keep the rounding error of every addition in the second word. That
+// makes them as good as computed in twice the precision, so the order in which
+// threads add things up does not show in the result.
+fn agg_batch (w: Worker, t: Table, a: AggSpec, gid, n, base) effects(read, write, alloc)
   s0 = if a.st >= 0 then t.st[a.st] else 0 end
   if a.kind == Ag.Count && a.reg < 0
     for i in 0..n
@@ -189,7 +189,7 @@ io agg_batch (w: Worker, t: Table, a: AggSpec, gid, n, base) effects(read, write
         end
       end
     Ag.Min | Ag.Max =>
-      # Floats are held as their order keys; agg_value turns them back.
+      // Floats are held as their order keys; agg_value turns them back.
       key = a.ty == Ty.Float
       for i in 0..n
         x = ptr_read_i64(v, i << 3)
@@ -220,7 +220,7 @@ io agg_batch (w: Worker, t: Table, a: AggSpec, gid, n, base) effects(read, write
         ptr_write_i64(s0, g, ptr_read_i64(v, i << 3))
         ptr_write_i64(at, g, base + i)
       end
-      # Copy only the views that survived the batch.
+      // Copy only the views that survived the batch.
       if str && a.vol
         for i in 0..n
           g = ptr_read_i64(gid, i << 3) << 3
@@ -244,16 +244,16 @@ io agg_batch (w: Worker, t: Table, a: AggSpec, gid, n, base) effects(read, write
   end
   0
 
-io agg_better (kind, str, x, y) -> i64 effects(read)
+fn agg_better (kind, str, x, y) -> i64 effects(read)
   if str
     c = sv_cmp(x, y)
     return if kind == Ag.Min then c < 0 else c > 0 end
   end
   if kind == Ag.Min then x < y else x > y end
 
-# ---- merge ----------------------------------------------------------------
+// ---- merge ----------------------------------------------------------------
 
-io agg_merge (a: AggSpec, d: Table, dg, s: Table, sg, earlier) effects(read, write)
+fn agg_merge (a: AggSpec, d: Table, dg, s: Table, sg, earlier) effects(read, write)
   if a.st < 0; return 0; end
   x = ptr_read_i64(s.st[a.st], sg << 3)
   p = d.st[a.st]
@@ -270,7 +270,7 @@ io agg_merge (a: AggSpec, d: Table, dg, s: Table, sg, earlier) effects(read, wri
         ptr_write_i64(p, dg << 3, r)
         ptr_write_i64(q, dg << 3, fadd(fadd(l, m), fadd(fsub(y, fsub(r, z)), fsub(x, z))))
       else
-        # Renormalize so partial sums keep their headroom.
+        // Renormalize so partial sums keep their headroom.
         l += m
         ptr_write_i64(p, dg << 3, y + x + ushr(l, 32))
         ptr_write_i64(q, dg << 3, l & 0xFFFFFFFF)
@@ -295,11 +295,11 @@ io agg_merge (a: AggSpec, d: Table, dg, s: Table, sg, earlier) effects(read, wri
   end
   0
 
-# `parts` is a power of two. These bits are not the ones that pick a slot.
-io part_of (h, parts) -> i64 effects(pure)
+// `parts` is a power of two. These bits are not the ones that pick a slot.
+fn part_of (h, parts) -> i64 effects(pure)
   ushr(h, 40) & (parts - 1)
 
-io job_split (w: Worker, splits: Vec<Split>) effects(read, write, alloc, io)
+fn job_split (w: Worker, splits: Vec<Split>) effects(read, write, alloc, io)
   while 1
     t = claim(w)
     if t >= splits.len; break; end
@@ -322,14 +322,14 @@ io job_split (w: Worker, splits: Vec<Split>) effects(read, write, alloc, io)
   end
   0
 
-io split_new (h, n, parts) -> Split effects(write, alloc)
+fn split_new (h, n, parts) -> Split effects(write, alloc)
   s = alloc Split
   s.h = h
   s.n = n
   s.parts = parts
   s
 
-io job_group_merge (w: Worker, j: GroupJob) effects(read, write, alloc, io)
+fn job_group_merge (w: Worker, j: GroupJob) effects(read, write, alloc, io)
   sp = j.sp
   while 1
     q = claim(w)
@@ -356,14 +356,14 @@ io job_group_merge (w: Worker, j: GroupJob) effects(read, write, alloc, io)
   end
   0
 
-# ---- n_unique and median --------------------------------------------------
+// ---- n_unique and median --------------------------------------------------
 
-io dense_id (j: GroupJob, t: Table, g) -> i64 effects(read)
+fn dense_id (j: GroupJob, t: Table, g) -> i64 effects(read)
   f = ptr_read_i64(t.fin, g << 3)
   j.base[f >> 40] + (f & 0xFFFFFFFFFF)
 
-# Union the workers' (group, value) sets, one hash partition per task.
-io job_nunique (w: Worker, j: GroupJob) effects(read, write, alloc, io)
+// Union the workers' (group, value) sets, one hash partition per task.
+fn job_nunique (w: Worker, j: GroupJob) effects(read, write, alloc, io)
   a = j.sp.aggs[j.agg]
   str = is_view(a.ty)
   cnt = j.cnts[j.agg]
@@ -385,8 +385,8 @@ io job_nunique (w: Worker, j: GroupJob) effects(read, write, alloc, io)
   end
   0
 
-# k-th smallest of p[0..n] (quickselect); smaller values end up before it.
-io select_kth (p, n, k) -> i64 effects(read, write, trap)
+// k-th smallest of p[0..n] (quickselect); smaller values end up before it.
+fn select_kth (p, n, k) -> i64 effects(read, write, trap)
   lo = 0
   hi = n - 1
   while lo < hi
@@ -420,7 +420,7 @@ struct MedianJob
   out: i64
 end
 
-io job_median (w: Worker, j: MedianJob) effects(read, write, io, trap)
+fn job_median (w: Worker, j: MedianJob) effects(read, write, io, trap)
   while 1
     lo = claim(w) * 64
     if lo >= j.n; break; end
@@ -448,8 +448,8 @@ io job_median (w: Worker, j: MedianJob) effects(read, write, io, trap)
   end
   0
 
-# Bucket all values by group, then select the middle of each bucket.
-io group_median (p: Pool, j: GroupJob, a: AggSpec) -> i64 effects(read, write, alloc, io, state, trap)
+// Bucket all values by group, then select the middle of each bucket.
+fn group_median (p: Pool, j: GroupJob, a: AggSpec) -> i64 effects(read, write, alloc, io, state, trap)
   m = alloc MedianJob
   m.n = j.n
   m.flt = a.ty == Ty.Float
@@ -483,9 +483,9 @@ io group_median (p: Pool, j: GroupJob, a: AggSpec) -> i64 effects(read, write, a
   par_run(p, fn_ref(job_median), m, total < p.cutoff)
   m.out
 
-# ---- output ---------------------------------------------------------------
+// ---- output ---------------------------------------------------------------
 
-io agg_value (j: GroupJob, ai, a: AggSpec, t: Table, g, dense) -> i64 effects(read, write, io, trap)
+fn agg_value (j: GroupJob, ai, a: AggSpec, t: Table, g, dense) -> i64 effects(read, write, io, trap)
   if a.st < 0; return ptr_read_i64(j.cnts[ai], dense << 3); end
   x = ptr_read_i64(t.st[a.st], g << 3)
   if a.kind != Ag.Sum && a.kind != Ag.Mean
@@ -493,7 +493,7 @@ io agg_value (j: GroupJob, ai, a: AggSpec, t: Table, g, dense) -> i64 effects(re
   end
   lo = ptr_read_i64(t.st[a.st + 1], g << 3)
   if a.ty == Ty.Float
-    # Once a sum is infinite or NaN its error term means nothing.
+    // Once a sum is infinite or NaN its error term means nothing.
     if (x & F_ABS) < F_INF; x = fadd(x, lo); end
     if a.kind == Ag.Mean
       m = ptr_read_i64(t.st[a.st + 2], g << 3)
@@ -511,7 +511,7 @@ io agg_value (j: GroupJob, ai, a: AggSpec, t: Table, g, dense) -> i64 effects(re
   if r == OVF; atomic_store_i64(j, offsetof(GroupJob, err), ai + 1); end
   r
 
-io job_group_emit (w: Worker, j: GroupJob) effects(read, write, io, trap)
+fn job_group_emit (w: Worker, j: GroupJob) effects(read, write, io, trap)
   sp = j.sp
   while 1
     lo = claim(w) * 4096
@@ -529,14 +529,14 @@ io job_group_emit (w: Worker, j: GroupJob) effects(read, write, io, trap)
   end
   0
 
-io group_finish (c: Ctx, p: Pool, st: Stage) -> Frame effects(read, write, alloc, io, state, trap)
+fn group_finish (c: Ctx, p: Pool, st: Stage) -> Frame effects(read, write, alloc, io, state, trap)
   sp: GroupSpec = st.sink
   j = alloc GroupJob
   j.sp = sp
   j.tabs = vec_new(p.nw)
   total = 0
   for i in 0..p.nw
-    r: Groups = p.workers[i].sink
+    r: Groups = worker_at(p, i).sink
     if r == 0; continue; end
     for m in 0..r.tabs.len
       t = r.tabs[m]
@@ -559,7 +559,7 @@ io group_finish (c: Ctx, p: Pool, st: Stage) -> Frame effects(read, write, alloc
   j.out = vec_new(j.parts)
   for i in 0..j.parts; vec_push(j.out, 0); end
   par_run(p, fn_ref(job_group_merge), j, solo)
-  # A global aggregate has a row even when no input survived.
+  // A global aggregate has a row even when no input survived.
   if sp.nk == 0 && total == 0; table_add(j.out[0], sp, -1, 0, 0); end
   j.base = vec_new(j.parts)
   for i in 0..j.parts
@@ -621,8 +621,8 @@ io group_finish (c: Ctx, p: Pool, st: Stage) -> Frame effects(read, write, alloc
   end
   fr
 
-# Compile the sink: argument expressions, then the state layout.
-io group_add (st: Stage, nd: Node) effects(read, write, alloc, io, trap)
+// Compile the sink: argument expressions, then the state layout.
+fn group_add (st: Stage, nd: Node) effects(read, write, alloc, io, trap)
   sp = alloc GroupSpec
   sp.nk = nd.keys.len
   sp.keys = vec_new(4)

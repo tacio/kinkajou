@@ -49,10 +49,10 @@ def parse(text):
     """The functions of a rules file that carry a `units` or an `always` line."""
     out, units, note, examples = [], {}, None, []
     for line in text.split("\n"):
-        if m := re.match(r"# (units|always):\s*(.+)", line):
+        if m := re.match(r"// (units|always):\s*(.+)", line):
             note = m[1], m[2].strip()
-        elif m := re.match(r"# example:\s*(\w+)\((.*)\)\s*=\s*(\S+)", line):
-            examples.append((m[1], [x.strip() for x in m[2].split(",")], m[3], line[11:].strip()))
+        elif m := re.match(r"// example:\s*(\w+)\((.*)\)\s*=\s*(\S+)", line):
+            examples.append((m[1], [x.strip() for x in m[2].split(",")], m[3], line[12:].strip()))
         elif m := re.match(r"fn (\w+) \((.*?)\)\s*->\s*(\S+)", line):
             if note:
                 ps = [tuple(x.strip() for x in p.split(":")) for p in m[2].split(",")]
@@ -82,7 +82,7 @@ def parse(text):
         test = f"{name}({', '.join(cell(a, u) for a, u in zip(args, f['us'], strict=True))}) == {cell(want, f['ru'])}"
         out.append(dict(name=f"example_{i}", ps=["example"], rs=[(0, 0)], ret=(1, 1), claim=line, us=[(2, 0, None)], ru=(2, 0, None), test=test))
     if not any(f["claim"] is None for f in out):
-        die("no function has a `# units:` line")
+        die("no function has a `// units:` line")
     return out
 
 
@@ -102,18 +102,19 @@ def b(s):
 
 
 def glue(fs, query):
-    o = ["use kinkajou", "use ./rules", "", "io str_lit (z, n) -> bytes effects(read, write, alloc)", "  b = bytes_new(n + 1)", "  bytes_push(b, z, n)", "  b", ""]
+    o = ["use kinkajou", "use ./rules", "", "fn str_lit (z, n) -> bytes effects(read, write, alloc)", "  b = bytes_new(n + 1)", "  bytes_push(b, z, n)", "  b", ""]
     for f in fs:
         n = len(f["ps"])
-        o += [f"io k_{f['name']} (a, b, e, d, n) -> i64 effects(read, write, trap)", "  bad = 0", "  for i in 0..n", "    o = i << 3", "    r = NULL_CELL"]
-        for k, src in zip(range(n), "abe"):
-            o.append(f"    x{k} = ptr_read_i64({src}, o)")
+        o += [f"fn k_{f['name']} (args, d, n) -> i64 effects(read, write, trap)", "  bad = 0"]
+        o += [f"  a{k} = ptr_read_i64(args, {8 * k})" for k in range(n)]
+        o += ["  for i in 0..n", "    o = i << 3", "    r = NULL_CELL"]
+        o += [f"    x{k} = ptr_read_i64(a{k}, o)" for k in range(n)]
         o += ["    if " + " && ".join(f"x{k} != NULL_CELL" for k in range(n)), "      r = REFUSED"]
         o.append("      if " + " && ".join(f"x{k} >= {lo} && x{k} <= {hi}" for k, (lo, hi) in enumerate(f["rs"])))
         o += ["        r = " + (f.get("test") or f"{f['name']}({', '.join(f'x{k}' for k in range(n))})"),
               f"        if r < {f['ret'][0]} || r > {f['ret'][1]}; r = REFUSED; end", "      end",
               "      if r == REFUSED; bad = 1; end", "    end", "    ptr_write_i64(d, o, r)", "  end", "  bad", ""]
-    o += ["const NULL_CELL = 1 << 63", "const REFUSED = (1 << 63) + 1", "", "io main () effects(read, write, alloc, io, state, trap)",
+    o += ["const NULL_CELL = 1 << 63", "const REFUSED = (1 << 63) + 1", "", "fn main () effects(read, write, alloc, io, state, trap)",
           "  check = arg_count == 1 && str_eq(arg_ptr(0), arg_len(0), \"--check\", 7)",
           "  c = kj_new(0)"]
     for f in fs:
@@ -169,7 +170,7 @@ def compile_(rules, query, w):
 
 def code(text):
     """The lines of a program, without comments and blank lines."""
-    lines = (re.sub(r"\s*#.*", "", l).rstrip() for l in text.split("\n"))
+    lines = (re.sub(r"\s*//.*", "", l).rstrip() for l in text.split("\n"))
     return [l for l in lines if l.strip()]
 
 

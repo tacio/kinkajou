@@ -6,27 +6,27 @@ Each was reproduced with the pinned compiler; `scripts/facts.py` has the program
 
 | you write | what happens |
 |---|---|
-| `"{f("x")}"`, `"{map_get_i64(m, "k", 0)}"` | silent: the string ends at the inner quote and prints `{f(` |
-| `f("x")` where `f (b: bytes)` | silent: the characters are read as if they were a `bytes` header |
-| `f(b[..5])` where `f (b: bytes)` | silent: a garbage length, or a crash |
+| `"{f("x")}"`, `"{map_get_i64(m, "k", 0)}"` | error, "unexpected trailing tokens": the string ends at the inner quote. Use a variable |
+| `f("x")` or `f(b[..5])` where `f (b: bytes)` | error, "expected bytes, got str" or "got slice". Pass `fmt "x"`, or a copy |
 | `m = b[..5]` then `m.len` | error, "field access on non-struct variable" |
 | `a == b` for two `bytes` | silent: compares addresses; use `str_eq(a, b)` |
 | `p = bytes_ptr(b)`, then pushing to `b` | silent: `p` may point to the old memory. Handles stay valid |
 
 Builtins such as `bytes_push(b, "x")`, `file_read("x")` and `io_write(1, "x")` do take literals. A NUL inside a literal is
-kept. Every `fmt` makes a new `bytes`, and nothing frees it. `{{` and `}}` print braces.
+kept. Every `fmt` makes a new `bytes`. `{{` and `}}` print braces.
 
 ## Statements
 
 | you write | what happens |
 |---|---|
-| `if a; x = 1; else s.f = 2; end` | error, "undefined identifier". `else x = 2` and `else f(s)` are fine; put a field on its own line |
 | a call spread over several lines | error, "unclosed '('": a statement is one line |
 | `if x & 1 == 0` | silent: means `x & (1 == 0)` |
 | `for i in 0..v.len` while pushing to `v` | the bound is taken once, before the loop |
 | changing `i` inside `for i in ...` | works, and skips |
 | a variable set only in a branch not taken | silent: it is 0. Variables belong to the whole function |
 | `main` without `exit(0)` | the last value is the exit code, so `println` last means a random-looking one |
+| `file_write(p, b)` as a statement | error, "unused return value from fallible"; write `_ = file_write(p, b)` |
+| `a = [1, 2, 3]` in a function | error, "unexpected token in expression": arrays are for `const` |
 
 `if` and `match` at the end of a function give its result, as do their one-line forms. `&&` and `||` stop early and give 0 or 1.
 
@@ -40,33 +40,32 @@ kept. Every `fmt` makes a new `bytes`, and nothing frees it. `{{` and `}}` print
 | `1 << 64` | 1: only the low six bits of the count are used |
 | `>>` | keeps the sign; `ushr(a, n)` does not. `ult ule ugt uge` compare without sign |
 | `fn f (x: 0..10) -> 0..5` | neither range is enforced, and `ultra check` does not notice a result outside |
+| `"{x}"` for an `f64` | silent: prints its bits as a whole number |
+| `i64_from_f64(x)` | cuts off, stops at the largest and smallest `i64`, and gives 0 for NaN |
 
 ## Structs, vectors, types
 
 | | |
 |---|---|
-| `x: Typo = ...` | silent; only `x.field` fails, with "field access on non-struct variable" |
+| a field of a type that is declared further down | error, "unknown type". Two structs cannot name each other: one side stays an untyped `i64` or `vec`, with a function like `worker_at` to read it |
 | `b: B = a`, for an `A`; `f(a)` where `f (b: B)` | error, "type mismatch: expected struct, got struct" |
-| the same through an `i64`: `p: i64 = a`, `b: B = p` | silent: `b.y` reads whatever is in that slot |
-| `f(5)` where `f (b: B)` | silent: a crash when it is used |
+| the same through an `i64`: `p: i64 = a`, `b: B = p` | silent: `b.y` reads whatever is in that place |
+| `s: S = p + 8` | error, "expected struct, got i64", though `s: S = p` is fine. Write `s = ptr_cast(S, p + 8)` |
 | `v[0].field` for a plain `vec` | error; declare `v: Vec<S>`, or `s: S = v[0]` |
-| `v[i]` out of range | reads 0, and writes are dropped. The same goes for `b[i]` and constant arrays |
+| `v[i]` out of range | ends the program with exit code 1 and names the line, reading and writing |
+| `b[i]` out of range, for `bytes` | silent: reads 0 |
 | `ptr_read_*` out of range | reads whatever is there, or crashes |
-| `[i64; 7]` as a field | one slot. Only `@repr(C)` structs lay it out in full, but those embed fields of a struct type |
+| a field `u8`, `i32`, `[i64; 7]` | takes its natural size. Values that do not fit are cut off in silence. Use `offsetof` and `sizeof`, never eight bytes per field |
 | a field of a struct or `vec` type | a handle, 0 until assigned |
-| `f(1)` for `f (a, b)` | error, "wrong number of arguments"; but `fn_call` does not count |
+| `f(1)` for `f (a, b)` | error, "wrong number of arguments"; but `call_ind` does not count |
 
-`alloc` and `buf_alloc` return zeroed memory. `mk().x` works, except after `fn_call(...)`: assign its result to a typed
-variable first.
+`alloc` and `buf_alloc` return zeroed memory. `mk().x` works, except after `call_ind(...)`: assign its result to a typed
+variable first. `call_ind` on a null reference gives 0, and it takes at most four arguments.
 
 ## Names
 
-| you write | what happens |
-|---|---|
-| `io min (a, b)`, also `max add sub mul div rem mod eq ne lt le gt ge and or xor shl shr` | silent: calls go to the built-in, never to yours |
-| `io abs`, `not`, `neg`, `sel`, `call`, `array`, `exit`, `clock_ns` | an error about the arguments of the built-in |
-| `io new`, `io alloc` | error, "unknown struct in alloc/new" |
-| any of these as a variable | fine, except `exit`, `end`, `if`, `match` and `use` |
+A function named like a built-in (`min`, `add`, `new`, ...) is an error: "is shadowed by". As variables such names are fine,
+except `exit`, `end`, `if`, `match` and `use`.
 
 ## Modules
 
@@ -78,14 +77,24 @@ variable first.
 - Import cycles are errors and print the path. Unused imports are fine with the compiler.
 - Undefined functions are errors, even in code that never runs.
 
-## Files, threads, time
+## Memory
+
+- The default allocator gives nothing back: `vec_free` and the like do nothing, and what a container has outgrown is lost.
+- `alloc_set(a)` makes `a` the allocator of this thread, for everything from `alloc` to `fmt`, and returns the one before.
+  A new thread starts without one.
+- A container that was made while an allocator was active grows there for good, also from another thread. So an allocator
+  whose containers are shared needs a lock.
+- **A container made without one grows in whatever is active at that moment**, and dangles when that is dropped. What
+  outlives an allocator has to be made in another one.
+- `thread_join` returns the result of the thread and unmaps its heap: `bytes`, structs and vectors made there are gone.
+
+## Files, time, tools
 
 - `fd_open(path, 1)` neither creates the file nor empties it. `file_write(path, fmt "")` first.
 - `arg_ptr(0)` is the first argument, not the program.
 - `sleep_us` is in the spec and does not compile. There is no futex. kinkajou sleeps in an empty poll, see `idle` in
   `lib/kinkajou/core/pool.ultra`.
-- `thread_join` returns the result of the thread and unmaps its heap: `bytes`, structs and vectors made there are gone.
-- `ultra test` has no `--lib-dir`; it finds `./lib` of a parent directory, or set `ULTRA_LIB_PATH`.
+- `ultra test` finds `./lib` of a parent directory, or set `ULTRA_LIB_PATH`.
 - A binary contains its source (`ultra pull`) without the comments, and builds again from it to the same bytes. Changing the
   text of a comment changes nothing; adding or removing a line does.
 - It also contains the paths given to the compiler. Use relative ones: absolute paths show who built it, and make the result

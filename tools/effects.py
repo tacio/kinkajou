@@ -17,7 +17,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ORDER = ["read", "write", "alloc", "io", "state", "trap"]
 MISSING = re.compile(r"(\S+\.ultra):(\d+): effect contract violated in (\w+): (?:missing|declared).*?(?:requires effects\((.*)\))?$", re.M)
-HEADER = re.compile(r"^((?:io|fn|tx) \w+ \([^()]*\)(?: -> [^\s#]+)?)(?: effects\(([^)]*)\))?(.*)$")
+HEADER = re.compile(r"^((?:fn|tx) \w+ \([^()]*\)(?: -> \S+)?)(?: effects\(([^)]*)\))?(.*)$")
 
 
 def names(text):

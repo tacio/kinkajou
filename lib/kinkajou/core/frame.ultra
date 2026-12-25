@@ -1,4 +1,4 @@
-# core/frame: tables in memory, column by column.
+// core/frame: tables in memory, column by column.
 
 use ../base/cell
 
@@ -7,7 +7,7 @@ struct Col
   ty: i64
   scale: i64
   data: i64
-  # The coordinate system of a Geom column as PROJJSON; 0 when unknown.
+  // The coordinate system of a Geom column as PROJJSON; 0 when unknown.
   crs: bytes
 end
 
@@ -16,28 +16,28 @@ struct Frame
   cols: Vec<Col>
 end
 
-io col_new (name: bytes, ty, scale) -> Col effects(write, alloc)
+fn col_new (name: bytes, ty, scale) -> Col effects(write, alloc)
   k = alloc Col
   k.name = name
   k.ty = ty
   k.scale = scale
   k
 
-io cols_find (cols: Vec<Col>, name: bytes) -> Col effects(read)
+fn cols_find (cols: Vec<Col>, name: bytes) -> Col effects(read)
   for i in 0..cols.len
     if str_eq(cols[i].name, name); return cols[i]; end
   end
   0
 
-# The first column of geometries, or -1.
-io geo_col (fr: Frame) -> i64 effects(read)
+// The first column of geometries, or -1.
+fn geo_col (fr: Frame) -> i64 effects(read)
   for i in 0..fr.cols.len
     if fr.cols[i].ty == Ty.Geom; return i; end
   end
   -1
 
-# Rows lo..lo + n of the columns named in `cols`, sharing their cells.
-io frame_pick (fr: Frame, cols: Vec<Col>, lo, n) -> Frame effects(read, write, alloc)
+// Rows lo..lo + n of the columns named in `cols`, sharing their cells.
+fn frame_pick (fr: Frame, cols: Vec<Col>, lo, n) -> Frame effects(read, write, alloc)
   out = alloc Frame
   out.n = n
   out.cols = vec_new(cols.len + 1)

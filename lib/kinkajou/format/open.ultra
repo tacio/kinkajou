@@ -1,4 +1,4 @@
-# format/open: which reader a file is for.
+// format/open: which reader a file is for.
 
 use ../base/json
 use ../base/mem
@@ -13,25 +13,25 @@ use ./parquet
 
 enum Fk { Csv, Parquet, Arrow, ArrowStream, GeoJson }
 
-# The first bytes tell the formats apart, whatever the file is called.
-io sniff (s: Src) -> i64 effects(read, write, alloc, io)
+// The first bytes tell the formats apart, whatever the file is called.
+fn sniff (s: Src) -> i64 effects(read, write, alloc, io)
   h = buf_alloc(16)
   n = min(s.size, 8)
   src_pread(s, h, n, 0)
   x = ptr_read_i64(h, 0)
   y = x & 0xFFFFFFFF
-  # PAR1, or PARE when it is encrypted.
+  // PAR1, or PARE when it is encrypted.
   if y == 0x31524150 || y == 0x45524150; return Fk.Parquet; end
   if x == 0x31574F525241 && s.size > 8; return Fk.Arrow; end
-  # A stream has no magic number, only the marker before the schema.
+  // A stream has no magic number, only the marker before the schema.
   if y == 0xFFFFFFFF && x >> 32 > 0; return Fk.ArrowStream; end
-  # Nothing else that kinkajou reads starts with a brace.
+  // Nothing else that kinkajou reads starts with a brace.
   if js_peek(js_new(h, n)) == '{'; return Fk.GeoJson; end
   Fk.Csv
 
-# Open the file of a scan and find out its columns: as a source to stream, or as a
-# frame when the format has to be read whole. Returns 0 on error.
-io src_open (c: Ctx, w: Worker, nd: Node) -> i64 effects(read, write, alloc, io, trap)
+// Open the file of a scan and find out its columns: as a source to stream, or as a
+// frame when the format has to be read whole. Returns 0 on error.
+fn src_open (c: Ctx, w: Worker, nd: Node) -> i64 effects(read, write, alloc, io, trap)
   s = src_new(nd.path)
   nd.src = s
   s.fd = -1
@@ -48,7 +48,7 @@ io src_open (c: Ctx, w: Worker, nd: Node) -> i64 effects(read, write, alloc, io,
   kind = sniff(s)
   if kind == Fk.Parquet; return pq_open(c, s); end
   if kind == Fk.Arrow || kind == Fk.ArrowStream; return ar_open(c, s, kind == Fk.Arrow); end
-  # The others do not read by position.
+  // The others do not read by position.
   if piped == 0; io_close(s.fd); end
   if kind == Fk.GeoJson
     if piped == 0
@@ -60,14 +60,14 @@ io src_open (c: Ctx, w: Worker, nd: Node) -> i64 effects(read, write, alloc, io,
       nd.frame = gj_open(c, w, s)
       return nd.frame != 0
     end
-    # Just a brace after all.
+    // Just a brace after all.
     if piped == 0; s.mem = 0; end
   end
   csv_open(c, w, s)
   failed(c) == 0
 
-# Open the sources a plan reads, so their schemas are known before binding.
-io plan_open (c: Ctx, w: Worker, pl: Plan) -> i64 effects(read, write, alloc, io, trap)
+// Open the sources a plan reads, so their schemas are known before binding.
+fn plan_open (c: Ctx, w: Worker, pl: Plan) -> i64 effects(read, write, alloc, io, trap)
   for i in 0..pl.nodes.len
     nd = pl.nodes[i]
     if nd.kind == Pk.Scan && nd.src == 0 && nd.frame == 0

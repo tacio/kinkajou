@@ -1,9 +1,9 @@
-# codec/scratch: what the codecs share: their tables, kept from one block to the
-# next, and the copy that all of them end in.
+// codec/scratch: what the codecs share: their tables, kept from one block to the
+// next, and the copy that all of them end in.
 
 const PAD = 64
 
-# Tables that some of the decoders build as they go; one per worker.
+// Tables that some of the decoders build as they go; one per worker.
 struct Codec
   lit: i64
   dist: i64
@@ -12,7 +12,7 @@ struct Codec
   syms: i64
   dsyms: i64
   dcnt: i64
-  # zstd
+  // zstd
   huf: i64
   hbits: i64
   ll: i64
@@ -27,19 +27,19 @@ struct Codec
   lits: i64
   rep: i64
   out: i64
-  # snappy compressor
+  // snappy compressor
   hash: i64
 end
 
-io codec_new () -> Codec effects(alloc)
+fn codec_new () -> Codec effects(alloc)
   z = alloc Codec
   z
 
-# Copy m bytes from `off` back, where the two may overlap.
-io copy_back (o, off, m) effects(read, write, trap)
+// Copy m bytes from `off` back, where the two may overlap.
+fn copy_back (o, off, m) effects(read, write, trap)
   i = 0
   if off < 8
-    # Repeat the pattern until it is at least eight bytes long.
+    // Repeat the pattern until it is at least eight bytes long.
     k = off * ((7 + off) / off)
     while i < k && i < m
       ptr_write_u8(o, i, ptr_read_u8(o, i - off))

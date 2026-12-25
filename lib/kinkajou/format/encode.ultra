@@ -1,22 +1,24 @@
-# format/encode: encoding columns in parallel, for the binary formats.
-#
-# Rows are cut into groups. Encoding a column of a group is one task; the tasks
-# of a few groups run at a time, and their output is then written in order.
+// format/encode: encoding columns in parallel, for the binary formats.
+//
+// Rows are cut into groups. Encoding a column of a group is one task; the tasks
+// of a few groups run at a time, and their output is then written in order.
 
 use ../base/cell
 use ../core/frame
 use ../core/pool
 
-# One column of one group, encoded.
+// One column of one group, encoded.
 struct WChunk
   b: bytes
+  // rows
+  n: i64
   nulls: i64
-  # what the format wants to remember
+  // what the format wants to remember
   own: i64
 end
 
-# `encode` refers to an `io (w: Worker, ch: WChunk, k: Col, d, n)` that appends n
-# cells of column k at d to ch.b. A group has `size` rows.
+// `encode` refers to a `fn (w: Worker, ch: WChunk, k: Col, d)` that appends ch.n
+// cells of column k at d to ch.b. A group has `size` rows.
 struct WriteJob
   fr: Frame
   encode: i64
@@ -26,17 +28,17 @@ struct WriteJob
   out: Vec<WChunk>
 end
 
-io wchunk_new () -> WChunk effects(write, alloc)
+fn wchunk_new () -> WChunk effects(write, alloc)
   ch = alloc WChunk
   ch.b = bytes_new(65536)
   ch
 
-# Decimals that a timestamp of this scale is written with.
-io stamp_scale (s) -> i64 effects(pure)
+// Decimals that a timestamp of this scale is written with.
+fn stamp_scale (s) -> i64 effects(pure)
   if s <= 3 then 3 elif s <= 6 then 6 else 9 end
 
-# Extend b by n bytes, to be written in place.
-io room (b: bytes, n) effects(read, write, alloc)
+// Extend b by n bytes, to be written in place.
+fn room (b: bytes, n) effects(read, write, alloc)
   z = "................................................................................................................................"
   while n > 0
     k = min(n, 128)
@@ -45,13 +47,13 @@ io room (b: bytes, n) effects(read, write, alloc)
   end
   0
 
-io bytes_cut (b: bytes, n) effects(write)
-  # The length is the second word of the header.
+fn bytes_cut (b: bytes, n) effects(write)
+  // The length is the second word of the header.
   ptr_write_i64(b, 8, n)
   0
 
-# A bit per row, lowest first: 1 where there is a value.
-io put_nulls (b: bytes, d, n) effects(read, write, alloc)
+// A bit per row, lowest first: 1 where there is a value.
+fn put_nulls (b: bytes, d, n) effects(read, write, alloc)
   i = 0
   while i < n
     acc = 0
@@ -61,23 +63,23 @@ io put_nulls (b: bytes, d, n) effects(read, write, alloc)
   end
   0
 
-io job_encode (w: Worker, j: WriteJob) effects(read, write, alloc, io, state, trap)
+fn job_encode (w: Worker, j: WriteJob) effects(read, write, alloc, io, state, trap)
   nc = j.fr.cols.len
   while 1
     i = claim(w)
     if i >= j.n; break; end
     k = j.fr.cols[i % nc]
     lo = (j.first + i / nc) * j.size
-    n = min(j.size, j.fr.n - lo)
     ch = j.out[i]
+    ch.n = min(j.size, j.fr.n - lo)
     bytes_clear(ch.b)
-    fn_call(j.encode, w, ch, k, k.data + (lo << 3), n)
+    call_ind(j.encode, w, ch, k, k.data + (lo << 3))
   end
   0
 
-# Encode the next few groups of a frame, from `first` on, into j.out. Returns how
-# many.
-io write_groups (p: Pool, j: WriteJob, first) effects(read, write, alloc, io, state, trap)
+// Encode the next few groups of a frame, from `first` on, into j.out. Returns how
+// many.
+fn write_groups (p: Pool, j: WriteJob, first) effects(read, write, alloc, io, state, trap)
   nc = j.fr.cols.len
   j.first = first
   groups = (j.fr.n + j.size - 1) / j.size
@@ -87,7 +89,7 @@ io write_groups (p: Pool, j: WriteJob, first) effects(read, write, alloc, io, st
   par_run(p, fn_ref(job_encode), j, j.fr.n * nc < p.cutoff)
   k
 
-io write_job (fr: Frame, encode, size) -> WriteJob effects(write, alloc)
+fn write_job (fr: Frame, encode, size) -> WriteJob effects(write, alloc)
   j = alloc WriteJob
   j.fr = fr
   j.encode = encode

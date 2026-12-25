@@ -1,4 +1,4 @@
-# base/json: a cursor over JSON text, for file metadata and GeoJSON.
+// base/json: a cursor over JSON text, for file metadata and GeoJSON.
 
 use ./mem
 use ./view
@@ -9,38 +9,38 @@ struct Js
   bad: i64
 end
 
-io js_new (p, n) -> Js effects(write, alloc)
+fn js_new (p, n) -> Js effects(write, alloc)
   j = alloc Js
   j.p = p
   j.e = p + n
   j
 
-io js_fail (j: Js) -> i64 effects(read, write)
+fn js_fail (j: Js) -> i64 effects(read, write)
   j.bad = 1
   j.p = j.e
   0
 
-# The next character that is not white space, without taking it; 0 at the end.
-io js_peek (j: Js) -> i64 effects(read, write)
+// The next character that is not white space, without taking it; 0 at the end.
+fn js_peek (j: Js) -> i64 effects(read, write)
   p = j.p
   e = j.e
   while p < e && ptr_read_u8(p, 0) <= ' '; p += 1; end
   j.p = p
   if p < e then ptr_read_u8(p, 0) else 0 end
 
-# Take character c if it comes next.
-io js_eat (j: Js, c) -> i64 effects(read, write)
+// Take character c if it comes next.
+fn js_eat (j: Js, c) -> i64 effects(read, write)
   if js_peek(j) != c; return 0; end
   j.p = j.p + 1
   1
 
-io js_need (j: Js, c) effects(read, write)
+fn js_need (j: Js, c) effects(read, write)
   if js_eat(j, c) == 0; js_fail(j); end
   0
 
-# Move past a string; its raw contents are then at the returned address and end
-# just before j.p - 1.
-io js_skip_str (j: Js) -> i64 effects(read, write)
+// Move past a string; its raw contents are then at the returned address and end
+// just before j.p - 1.
+fn js_skip_str (j: Js) -> i64 effects(read, write)
   js_need(j, '"')
   p = j.p
   from = p
@@ -48,15 +48,15 @@ io js_skip_str (j: Js) -> i64 effects(read, write)
     p += if ptr_read_u8(p, 0) == '\\' then 2 else 1 end
   end
   if p >= j.e
-    # What callers then take for the contents is empty.
+    // What callers then take for the contents is empty.
     js_fail(j)
     return j.e - 1
   end
   j.p = p + 1
   from
 
-# Move past any value.
-io js_skip (j: Js) effects(read, write)
+// Move past any value.
+fn js_skip (j: Js) effects(read, write)
   c = js_peek(j)
   if c == '"'; return js_skip_str(j); end
   if c != '{' && c != '['
@@ -86,12 +86,12 @@ io js_skip (j: Js) effects(read, write)
   end
   js_fail(j)
 
-io hex_digit (c) -> i64 effects(pure)
+fn hex_digit (c) -> i64 effects(pure)
   if ule(c - '0', 9); return c - '0'; end
   c = (c | 32) - 'a'
   if ule(c, 5) then c + 10 else -1 end
 
-io hex4 (p) -> i64 effects(read)
+fn hex4 (p) -> i64 effects(read)
   v = 0
   for i in 0..4
     d = hex_digit(ptr_read_u8(p, i))
@@ -100,7 +100,7 @@ io hex4 (p) -> i64 effects(read)
   end
   v
 
-io put_utf8 (b: bytes, c) effects(read, write, alloc)
+fn put_utf8 (b: bytes, c) effects(read, write, alloc)
   if c < 0x80; bytes_push_u8(b, c)
   elif c < 0x800
     bytes_push_u8(b, 0xC0 | (c >> 6))
@@ -117,8 +117,8 @@ io put_utf8 (b: bytes, c) effects(read, write, alloc)
   end
   0
 
-# Append the contents of a string literal, p[0..n] without its quotes.
-io js_unescape (b: bytes, p, n) effects(read, write, alloc)
+// Append the contents of a string literal, p[0..n] without its quotes.
+fn js_unescape (b: bytes, p, n) effects(read, write, alloc)
   i = 0
   while i < n
     k = mem_find_u8(p + i, n - i, '\\')
@@ -144,19 +144,19 @@ io js_unescape (b: bytes, p, n) effects(read, write, alloc)
           i += 6
         end
       end
-      # Half a surrogate pair is not a character.
+      // Half a surrogate pair is not a character.
       if v < 0 || v >= 0xD800 && v < 0xE000; v = 0xFFFD; end
       put_utf8(b, v)
     end
   end
   0
 
-# The raw text of member `key`, a literal, of the object in p[0..n] as a view; 0
-# when there is none.
-io json_get (p, n, key) -> i64 effects(read, write, alloc)
+// The raw text of member `key`, a literal, of the object in p[0..n] as a view; 0
+// when there is none.
+fn json_get (p, n, key) -> i64 effects(read, write, alloc)
   json_find(p, n, key, str_len(key))
 
-io json_find (p, n, key, len) -> i64 effects(read, write, alloc)
+fn json_find (p, n, key, len) -> i64 effects(read, write, alloc)
   j = js_new(p, n)
   if js_eat(j, '{') == 0; return 0; end
   while j.bad == 0 && js_peek(j) == '"'
@@ -171,8 +171,8 @@ io json_find (p, n, key, len) -> i64 effects(read, write, alloc)
   end
   0
 
-# Append a value as plain text: a string without its quotes, others as they are.
-io json_text (b: bytes, v) effects(read, write, alloc)
+// Append a value as plain text: a string without its quotes, others as they are.
+fn json_text (b: bytes, v) effects(read, write, alloc)
   p = sv_ptr(v)
   n = sv_len(v)
   if n >= 2 && ptr_read_u8(p, 0) == '"'; js_unescape(b, p + 1, n - 2); else bytes_push(b, p, n); end

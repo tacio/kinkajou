@@ -11,7 +11,7 @@ The rules:
     layer and the ones before it in LAYERS.
   * A module imports exactly the modules whose names it mentions. Ultra itself is
     laxer: behind an umbrella such as lib.ultra a missing import goes unnoticed,
-    and an unknown type is not even an error.
+    and breaks when that one changes its own.
   * There are no cycles, no name is defined twice, and none is left unused.
   * Every module compiles on its own.
 """
@@ -26,7 +26,7 @@ LIB = ROOT / "lib" / "kinkajou"
 LAYERS = ["base", "codec", "geo", "core", "query", "engine", "format"]
 UMBRELLA = "lib"
 
-DEF = re.compile(r"^(io|fn|const|struct|enum)[ \t]+([A-Za-z_]\w*)[ \t]*(\([ \t]*\))?", re.M)
+DEF = re.compile(r"^(fn|const|struct|enum)[ \t]+([A-Za-z_]\w*)[ \t]*(\([ \t]*\))?", re.M)
 USE = re.compile(r"^use [./\w]+\n", re.M)
 
 
@@ -35,7 +35,7 @@ def strip(text):
     out, i, n = [], 0, len(text)
     while i < n:
         c = text[i]
-        if c == "#":
+        if text.startswith("//", i):
             while i < n and text[i] != "\n":
                 i += 1
         elif c == "'":
@@ -82,14 +82,13 @@ def mentions(mod, defs):
             continue
         where, kind, bare = defs[name]
         after = mod.code[m.end() :]
-        if kind in ("io", "fn"):
+        if kind == "fn":
             # A function and a variable may share a name. It is the function when it
             # is called, or referred to; without parameters it needs no brackets.
             called = after.startswith("(")
             referred = re.search(r"\b(fn_ref|thread_spawn)\($", mod.code[: m.start()])
             plain = bare and not re.match(r"\s*(:|=[^=]|\+=|-=)", after)
-            applied = kind == "fn" and re.match(r" +[\w(]", after)
-            if not (called or referred or plain or applied):
+            if not (called or referred or plain):
                 continue
         found[where].add(name)
     return found
@@ -109,7 +108,7 @@ def fix(mods, found):
         lines = "".join(f"use {link(mod, m)}\n" for m in names)
         text = USE.sub("", mod.text).replace("@USES@\n", "")
         # They go below the comment that opens the file.
-        head = re.match(r"(?:#.*\n)+", text).group()
+        head = re.match(r"(?://.*\n)+", text).group()
         body = text[len(head) :].lstrip("\n")
         new = head + "\n" + (lines + "\n" if lines else "") + body
         if new != mod.text:

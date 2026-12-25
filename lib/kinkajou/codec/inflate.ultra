@@ -1,4 +1,4 @@
-# codec/inflate: DEFLATE and gzip.
+// codec/inflate: DEFLATE and gzip.
 
 use ./scratch
 
@@ -9,8 +9,8 @@ const DIST_XTRA = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9
 const CL_ORDER = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
 const HBITS = 10
 
-# The tables are only needed for some codecs, so make them on first use.
-io inflate_tables (z: Codec) effects(read, write, alloc)
+// The tables are only needed for some codecs, so make them on first use.
+fn inflate_tables (z: Codec) effects(read, write, alloc)
   if z.lit != 0; return 0; end
   z.lit = buf_alloc(1024 * 8)
   z.dist = buf_alloc(1024 * 8)
@@ -21,10 +21,10 @@ io inflate_tables (z: Codec) effects(read, write, alloc)
   z.dsyms = buf_alloc(320 * 8)
   0
 
-# Build decoding tables from n code lengths: codes of up to HBITS bits directly
-# in tab as symbol << 4 | length, longer ones by counting through cnt and syms.
-# Returns 0 when the lengths do not make sense.
-io huff_build (lens, n, tab, cnt, syms) -> i64 effects(read, write)
+// Build decoding tables from n code lengths: codes of up to HBITS bits directly
+// in tab as symbol << 4 | length, longer ones by counting through cnt and syms.
+// Returns 0 when the lengths do not make sense.
+fn huff_build (lens, n, tab, cnt, syms) -> i64 effects(read, write)
   mem_set(cnt, 0, 128)
   for i in 0..n
     l = ptr_read_i64(lens, i << 3) << 3
@@ -48,7 +48,7 @@ io huff_build (lens, n, tab, cnt, syms) -> i64 effects(read, write)
       ptr_write_i64(syms, at << 3, i)
       at += 1
       if l <= HBITS
-        # Codes arrive lowest bit first, so index by the reversed code.
+        // Codes arrive lowest bit first, so index by the reversed code.
         r = 0
         for b in 0..l; r |= ((code >> b) & 1) << (l - 1 - b); end
         while r < 1 << HBITS
@@ -62,8 +62,8 @@ io huff_build (lens, n, tab, cnt, syms) -> i64 effects(read, write)
   end
   1
 
-# A code longer than HBITS: symbol << 4 | length, or 0 if there is no such code.
-io huff_long (v, cnt, syms) -> i64 effects(read)
+// A code longer than HBITS: symbol << 4 | length, or 0 if there is no such code.
+fn huff_long (v, cnt, syms) -> i64 effects(read)
   code = 0
   first = 0
   index = 0
@@ -78,16 +78,16 @@ io huff_long (v, cnt, syms) -> i64 effects(read)
   end
   0
 
-# Raw DEFLATE from p up to e; returns the size of the output or -1.
-io inflate (z: Codec, p, e, d, cap) -> i64 effects(read, write, alloc, trap)
+// Raw DEFLATE from p up to e; returns the size of the output or -1.
+fn inflate (z: Codec, p, e, d, cap) -> i64 effects(read, write, alloc, trap)
   inflate_tables(z)
   o = d
   oe = d + cap
   lens = z.lens
   lit = z.lit
   dist = z.dist
-  # `v` holds the next `nb` bits. Refilling reads eight bytes and keeps the
-  # whole ones, which may run into the slack; `p` past `e` then gives it away.
+  // `v` holds the next `nb` bits. Refilling reads eight bytes and keeps the
+  // whole ones, which may run into the slack; `p` past `e` then gives it away.
   v = 0
   nb = 0
   last = 0
@@ -101,7 +101,7 @@ io inflate (z: Codec, p, e, d, cap) -> i64 effects(read, write, alloc, trap)
     nb -= 3
     if ty == 3 || p - (nb >> 3) > e; return -1; end
     if ty == 0
-      # Stored: drop the rest of the byte, then hand unused bytes back.
+      // Stored: drop the rest of the byte, then hand unused bytes back.
       nb -= nb & 7
       p -= nb >> 3
       v = 0
@@ -186,7 +186,7 @@ io inflate (z: Codec, p, e, d, cap) -> i64 effects(read, write, alloc, trap)
       nb |= 56
       c = ptr_read_i64(lit, (v & 1023) << 3)
       if c == 0; c = huff_long(v, z.cnt, z.syms); end
-      # Two more literals fit in the bits at hand.
+      // Two more literals fit in the bits at hand.
       if c != 0 && c < 4096 && o + 3 <= oe
         ptr_write_u8(o, 0, c >> 4)
         o += 1
@@ -249,8 +249,8 @@ io inflate (z: Codec, p, e, d, cap) -> i64 effects(read, write, alloc, trap)
   z.out = p
   o - d
 
-# One or more gzip members, a zlib stream, or bare DEFLATE.
-io gzip_dec (z: Codec, p, n, d, cap) -> i64 effects(read, write, alloc, trap)
+// One or more gzip members, a zlib stream, or bare DEFLATE.
+fn gzip_dec (z: Codec, p, n, d, cap) -> i64 effects(read, write, alloc, trap)
   e = p + n
   total = 0
   while p < e
@@ -259,7 +259,7 @@ io gzip_dec (z: Codec, p, n, d, cap) -> i64 effects(read, write, alloc, trap)
       p += 10
       if f & 4; p += 2 + (ptr_read_i32(p, 0) & 0xFFFF); end
       for i in 0..2
-        # A file name, then a comment.
+        // A file name, then a comment.
         if (f >> (3 + i)) & 1
           while p < e && ptr_read_u8(p, 0) != 0; p += 1; end
           p += 1

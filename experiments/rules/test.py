@@ -94,9 +94,9 @@ def genuine(job, d):
 def altered(d):
     """Every number one up, one down, doubled, halved and zero, and some operators swapped."""
     lines, muts = TEXT.split("\n"), []
-    end = next(i for i, l in enumerate(lines) if l.startswith("# always"))
+    end = next(i for i, l in enumerate(lines) if l.startswith("// always"))
     for n, l in enumerate(lines[:end]):
-        if l.startswith(("#", "fn")) or not l.strip():
+        if l.startswith(("//", "fn")) or not l.strip():
             continue
         for m in re.finditer(r"(?<![\w.])\d+(?!\w)", l):
             v = int(m[0])

@@ -1,7 +1,7 @@
-# format/convert: from the values in a file to cells.
-#
-# Readers first lay down what the file has: numbers as they are, everything else
-# as views of its bytes. A Field then says how to turn those into cells.
+// format/convert: from the values in a file to cells.
+//
+// Readers first lay down what the file has: numbers as they are, everything else
+// as views of its bytes. A Field then says how to turn those into cells.
 
 use ../base/cell
 use ../base/flt
@@ -16,23 +16,23 @@ enum Cv { Bool, Int, U32, U64, Dec, DecBe, DecLe, F16, F32, F64, Text, Date, Dat
 
 struct Field
   cv: i64
-  # decimals in the file; a cell keeps at most nine of them
+  // decimals in the file; a cell keeps at most nine of them
   scale: i64
-  # Parquet: column chunk number, physical type, its width, definition level
+  // Parquet: column chunk number, physical type, its width, definition level
   leaf: i64
   phys: i64
   width: i64
   maxdef: i64
   utc: i64
-  # Arrow: the field's node, see arrow
+  // Arrow: the field's node, see arrow
   node: i64
 end
 
-# What can be wrong with the contents of a file.
+// What can be wrong with the contents of a file.
 enum Fault { None, Corrupt, Range, Wkb, Codec, Encoding, Read }
 
-# Type code of the cells of a field.
-io field_ty (f: Field) -> i64 effects(read)
+// Type code of the cells of a field.
+fn field_ty (f: Field) -> i64 effects(read)
   s = min(f.scale, MAX_SCALE)
   match f.cv
     Cv.Bool => return Ty.Bool
@@ -48,8 +48,8 @@ io field_ty (f: Field) -> i64 effects(read)
   end
   0
 
-# Unsigned 64-bit number in decimal.
-io put_unsigned (b: bytes, v) effects(read, write, alloc, trap)
+// Unsigned 64-bit number in decimal.
+fn put_unsigned (b: bytes, v) effects(read, write, alloc, trap)
   if v < 0
     q = ushr(v, 1) / 5
     bytes_push_i64(b, q)
@@ -59,9 +59,9 @@ io put_unsigned (b: bytes, v) effects(read, write, alloc, trap)
   end
   0
 
-# A 128-bit integer divided by 10^k, rounding half away from zero, as a cell;
-# OVF when it does not fit.
-io dec128 (hi, lo, k) -> i64 effects(trap)
+// A 128-bit integer divided by 10^k, rounding half away from zero, as a cell;
+// OVF when it does not fit.
+fn dec128 (hi, lo, k) -> i64 effects(trap)
   neg = hi < 0
   if neg
     lo = -lo
@@ -69,7 +69,7 @@ io dec128 (hi, lo, k) -> i64 effects(trap)
   end
   up = 0
   while k > 0
-    # The last digit to go decides the rounding.
+    // The last digit to go decides the rounding.
     j = if k == 1 then 1 else min(9, k - 1) end
     p = POW10[j]
     a = ushr(hi, 32)
@@ -89,17 +89,17 @@ io dec128 (hi, lo, k) -> i64 effects(trap)
   lo += up
   if neg then -lo else lo end
 
-io f16to64 (v) -> i64 effects(pure)
+fn f16to64 (v) -> i64 effects(pure)
   s = (v & 0x8000) << 48
   x = (v >> 10) & 31
   m = v & 1023
   if x == 31; return if m then F_NAN else s | F_INF end; end
-  # Subnormals are multiples of 2^-24.
+  // Subnormals are multiples of 2^-24.
   if x == 0; return s | (if m then fdiv(i2f(m), 0x4170000000000000) else 0 end); end
   s | ((x + 1008) << 52) | (m << 42)
 
-# What a worker needs to read column chunks. Text of the current wave goes to
-# `wave`; `page` holds one unpacked page, `lev` null flags, `pre` prefix lengths.
+// What a worker needs to read column chunks. Text of the current wave goes to
+// `wave`; `page` holds one unpacked page, `lev` null flags, `pre` prefix lengths.
 struct Reader
   w: Worker
   wave: Arena
@@ -110,17 +110,17 @@ struct Reader
   lev_cap: i64
   pre: i64
   pre_cap: i64
-  # bytes in the buffer that was just read
+  // bytes in the buffer that was just read
   got: i64
-  # What went wrong, a Fault, and in which column, or -1 while that is unknown.
+  // What went wrong, a Fault, and in which column, or -1 while that is unknown.
   fault: i64
   fault_f: i64
-  # Did a number not fit its cell, or lose decimals?
+  // Did a number not fit its cell, or lose decimals?
   wide: i64
   lossy: i64
 end
 
-io reader_of (w: Worker) -> Reader effects(read, write, alloc)
+fn reader_of (w: Worker) -> Reader effects(read, write, alloc)
   if w.reader == 0
     r = alloc Reader
     r.w = w
@@ -131,9 +131,9 @@ io reader_of (w: Worker) -> Reader effects(read, write, alloc)
   end
   w.reader
 
-# Turn n raw values at d into cells of type ty, in place; text and geometry that
-# have to be written out go to `a`. Values too big for a number set r.wide.
-io convert (r: Reader, f: Field, d, n, ty, a: Arena) effects(read, write, alloc, trap)
+// Turn n raw values at d into cells of type ty, in place; text and geometry that
+// have to be written out go to `a`. Values too big for a number set r.wide.
+fn convert (r: Reader, f: Field, d, n, ty, a: Arena) effects(read, write, alloc, trap)
   t = r.w.text
   match f.cv
     Cv.Text | Cv.Bool => return 0
@@ -141,7 +141,7 @@ io convert (r: Reader, f: Field, d, n, ty, a: Arena) effects(read, write, alloc,
       for i in 0..n; ptr_write_i64(d, i << 3, ptr_read_i64(d, i << 3) & 0xFFFFFFFF); end
     Cv.Int | Cv.U64 | Cv.Stamp =>
       if ty == Ty.Str
-        # Some values are too long for a number, so all of them became text.
+        // Some values are too long for a number, so all of them became text.
         for i in 0..n
           x = ptr_read_i64(d, i << 3)
           bytes_clear(t)
@@ -205,7 +205,7 @@ io convert (r: Reader, f: Field, d, n, ty, a: Arena) effects(read, write, alloc,
     Cv.F32 =>
       for i in 0..n
         x = f32to64(ptr_read_i64(d, i << 3) & 0xFFFFFFFF)
-        # f_norm, spelled out for speed.
+        // f_norm, spelled out for speed.
         if (x & F_ABS) == 0; x = 0; elif (x & F_ABS) > F_INF; x = F_NAN; end
         ptr_write_i64(d, i << 3, x)
       end
@@ -228,7 +228,7 @@ io convert (r: Reader, f: Field, d, n, ty, a: Arena) effects(read, write, alloc,
     Cv.Int96 =>
       for i in 0..n
         p = sv_ptr(ptr_read_i64(d, i << 3))
-        # Nanoseconds of the day, then the Julian day.
+        // Nanoseconds of the day, then the Julian day.
         x = ptr_read_i64(p, 0)
         ptr_write_i64(d, i << 3, (ptr_read_i32(p, 8) - 2440588) * 86400000000 + floor_div(x, 1000))
       end
@@ -264,8 +264,8 @@ io convert (r: Reader, f: Field, d, n, ty, a: Arena) effects(read, write, alloc,
   end
   0
 
-# Move m values at d apart to where `lev` is 1, with nulls in between.
-io spread (d, lev, m, n) effects(read, write)
+// Move m values at d apart to where `lev` is 1, with nulls in between.
+fn spread (d, lev, m, n) effects(read, write)
   i = n - 1
   while i >= 0
     if ptr_read_i64(lev, i << 3)

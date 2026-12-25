@@ -5,7 +5,7 @@
 A small columnar dataframe engine written entirely in [UltraLang](https://github.com/leostera/ultralang):
 a pocket-sized Polars. It is a lazy, multithreaded, streaming query engine for CSV, Parquet, Arrow and
 GeoJSON files that knows about geometry, usable as a command and as a library. No dependencies: codecs,
-file formats and geometry are all in here, in a static binary of about 750 KB that starts in under a millisecond.
+file formats and geometry are all in here, in a static binary of about 470 KB that starts in under a millisecond.
 
 The command is `kj`. This is version 0.2: well tested, but not ready for production. The [roadmap](ROADMAP.md) says where
 it is going, and [docs/stability.md](docs/stability.md) what is missing.
@@ -35,8 +35,8 @@ Cacilhas  null
 
 ## Build
 
-Linux x86-64. kinkajou needs a few machine instructions that Ultra does not offer, such as floating-point
-arithmetic, so it comes with a [small compiler patch](toolchain/README.md). `make` first bootstraps a
+Linux x86-64. kinkajou needs a few things that Ultra does not offer, such as reading a file at a
+position, so it comes with two [small compiler patches](toolchain/README.md). `make` first bootstraps a
 pinned and patched compiler into `.toolchain/` (it needs `curl` and `git`, checks the seed's SHA-256
 and that the bootstrap reaches a fixed point).
 
@@ -165,8 +165,8 @@ Cacilhas  Rossio    2977
 ```
 use kinkajou
 
-io main () effects(read, write, alloc, io, state, trap)
-  kj = kj_new(0)                       # 0 = one thread per CPU
+fn main () effects(read, write, alloc, io, state, trap)
+  kj = kj_new(0)                       // 0 = one thread per CPU
   df = kj_query(kj, fmt "trips.csv | group city agg n = count()")
   if df == 0; println "{kj.err:s}"; exit(1); end
   for row in 0..df.n

@@ -1,4 +1,4 @@
-# Sales commission, from January. Money in cents, rates in tenths of a percent.
+// Sales commission, from January. Money in cents, rates in tenths of a percent.
 
 const GOLD = 2
 
@@ -8,27 +8,27 @@ fn rate (tier: 0..2, sale: 0..1000000) -> 0..150 effects(pure)
   return sel (tier == GOLD) 150 100
 end
 
-# example: commission(basic, 499.99) = 24.99950
-# example: commission(silver, 500.00) = 40
-# example: commission(gold, 799.99) = 63.99920
-# example: commission(silver, 800.00) = 80
-# example: commission(gold, 800.00) = 120
-# units: basic|silver|gold, dec(2) -> dec(5)
+// example: commission(basic, 499.99) = 24.99950
+// example: commission(silver, 500.00) = 40
+// example: commission(gold, 799.99) = 63.99920
+// example: commission(silver, 800.00) = 80
+// example: commission(gold, 800.00) = 120
+// units: basic|silver|gold, dec(2) -> dec(5)
 fn commission (tier: 0..2, sale: 0..1000000) -> 0..150000000 effects(pure)
   return sale * rate(tier, sale)
 end
 
-# always: nobody gets more than 15% of a sale
+// always: nobody gets more than 15% of a sale
 fn at_most_15 (tier: 0..2, sale: 0..1000000) -> b1 effects(pure)
   return commission(tier, sale) * 100 <= sale * 1000 * 15
 end
 
-# always: a higher tier never earns less
+// always: a higher tier never earns less
 fn tiers_in_order (tier: 0..1, sale: 0..1000000) -> b1 effects(pure)
   return commission(tier, sale) <= commission(tier + 1, sale)
 end
 
-# always: a larger sale never earns less
+// always: a larger sale never earns less
 fn larger_is_better (tier: 0..2, sale: 0..999999) -> b1 effects(pure)
   return commission(tier, sale) <= commission(tier, sale + 1)
 end

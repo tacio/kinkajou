@@ -1,34 +1,34 @@
 === quotes_in_a_hole
-not x 3 y
-io len_of (b: bytes) -> i64
+error unexpected trailing tokens
+fn len_of (b: bytes) -> i64
   b.len
-io main ()
+fn main ()
   println "x {len_of(fmt "abc")} y"
   exit(0)
 
 === literal_for_bytes
-not 3
-io len_of (b: bytes) -> i64
+error expected bytes, got str
+fn len_of (b: bytes) -> i64
   b.len
-io main ()
+fn main ()
   n = len_of("abc")
   println "{n}"
   exit(0)
 
 === fmt_for_bytes
 out 3
-io len_of (b: bytes) -> i64
+fn len_of (b: bytes) -> i64
   b.len
-io main ()
+fn main ()
   n = len_of(fmt "abc")
   println "{n}"
   exit(0)
 
 === slice_for_bytes
-not 5
-io len_of (b: bytes) -> i64
+error expected bytes, got slice
+fn len_of (b: bytes) -> i64
   b.len
-io main ()
+fn main ()
   b = fmt "hello world"
   n = len_of(b[..5])
   println "{n}"
@@ -36,7 +36,7 @@ io main ()
 
 === slice_has_no_len
 error field access on non-struct variable
-io main ()
+fn main ()
   b = fmt "hello world"
   c = b[..5]
   println "{c.len}"
@@ -44,7 +44,7 @@ io main ()
 
 === bytes_compare_by_address
 out 0 1
-io main ()
+fn main ()
   a = fmt "x{1}"
   b = fmt "x{1}"
   println "{a == b} {str_eq(a, b)}"
@@ -52,7 +52,7 @@ io main ()
 
 === bytes_move_when_they_grow
 out 100000 0
-io main ()
+fn main ()
   b = bytes_new(4)
   c: bytes = b
   p = bytes_ptr(b)
@@ -62,7 +62,7 @@ io main ()
 
 === nul_in_a_literal
 out 3
-io main ()
+fn main ()
   b = bytes_new(8)
   bytes_push(b, "a\0b")
   println "{b.len}"
@@ -70,48 +70,49 @@ io main ()
 
 === braces
 out {x} 6 1
-io main ()
+fn main ()
   x = 5
   println "{{x}} {x + 1} {if x > 3 then 1 else 0 end}"
   exit(0)
 
 === else_field_on_one_line
-error undefined identifier
+out 2
 struct S
   a: i64
   b: bytes
 end
-io main ()
+fn main ()
   s = alloc S
   if arg_count; s.a = 1; else s.a = 2; end
+  println "{s.a}"
   exit(0)
 
 === else_variable_on_one_line
 out 2
-io main ()
+fn main ()
   if arg_count; a = 1; else a = 2; end
   println "{a}"
   exit(0)
 
 === call_over_two_lines
 error unclosed '('
-io f (a, b) -> i64
+fn f (a, b) -> i64
   a + b
-io main ()
+fn main ()
   x = f(1,
     2)
   exit(0)
 
 === precedence
 out 0 1 8 1
-io main ()
+fn main ()
   x = 6
   println "{x & 1 == 0} {(x & 1) == 0} {1 << 2 + 1} {1 | 2 == 2}"
   exit(0)
 
 === loop_bound_is_taken_once
 out 1
-io main ()
+fn main ()
   v = vec_new(4)
   vec_push(v, 1)
   k = 0
@@ -124,7 +125,7 @@ io main ()
 
 === loop_variable_can_change
 out 2
-io main ()
+fn main ()
   k = 0
   for i in 0..10
     i += 4
@@ -135,7 +136,7 @@ io main ()
 
 === variables_belong_to_the_function
 out 0 2 3
-io main ()
+fn main ()
   if arg_count > 5; zz = 7; end
   for i in 0..3; last = i; end
   println "{zz} {last} {i}"
@@ -143,35 +144,35 @@ io main ()
 
 === main_gives_the_exit_code
 exit 7
-io main ()
+fn main ()
   7
 
 === last_if_and_match_give_the_result
 out 10 20 10 20
-io f (x) -> i64
+fn f (x) -> i64
   if x; 10; else 20; end
-io h (x) -> i64
+fn h (x) -> i64
   match x
     1 => 10
     _ => 20
   end
-io main ()
+fn main ()
   println "{f(1)} {f(0)} {h(1)} {h(0)}"
   exit(0)
 
 === and_or_stop_early
 out side 0\nside 1\nyes
-io side (x) -> i64
+fn side (x) -> i64
   println "side {x}"
   x
-io main ()
+fn main ()
   if side(0) && side(1); println "no"; end
   if side(1) || side(0); println "yes"; end
   exit(0)
 
 === division
 out -3 -1 -1 -4 15
-io main ()
+fn main ()
   a = -7
   b = 2
   println "{a / b} {a % b} {mod(a, b)} {a >> 1} {ushr(a, 60)}"
@@ -179,38 +180,31 @@ io main ()
 
 === division_by_zero
 out 0 0
-io main ()
+fn main ()
   z = arg_count
   println "{5 / z} {5 % z}"
   exit(0)
 
 === overflow_and_shifts
 out 1 1 2 -1
-io main ()
+fn main ()
   n = 64
   println "{0x7FFFFFFFFFFFFFFF + 1 < 0} {1 << n} {1 << 65} {-1 >> 70}"
   exit(0)
 
 === fn_ranges_are_not_enforced
 out 50
-fn f (x: 0..10) -> i64
+fn f (x: 0..10) -> i64 effects(pure)
   max x 3
-io main ()
+fn main ()
   println "{f(50)}"
   exit(0)
 
 === unknown_type
-out 3
-io main ()
+error unknown type 'Nope'
+fn main ()
   x: Nope = 3
   println "{x}"
-  exit(0)
-
-=== unknown_type_with_field
-error field access on non-struct variable
-io main ()
-  x: Nope = 3
-  println "{x.a}"
   exit(0)
 
 === wrong_struct
@@ -221,7 +215,7 @@ end
 struct B
   y: i64
 end
-io main ()
+fn main ()
   a = alloc A
   b: B = a
   exit(0)
@@ -234,7 +228,7 @@ end
 struct B
   y: i64
 end
-io main ()
+fn main ()
   a = alloc A
   a.x = 5
   p: i64 = a
@@ -244,9 +238,9 @@ io main ()
 
 === wrong_argument
 error argument type mismatch
-io f (v: vec) -> i64
+fn f (v: vec) -> i64
   v.len
-io main ()
+fn main ()
   b = fmt "abc"
   f(b)
   exit(0)
@@ -257,7 +251,7 @@ struct S
   a: i64
   b: bytes
 end
-io main ()
+fn main ()
   v = vec_new(2)
   vec_push(v, alloc S)
   println "{v[0].a}"
@@ -269,7 +263,7 @@ struct S
   a: i64
   b: bytes
 end
-io main ()
+fn main ()
   v: Vec<S> = vec_new(2)
   s = alloc S
   s.a = 4
@@ -277,38 +271,76 @@ io main ()
   println "{v[0].a}"
   exit(0)
 
-=== out_of_range
-out 0 1 0 0
-io main ()
+=== vec_out_of_range_ends_the_program
+exit 1
+fn main ()
   v = vec_new(2)
   vec_push(v, 5)
   v[1000000] = 7
+  exit(0)
+
+=== vec_read_out_of_range_ends_the_program
+exit 1
+fn main ()
+  v = vec_new(2)
+  vec_push(v, 5)
+  println "{v[arg_count + 1]}"
+  exit(0)
+
+=== bytes_out_of_range_read_as_zero
+out 0
+fn main ()
   b = fmt "abc"
-  println "{v[1000000]} {v.len} {b[10]} {T[7]}"
-  exit(0)
-const T = [3, 5, 8]
-
-=== array_fields_take_one_slot
-out 24 16
-struct J
-  n: i64
-  pad: [i64; 7]
-  m: i64
-end
-io main ()
-  println "{sizeof(J)} {offsetof(J, m)}"
+  println "{b[10]}"
   exit(0)
 
-=== array_fields_in_repr_c
+=== array_fields_take_their_size
 out 72 64
-@repr(C)
 struct J
   n: i64
   pad: [i64; 7]
   m: i64
 end
-io main ()
+fn main ()
   println "{sizeof(J)} {offsetof(J, m)}"
+  exit(0)
+
+=== narrow_fields_are_packed_and_wrap
+out 16 1 8 44
+struct J
+  a: u8
+  b: u8
+  c: i64
+end
+fn main ()
+  j = alloc J
+  j.a = arg_count + 300
+  println "{sizeof(J)} {offsetof(J, b)} {offsetof(J, c)} {j.a}"
+  exit(0)
+
+=== a_struct_can_only_use_earlier_ones
+error unknown type 'B'
+struct A
+  b: B
+end
+struct B
+  n: i64
+end
+fn main ()
+  exit(0)
+
+=== a_struct_can_use_itself
+out 5
+struct A
+  kids: Vec<A>
+  n: i64
+end
+fn main ()
+  a = alloc A
+  a.kids = vec_new(1)
+  vec_push(a.kids, a)
+  a.n = 5
+  println "{a.kids[0].n}"
   exit(0)
 
 === memory_is_zeroed
@@ -317,7 +349,7 @@ struct S
   a: i64
   b: bytes
 end
-io main ()
+fn main ()
   s = alloc S
   p = buf_alloc(64)
   println "{s.a} {s.b == 0} {ptr_read_i64(p, 8)}"
@@ -325,9 +357,9 @@ io main ()
 
 === too_few_arguments
 error wrong number of arguments
-io f (a, b) -> i64
+fn f (a, b) -> i64
   a + b
-io main ()
+fn main ()
   println "{f(1)}"
   exit(0)
 
@@ -337,25 +369,25 @@ struct S
   a: i64
   b: bytes
 end
-io mk () -> S
+fn mk () -> S
   s = alloc S
   s.a = 3
   s
-io main ()
+fn main ()
   println "{mk().a}"
   exit(0)
 
 === nine_arguments
 out 987654321
-io f (a, b, c, d, e, g, h, i, j) -> i64
+fn f (a, b, c, d, e, g, h, i, j) -> i64
   a + 10 * b + 100 * c + 1000 * d + 10000 * e + 100000 * g + 1000000 * h + 10000000 * i + 100000000 * j
-io main ()
+fn main ()
   println "{f(1, 2, 3, 4, 5, 6, 7, 8, 9)}"
   exit(0)
 
 === undefined_in_dead_code
 error undefined identifier
-io main ()
+fn main ()
   if 0; nosuch(1); end
   exit(0)
 
@@ -365,20 +397,65 @@ struct S
   a: i64
   b: bytes
 end
-io add (a, b) -> i64
+fn add (a, b) -> i64
   a + b
-io main ()
+fn main ()
   s = alloc S
   s.a = fn_ref(add)
-  x = fn_call(s.a, 2, 3)
-  println "{x} {fn_call(s.a, 4, 5)}"
+  x = call_ind(s.a, 2, 3)
+  println "{x} {call_ind(s.a, 4, 5)}"
   exit(0)
 
-=== hardware
-out 25 1 63 3 2
-io main ()
-  x = fdiv(i2f(1), i2f(4))
-  println "{f2i(fmul(x, i2f(100)))} {flt(x, i2f(1))} {clz(1)} {ctz(8)} {umulh(1 << 63, 4)}"
+=== our_builtins
+out 63 3 2 0 0
+fn main ()
+  p = mem_map(1 << 20)
+  println "{clz(1)} {ctz(8)} {umulh(1 << 63, 4)} {ptr_read_i64(p, 0)} {mem_unmap(p, 1 << 20)}"
+  exit(0)
+
+=== a_failed_mem_map_gives_zero
+out 0
+fn main ()
+  println "{mem_map(1 << 60)}"
+  exit(0)
+
+=== floats
+out 1 1 0 0 -3
+fn main ()
+  a: f64 = 0.1
+  nan = f64_from_bits(0x7FF8000000000000)
+  println "{f64_bits(a + 0.2) == 0x3FD3333333333334} {a < 1.0} {nan == nan} {i64_from_f64(nan)} {i64_from_f64(-3.9)}"
+  exit(0)
+
+=== freeing_gives_nothing_back_by_default
+out 0
+fn main ()
+  a = vec_new(1000)
+  p = vec_ptr(a)
+  vec_free(a)
+  b = vec_new(1000)
+  println "{vec_ptr(b) == p}"
+  exit(0)
+
+=== an_allocator_of_our_own
+out 1 1
+struct Al (alloc_fn, free_fn, mark_fn, reset_fn, ctx)
+fn take (ctx, n, align) effects(read, write, alloc)
+  p = ptr_read_i64(ctx, 0)
+  ptr_write_i64(ctx, 0, p + n)
+  p
+fn main ()
+  ctx = buf_alloc(8)
+  p = buf_alloc(4096)
+  ptr_write_i64(ctx, 0, p)
+  a = alloc Al
+  a.alloc_fn = fn_ref(take)
+  a.ctx = ctx
+  old = alloc_set(a)
+  q = buf_alloc(100)
+  alloc_set(old)
+  r = buf_alloc(100)
+  println "{q == p} {r < p || r > p + 4096}"
   exit(0)
 
 === threads_share_memory
@@ -386,10 +463,10 @@ out 200000 7
 struct J
   n: i64
 end
-io work (j: J) -> i64
+fn work (j: J) -> i64
   for i in 0..100000; atomic_fetch_add_i64(j, offsetof(J, n), 1); end
   7
-io main ()
+fn main ()
   j = alloc J
   a = thread_spawn(work, j)
   b = thread_spawn(work, j)
@@ -400,20 +477,20 @@ io main ()
 
 === memory_of_a_joined_thread
 not from a thread
-io work (p) -> i64
+fn work (p) -> i64
   b = bytes_new(64)
   bytes_push(b, "from a thread")
   b
-io main ()
+fn main ()
   b: bytes = thread_join(thread_spawn(work, 0))
   println "{b:s}"
   exit(0)
 
 === opening_for_writing
 out -1 ab3456
-io main ()
+fn main ()
   fd = fd_open("w.tmp", 1)
-  file_write("w.tmp", fmt "123456")
+  _ = file_write("w.tmp", fmt "123456")
   w = fd_open("w.tmp", 1)
   io_write(w, "ab")
   io_close(w)
@@ -423,7 +500,7 @@ io main ()
 
 === sleep_us
 error undefined identifier
-io main ()
+fn main ()
   sleep_us(10)
   exit(0)
 
@@ -431,130 +508,130 @@ io main ()
 out 42 42
 use ./sub
 use ./sub as q
-io main ()
+fn main ()
   println "{sub_f()} {q.sub_f()}"
   exit(0)
 @@ sub/lib.ultra
-io _hid () -> i64
+fn _hid () -> i64
   1
-io sub_f () -> i64
+fn sub_f () -> i64
   _hid() + 41
 
 === private_names
 error undefined identifier
 use ./b
-io main ()
+fn main ()
   _hid()
   exit(0)
 @@ b.ultra
-io _hid () -> i64
+fn _hid () -> i64
   1
 
 === export_hides_the_rest
 error undefined identifier
 use ./b
-io main ()
+fn main ()
   g()
   exit(0)
 @@ b.ultra
 export f
-io f () -> i64
+fn f () -> i64
   1
-io g () -> i64
+fn g () -> i64
   1
 
 === missing_use_goes_unnoticed
 out 3
 use ./a
 use ./c
-io main ()
+fn main ()
   println "{fa()}"
   exit(0)
 @@ a.ultra
 use ./b
-io fa () -> i64
+fn fa () -> i64
   fb() + 1
 @@ b.ultra
-io fb () -> i64
+fn fb () -> i64
   fc() + 1
 @@ c.ultra
-io fc () -> i64
+fn fc () -> i64
   1
 
 === missing_use_alone
 error undefined identifier
 use ./b
-io main ()
+fn main ()
   println "{fb()}"
   exit(0)
 @@ b.ultra
-io fb () -> i64
+fn fb () -> i64
   fc() + 1
 
 === import_cycles
 error cycle
 use ./b
-io main ()
+fn main ()
   0
   exit(0)
 @@ b.ultra
 use ./c
-io f () -> i64
+fn f () -> i64
   1
 @@ c.ultra
 use ./b
-io g () -> i64
+fn g () -> i64
   1
 
 === same_name_twice
 error ambiguous symbol
 use ./b
 use ./c
-io main ()
+fn main ()
   f()
   exit(0)
 @@ b.ultra
-io f () -> i64
+fn f () -> i64
   1
 @@ c.ultra
-io f () -> i64
+fn f () -> i64
   2
 
 === function_named_like_a_builtin
-out 2
-io min (a, b) -> i64
+error is shadowed by function 'min'
+fn min (a, b) -> i64
   a * 10 + b
-io main ()
+fn main ()
   println "{min(4, 2)}"
   exit(0)
 
 === variable_named_like_a_builtin
 out 42
-io main ()
+fn main ()
   min = 41
   new = min + 1
   println "{new}"
   exit(0)
 
 === function_named_new
-error unknown struct in alloc/new
-io new (a) -> i64
+error is shadowed by function 'new'
+fn new (a) -> i64
   a
-io main ()
+fn main ()
   println "{new(4)}"
   exit(0)
 
 === result_range_is_not_enforced
 out 15
-fn rate (tier: 0..3) -> 0..12
+fn rate (tier: 0..3) -> 0..12 effects(pure)
   sel (tier == 3) 15 10
-io main ()
+fn main ()
   println "{rate(3)}"
   exit(0)
 
 === check_accepts_a_wrong_range
 check exhaustive:true
-fn rate (tier: 0..3) -> 0..12
+fn rate (tier: 0..3) -> 0..12 effects(pure)
   sel (tier == 3) 15 10
 
 === check_finds_a_division_by_zero
@@ -564,39 +641,180 @@ fn share (total: 0..100, n: 0..10) -> 0..100 effects(trap)
 
 === effects_are_required
 error missing effects(...) declaration
-io f () -> i64  # a comment here, so that facts.py leaves this line alone
+fn f () -> i64  // a comment here, so that facts.py leaves this line alone
   1
-io main ()
+fn main ()
   exit(f())
 
 === effects_must_cover_the_body
 error operation requires effects(io,trap)
-io f () effects(pure)
+fn f () effects(pure)
   exit(3)
-io main ()
+fn main ()
   f()
   exit(0)
 
 === effects_must_cover_every_call
 error call to g requires effects(read)
-io g (p) -> i64 effects(read)
+fn g (p) -> i64 effects(read)
   ptr_read_i64(p, 0)
-io f (p) -> i64 effects(pure)
+fn f (p) -> i64 effects(pure)
   g(p)
-io main ()
+fn main ()
   exit(f(buf_alloc(8)))
 
 === more_effects_than_needed_are_fine
 out 3
-io f () -> i64 effects(read, write, io)
+fn f () -> i64 effects(read, write, io)
   3
-io main ()
+fn main ()
   println "{f()}"
   exit(0)
 
-=== a_call_through_a_reference_needs_everything
-error requires effects(read,write,alloc,io,state,trap)
-io one () -> i64 effects(pure)
+=== a_call_through_a_reference_needs_what_any_of_them_needs
+error requires effects(read,write,alloc,trap)
+fn one () -> i64 effects(pure)
   1
-io main () effects(io, trap)
-  exit(fn_call(fn_ref(one)))
+fn two (a) -> i64 effects(trap)
+  1 / a
+fn main () effects(read, write, alloc, io)
+  f = fn_ref(two)
+  io_write(1, fmt "{call_ind(fn_ref(one))}")
+
+=== a_null_reference_gives_zero
+out 0
+fn main ()
+  f = 0
+  println "{call_ind(f, 1)}"
+  exit(0)
+
+=== five_arguments_through_a_reference
+error 0..4 args
+fn main ()
+  println "{call_ind(0, 1, 2, 3, 4, 5)}"
+  exit(0)
+
+=== an_unused_result_that_can_be_an_error
+error unused return value from fallible
+fn main ()
+  file_write("w.tmp", "x")
+  exit(0)
+
+=== old_comments_and_io_still_work
+out 3
+# this
+io f () -> i64 effects(pure)
+  3
+fn main ()
+  println "{f()}"
+  exit(0)
+
+=== a_container_grows_where_it_was_made
+out 1 1 1
+struct Al (alloc_fn, free_fn, mark_fn, reset_fn, ctx)
+fn take (ctx, n, align) effects(read, write, alloc)
+  p = ptr_read_i64(ctx, 0)
+  ptr_write_i64(ctx, 0, p + n)
+  p
+fn bump (size) -> Al effects(read, write, alloc)
+  p = buf_alloc(size)
+  a = alloc Al
+  a.alloc_fn = fn_ref(take)
+  a.ctx = buf_alloc(16)
+  ptr_write_i64(a.ctx, 0, p)
+  ptr_write_i64(a.ctx, 8, p)
+  a
+fn inside (a: Al, v: vec) -> i64 effects(read)
+  vec_ptr(v) >= ptr_read_i64(a.ctx, 8) && vec_ptr(v) < ptr_read_i64(a.ctx, 0)
+fn main ()
+  a = bump(1 << 20)
+  old = alloc_set(a)
+  v = vec_new(1)
+  alloc_set(old)
+  was = vec_ptr(v)
+  for i in 0..1000; vec_push(v, i); end
+  println "{inside(a, v)} {vec_ptr(v) != was} {v.len == 1000}"
+  exit(0)
+
+=== one_made_without_an_allocator_grows_in_the_active_one
+out 0 1
+struct Al (alloc_fn, free_fn, mark_fn, reset_fn, ctx)
+fn take (ctx, n, align) effects(read, write, alloc)
+  p = ptr_read_i64(ctx, 0)
+  ptr_write_i64(ctx, 0, p + n)
+  p
+fn bump (size) -> Al effects(read, write, alloc)
+  p = buf_alloc(size)
+  a = alloc Al
+  a.alloc_fn = fn_ref(take)
+  a.ctx = buf_alloc(16)
+  ptr_write_i64(a.ctx, 0, p)
+  ptr_write_i64(a.ctx, 8, p)
+  a
+fn inside (a: Al, v: vec) -> i64 effects(read)
+  vec_ptr(v) >= ptr_read_i64(a.ctx, 8) && vec_ptr(v) < ptr_read_i64(a.ctx, 0)
+fn main ()
+  a = bump(1 << 20)
+  v = vec_new(1)
+  before = inside(a, v)
+  old = alloc_set(a)
+  for i in 0..1000; vec_push(v, i); end
+  alloc_set(old)
+  println "{before} {inside(a, v)}"
+  exit(0)
+
+=== a_new_thread_has_no_allocator
+out 0 1
+struct Al (alloc_fn, free_fn, mark_fn, reset_fn, ctx)
+fn take (ctx, n, align) effects(read, write, alloc)
+  p = ptr_read_i64(ctx, 0)
+  ptr_write_i64(ctx, 0, p + n)
+  p
+fn bump (size) -> Al effects(read, write, alloc)
+  p = buf_alloc(size)
+  a = alloc Al
+  a.alloc_fn = fn_ref(take)
+  a.ctx = buf_alloc(16)
+  ptr_write_i64(a.ctx, 0, p)
+  ptr_write_i64(a.ctx, 8, p)
+  a
+fn inside (a: Al, v: vec) -> i64 effects(read)
+  vec_ptr(v) >= ptr_read_i64(a.ctx, 8) && vec_ptr(v) < ptr_read_i64(a.ctx, 0)
+fn work (p) -> i64
+  alloc_set(0) != 0
+fn main ()
+  a = bump(1 << 20)
+  old = alloc_set(a)
+  t = thread_join(thread_spawn(work, 0))
+  mine = alloc_set(old)
+  println "{t} {mine == a}"
+  exit(0)
+
+=== an_address_that_was_computed_is_not_a_struct
+error type mismatch in assignment
+struct S
+  a: i64
+end
+fn main ()
+  p = buf_alloc(64)
+  s: S = p + 8
+  exit(0)
+
+=== ptr_cast_makes_it_one
+out 7
+struct S
+  a: i64
+end
+fn main ()
+  p = buf_alloc(64)
+  s = ptr_cast(S, p + 8)
+  s.a = 7
+  println "{ptr_read_i64(p, 8)}"
+  exit(0)
+
+=== arrays_are_constants_only
+error unexpected token in expression
+fn main ()
+  a = [1, 2, 3]
+  println "{a[1]}"
+  exit(0)

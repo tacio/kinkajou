@@ -1,7 +1,7 @@
-# engine/run: run a plan.
-#
-# The plan is cut at its breakers (group, sort, tail, ...). Each stage streams
-# a source through its program into one sink; the sink's frame feeds the next.
+// engine/run: run a plan.
+//
+// The plan is cut at its breakers (group, sort, tail, ...). Each stage streams
+// a source through its program into one sink; the sink's frame feeds the next.
 
 use ../base/cell
 use ../core/ctx
@@ -21,11 +21,11 @@ use ./sort
 use ./stage
 use ./topk
 
-# ---- preparing a plan -----------------------------------------------------
+// ---- preparing a plan -----------------------------------------------------
 
-# Look at every row of every file that was only sampled. Returns 0 if there
-# was nothing left to learn.
-io plan_learn (c: Ctx, pl: Plan) -> i64 effects(read, write, alloc, io, state, trap)
+// Look at every row of every file that was only sampled. Returns 0 if there
+// was nothing left to learn.
+fn plan_learn (c: Ctx, pl: Plan) -> i64 effects(read, write, alloc, io, state, trap)
   p: Pool = c.pool
   more = 0
   for i in 0..pl.nodes.len
@@ -33,19 +33,19 @@ io plan_learn (c: Ctx, pl: Plan) -> i64 effects(read, write, alloc, io, state, t
     if nd.kind == Pk.Join; more |= plan_learn(c, nd.right); end
     s = nd.src
     if nd.kind != Pk.Scan || s == 0 || s.known; continue; end
-    if fn_call(s.learn, c, s) == 0; return 0; end
+    if call_ind(s.learn, c, s) == 0; return 0; end
     tys = s.tys
     for f in 0..s.names.len
-      for t in 0..p.nw; tys[f] = ty_join(tys[f], p.workers[t].need[f]); end
+      for t in 0..p.nw; tys[f] = ty_join(tys[f], worker_at(p, t).need[f]); end
     end
     s.known = 1
     more = 1
   end
   more
 
-# Bind, but never reject a query over types that were only guessed from a
-# sample: a column that looks numeric may turn into text further down.
-io plan_rebind (c: Ctx, pl: Plan) -> i64 effects(read, write, alloc, io, state, trap)
+// Bind, but never reject a query over types that were only guessed from a
+// sample: a column that looks numeric may turn into text further down.
+fn plan_rebind (c: Ctx, pl: Plan) -> i64 effects(read, write, alloc, io, state, trap)
   c.type_err = 0
   if plan_bind(c, pl); return 1; end
   if c.type_err == 0; return 0; end
@@ -53,8 +53,8 @@ io plan_rebind (c: Ctx, pl: Plan) -> i64 effects(read, write, alloc, io, state, 
   bytes_clear(c.err)
   plan_bind(c, pl)
 
-# Bind and optimize a plan whose sources are open. Returns 0 on error.
-io plan_prepare (c: Ctx, pl: Plan) -> i64 effects(read, write, alloc, io, state, trap)
+// Bind and optimize a plan whose sources are open. Returns 0 on error.
+fn plan_prepare (c: Ctx, pl: Plan) -> i64 effects(read, write, alloc, io, state, trap)
   if plan_rebind(c, pl) == 0; return 0; end
   pl.order = plan_out(pl)
   need = need_cols(pl.order)
@@ -63,14 +63,14 @@ io plan_prepare (c: Ctx, pl: Plan) -> i64 effects(read, write, alloc, io, state,
   drop_unused(pl, need)
   plan_bind(c, pl)
 
-# ---- the driver -----------------------------------------------------------
+// ---- the driver -----------------------------------------------------------
 
-# Forget the last pipeline's results. Done for every worker, not by the workers
-# themselves: a solo run leaves the others asleep with stale state that the
-# gathering code would otherwise pick up.
-io pipe_reset (p: Pool) effects(read, write, alloc)
+// Forget the last pipeline's results. Done for every worker, not by the workers
+// themselves: a solo run leaves the others asleep with stale state that the
+// gathering code would otherwise pick up.
+fn pipe_reset (p: Pool) effects(read, write, alloc)
   for i in 0..p.nw
-    w = p.workers[i]
+    w = worker_at(p, i)
     w.sink = 0
     w.need = vec_new(16)
     w.lossy = vec_new(16)
@@ -78,12 +78,12 @@ io pipe_reset (p: Pool) effects(read, write, alloc)
   end
   0
 
-io is_streaming (kind) -> i64 effects(pure)
+fn is_streaming (kind) -> i64 effects(pure)
   kind == Pk.Filter || kind == Pk.With || kind == Pk.Select || kind == Pk.Join
 
-# Fold what the workers learned about column types back into the schema.
-# Types only ever widen, so the number of restarts is bounded by the lattice.
-io widen_schema (p: Pool, sc: Scan) -> i64 effects(read, write)
+// Fold what the workers learned about column types back into the schema.
+// Types only ever widen, so the number of restarts is bounded by the lattice.
+fn widen_schema (p: Pool, sc: Scan) -> i64 effects(read, write)
   s = sc.src
   tys = s.tys
   changed = 0
@@ -91,7 +91,7 @@ io widen_schema (p: Pool, sc: Scan) -> i64 effects(read, write)
     if ptr_read_i64(sc.act, f << 3) >= 0
       t = tys[f]
       for i in 0..p.nw
-        need = p.workers[i].need
+        need = worker_at(p, i).need
         if need.len > f; t = ty_join(t, need[f]); end
       end
       if t != tys[f]
@@ -102,9 +102,9 @@ io widen_schema (p: Pool, sc: Scan) -> i64 effects(read, write)
   end
   changed
 
-io stage_errors (c: Ctx, p: Pool, nd: Node, st: Stage) -> i64 effects(read, write, alloc, trap)
+fn stage_errors (c: Ctx, p: Pool, nd: Node, st: Stage) -> i64 effects(read, write, alloc, trap)
   for i in 0..p.nw
-    w = p.workers[i]
+    w = worker_at(p, i)
     if w.err == Er.Quote; return fail(c, fmt "{nd.path:s}: malformed quoted field"); end
     if w.err == Er.Overflow
       e: Expr = w.err_ex
@@ -115,20 +115,20 @@ io stage_errors (c: Ctx, p: Pool, nd: Node, st: Stage) -> i64 effects(read, writ
   end
   1
 
-io note_lossy (c: Ctx, p: Pool, sc: Scan) effects(read, write, alloc)
+fn note_lossy (c: Ctx, p: Pool, sc: Scan) effects(read, write, alloc)
   for f in 0..sc.nf
     hit = 0
     for i in 0..p.nw
-      lossy = p.workers[i].lossy
+      lossy = worker_at(p, i).lossy
       if lossy.len > f; hit |= lossy[f]; end
     end
     if hit; bytes_push(c.note, fmt "column `{sc.src.names[f]:s}` has more than {MAX_SCALE} decimals; values were rounded\n"); end
   end
   0
 
-# Compile a streaming node onto the stage. The right side of a join has to run
-# before it can be searched.
-io node_add (c: Ctx, root: Plan, st: Stage, nd: Node) -> i64 effects(read, write, alloc, io, state, trap)
+// Compile a streaming node onto the stage. The right side of a join has to run
+// before it can be searched.
+fn node_add (c: Ctx, root: Plan, st: Stage, nd: Node) -> i64 effects(read, write, alloc, io, state, trap)
   if nd.kind != Pk.Join; return stage_add(st, nd); end
   if nd.rframe == 0
     nd.rframe = exec_plan(c, root, nd.right)
@@ -136,9 +136,9 @@ io node_add (c: Ctx, root: Plan, st: Stage, nd: Node) -> i64 effects(read, write
   end
   if nd.geo != 0 then geo_join_add(st, nd) else join_add(st, nd) end
 
-# Run `pl`, which is `root` or the right side of a join somewhere in it. Returns 0
-# on error.
-io exec_plan (c: Ctx, root: Plan, pl: Plan) -> Frame effects(read, write, alloc, io, state, trap)
+// Run `pl`, which is `root` or the right side of a join somewhere in it. Returns 0
+// on error.
+fn exec_plan (c: Ctx, root: Plan, pl: Plan) -> Frame effects(read, write, alloc, io, state, trap)
   p: Pool = c.pool
   nodes = pl.nodes
   n = nodes.len
@@ -148,7 +148,7 @@ io exec_plan (c: Ctx, root: Plan, pl: Plan) -> Frame effects(read, write, alloc,
   first = 1
   while first || i < n
     s: Src = if first then src.src else 0 end
-    # `i..j` is what the stage does before its breaker, if it does anything.
+    // `i..j` is what the stage does before its breaker, if it does anything.
     j = i
     while j < n && is_streaming(nodes[j].kind); j += 1; end
     brk: Node = if j < n then nodes[j] else 0 end
@@ -170,14 +170,14 @@ io exec_plan (c: Ctx, root: Plan, pl: Plan) -> Frame effects(read, write, alloc,
       pipe_reset(p)
       if s != 0
         src_set_dirty(s, 0)
-        # Filters right after the scan can rule out whole parts of the file.
+        // Filters right after the scan can rule out whole parts of the file.
         tests: Vec<Expr> = vec_new(4)
         m = i
         while m < j && nodes[m].kind == Pk.Filter
           vec_push(tests, nodes[m].pred)
           m += 1
         end
-        fn_call(s.scan, c, s, st, tests)
+        call_ind(s.scan, c, s, st, tests)
         if failed(c); return 0; end
       else
         par_run(p, fn_ref(job_frame), st, fr.n < p.cutoff)
@@ -192,7 +192,7 @@ io exec_plan (c: Ctx, root: Plan, pl: Plan) -> Frame effects(read, write, alloc,
         end
         note_lossy(c, p, st.scan)
       end
-      fr = fn_call(st.finish, c, p, st)
+      fr = call_ind(st.finish, c, p, st)
       if failed(c); return 0; end
     end
     match kind

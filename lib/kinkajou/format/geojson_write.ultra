@@ -1,4 +1,4 @@
-# format/geojson_write: frames as GeoJSON.
+// format/geojson_write: frames as GeoJSON.
 
 use ../geo/wkb
 use ../core/ctx
@@ -6,9 +6,9 @@ use ../core/frame
 use ./out
 use ./text_write
 
-# A FeatureCollection, or with `lines` one feature per line. The first geometry
-# column is the geometry, everything else a property.
-io write_geojson (c: Ctx, fr: Frame, o: Out, lines) -> i64 effects(read, write, alloc, io, trap)
+// A FeatureCollection, or with `lines` one feature per line. The first geometry
+// column is the geometry, everything else a property.
+fn write_geojson (c: Ctx, fr: Frame, o: Out, lines) -> i64 effects(read, write, alloc, io, trap)
   b = o.b
   cols = fr.cols
   at = geo_col(fr)
@@ -23,7 +23,7 @@ io write_geojson (c: Ctx, fr: Frame, o: Out, lines) -> i64 effects(read, write, 
   if lines == 0
     bytes_push(b, "{\"type\":\"FeatureCollection\",")
     if crs != 0
-      # The way to say so in the old version of the format, still widely read.
+      // The way to say so in the old version of the format, still widely read.
       k = mem_find_u8(bytes_ptr(crs), crs.len, ':')
       bytes_push(b, "\"crs\":{\"type\":\"name\",\"properties\":{\"name\":\"urn:ogc:def:crs:")
       bytes_push(b, bytes_ptr(crs), k)

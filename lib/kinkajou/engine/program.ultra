@@ -1,7 +1,7 @@
-# engine/program: a run of streaming plan nodes as a program over registers.
-#
-# A register is a column of one batch. Compiling keeps an environment that says
-# which register holds which column; engine/stage executes the result.
+// engine/program: a run of streaming plan nodes as a program over registers.
+//
+// A register is a column of one batch. Compiling keeps an environment that says
+// which register holds which column; engine/stage executes the result.
 
 use ../base/cell
 use ../base/view
@@ -23,17 +23,17 @@ struct Ins
   ex: Expr
   live: vec
   lazy: i64
-  # A literal geometry operand, decoded once.
+  // A literal geometry operand, decoded once.
   prep: Shape
-  # Op.Probe: a reference to an `io (w: Worker, st: Stage, pc, n)` that matches
-  # the batch with the right side `join` of a join, and runs the program from
-  # pc + 1 over the result, as often as it takes.
+  // Op.Probe: a reference to a `fn (w: Worker, st: Stage, pc, n)` that matches
+  // the batch with the right side `join` of a join, and runs the program from
+  // pc + 1 over the result, as often as it takes.
   probe: i64
   join: i64
 end
 
-# A named value during compilation. `vol` marks text that points into memory
-# reused between batches, which sinks must copy.
+// A named value during compilation. `vol` marks text that points into memory
+// reused between batches, which sinks must copy.
 struct Slot
   name: bytes
   reg: i64
@@ -43,7 +43,7 @@ struct Slot
   lit: Expr
 end
 
-# What to do with fields 0..nf-1: act is -1 to skip, else the column's Ty.
+// What to do with fields 0..nf-1: act is -1 to skip, else the column's Ty.
 struct Scan
   src: Src
   nf: i64
@@ -55,48 +55,48 @@ end
 
 struct Stage
   c: Ctx
-  # Non-zero while compiling code whose result may never be used.
+  // Non-zero while compiling code whose result may never be used.
   lazy: i64
   prog: Vec<Ins>
   nregs: i64
   cregs: vec
   cvals: vec
   env: Vec<Slot>
-  # Where rows come from: a file, or the columns of a frame. `feed` belongs to
-  # the reader of the file.
+  // Where rows come from: a file, or the columns of a frame. `feed` belongs to
+  // the reader of the file.
   scan: Scan
   feed: i64
   frame: Frame
   fcols: vec
-  # Where rows go: what the sink was compiled to, and references to its functions.
-  #
-  #   open    io (w: Worker, st: Stage)      Set up `w.sink`, once per worker.
-  #   take    io (w: Worker, st: Stage, n)   Take the n rows in the registers.
-  #   finish  io (c: Ctx, p: Pool, st: Stage) -> Frame
-  #           Put together what the workers have. The sink of a worker that never
-  #           ran is 0.
+  // Where rows go: what the sink was compiled to, and references to its functions.
+  //
+  //   open    fn (w: Worker, st: Stage)      Set up `w.sink`, once per worker.
+  //   take    fn (w: Worker, st: Stage, n)   Take the n rows in the registers.
+  //   finish  fn (c: Ctx, p: Pool, st: Stage) -> Frame
+  //           Put together what the workers have. The sink of a worker that never
+  //           ran is 0.
   sink: i64
   open: i64
   take: i64
   finish: i64
-  # Rows wanted, or 0 for all of them, and rows taken so far.
+  // Rows wanted, or 0 for all of them, and rows taken so far.
   limit: i64
   rows: i64
 end
 
-# ---- code generation ------------------------------------------------------
+// ---- code generation ------------------------------------------------------
 
-io new_reg (st: Stage) -> i64 effects(read, write)
+fn new_reg (st: Stage) -> i64 effects(read, write)
   st.nregs = st.nregs + 1
   st.nregs - 1
 
-io new_const (st: Stage, v) -> i64 effects(read, write, alloc)
+fn new_const (st: Stage, v) -> i64 effects(read, write, alloc)
   r = new_reg(st)
   vec_push(st.cregs, r)
   vec_push(st.cvals, v)
   r
 
-io emit (st: Stage, op, a, b, k, ex: Expr) -> Ins effects(read, write, alloc)
+fn emit (st: Stage, op, a, b, k, ex: Expr) -> Ins effects(read, write, alloc)
   i = alloc Ins
   i.op = op
   i.dst = new_reg(st)
@@ -108,7 +108,7 @@ io emit (st: Stage, op, a, b, k, ex: Expr) -> Ins effects(read, write, alloc)
   vec_push(st.prog, i)
   i
 
-io slot_new (name: bytes, reg, ty, scale, vol) -> Slot effects(write, alloc)
+fn slot_new (name: bytes, reg, ty, scale, vol) -> Slot effects(write, alloc)
   s = alloc Slot
   s.name = name
   s.reg = reg
@@ -117,14 +117,14 @@ io slot_new (name: bytes, reg, ty, scale, vol) -> Slot effects(write, alloc)
   s.vol = vol
   s
 
-io env_find (env: Vec<Slot>, name: bytes) -> Slot effects(read)
+fn env_find (env: Vec<Slot>, name: bytes) -> Slot effects(read)
   for i in 0..env.len
     if str_eq(env[i].name, name); return env[i]; end
   end
   0
 
-# Register holding `s` rescaled up to `scale`; literals are rescaled right here.
-io cg_scale (st: Stage, s: Slot, scale, ex: Expr) -> i64 effects(read, write, alloc, trap)
+// Register holding `s` rescaled up to `scale`; literals are rescaled right here.
+fn cg_scale (st: Stage, s: Slot, scale, ex: Expr) -> i64 effects(read, write, alloc, trap)
   k = scale - s.scale
   if k <= 0 || s.ty == Ty.Nil; return s.reg; end
   if s.lit != 0
@@ -141,17 +141,17 @@ io cg_scale (st: Stage, s: Slot, scale, ex: Expr) -> i64 effects(read, write, al
   end
   emit(st, Op.Up, s.reg, s.reg, k, ex).dst
 
-# Like cg_scale, for operands that are only compared: too big is just big.
-io cg_cmp_scale (st: Stage, s: Slot, scale) -> i64 effects(read, write, alloc)
+// Like cg_scale, for operands that are only compared: too big is just big.
+fn cg_cmp_scale (st: Stage, s: Slot, scale) -> i64 effects(read, write, alloc)
   k = scale - s.scale
   if k <= 0 || s.ty == Ty.Nil; return s.reg; end
   i = emit(st, Op.Up, s.reg, s.reg, k, s.lit)
   i.m = 1
   i.dst
 
-# Register holding `s` as the given type, to which it is known to convert.
-# Without `ex` the value is only compared, so it may saturate.
-io cg_as (st: Stage, s: Slot, ty, scale, ex: Expr) -> i64 effects(read, write, alloc, trap)
+// Register holding `s` as the given type, to which it is known to convert.
+// Without `ex` the value is only compared, so it may saturate.
+fn cg_as (st: Stage, s: Slot, ty, scale, ex: Expr) -> i64 effects(read, write, alloc, trap)
   if s.ty == Ty.Nil; return s.reg; end
   if ty == Ty.Float
     if s.ty == Ty.Float; return s.reg; end
@@ -166,13 +166,13 @@ io cg_as (st: Stage, s: Slot, ty, scale, ex: Expr) -> i64 effects(read, write, a
   if ex == 0; return cg_cmp_scale(st, s, scale); end
   cg_scale(st, s, scale, ex)
 
-io cg_from_f (st: Stage, reg, scale, mode, e: Expr) -> i64 effects(read, write, alloc)
+fn cg_from_f (st: Stage, reg, scale, mode, e: Expr) -> i64 effects(read, write, alloc)
   i = emit(st, Op.FromF, reg, reg, scale, e)
   i.m = mode
   i.dst
 
-# + - * / % with a float on either side, or a date or time.
-io cg_arith (st: Stage, e: Expr, op, a: Slot, b: Slot) -> i64 effects(read, write, alloc, trap)
+// + - * / % with a float on either side, or a date or time.
+fn cg_arith (st: Stage, e: Expr, op, a: Slot, b: Slot) -> i64 effects(read, write, alloc, trap)
   if e.ty == Ty.Float
     return emit(st, Op.FArith, cg_as(st, a, Ty.Float, 0, e), cg_as(st, b, Ty.Float, 0, e), op, e).dst
   end
@@ -180,7 +180,7 @@ io cg_arith (st: Stage, e: Expr, op, a: Slot, b: Slot) -> i64 effects(read, writ
   y = if a.ty == Ty.Time || a.ty == Ty.Utc then cg_as(st, b, a.ty, e.scale, e) else cg_scale(st, b, e.scale, e) end
   emit(st, op, x, y, 0, e).dst
 
-io cg_cmp (st: Stage, e: Expr, op, a: Slot, b: Slot) -> i64 effects(read, write, alloc, trap)
+fn cg_cmp (st: Stage, e: Expr, op, a: Slot, b: Slot) -> i64 effects(read, write, alloc, trap)
   vop = Op.CmpInt
   x = a.reg
   y = b.reg
@@ -203,8 +203,8 @@ io cg_cmp (st: Stage, e: Expr, op, a: Slot, b: Slot) -> i64 effects(read, write,
   end
   emit(st, vop, x, y, op, e).dst
 
-# int(), dec() and float() of anything.
-io cg_to_num (st: Stage, e: Expr, a: Slot) -> i64 effects(read, write, alloc, trap)
+// int(), dec() and float() of anything.
+fn cg_to_num (st: Stage, e: Expr, a: Slot) -> i64 effects(read, write, alloc, trap)
   op = e.op
   if a.ty == Ty.Nil; return a.reg; end
   if a.ty == Ty.Str
@@ -216,13 +216,13 @@ io cg_to_num (st: Stage, e: Expr, a: Slot) -> i64 effects(read, write, alloc, tr
   if a.ty == Ty.Float; return cg_from_f(st, a.reg, e.scale, op == Op.ToInt, e); end
   if a.scale > e.scale
     i = emit(st, Op.Down, a.reg, a.reg, a.scale - e.scale, e)
-    # Seconds before 1970 still belong to the second they are in.
+    // Seconds before 1970 still belong to the second they are in.
     i.m = if op == Op.ToInt then (if a.ty == Ty.Time || a.ty == Ty.Utc then 2 else 1 end) else 0 end
     return i.dst
   end
   cg_scale(st, a, e.scale, e)
 
-io cg_to_time (st: Stage, e: Expr, a: Slot) -> i64 effects(read, write, alloc, trap)
+fn cg_to_time (st: Stage, e: Expr, a: Slot) -> i64 effects(read, write, alloc, trap)
   if a.ty == Ty.Nil; return a.reg; end
   if a.ty == Ty.Str; return emit(st, e.op, a.reg, a.reg, if e.ty == Ty.Date then -1 else e.scale end, e).dst; end
   if e.ty == Ty.Date
@@ -237,9 +237,9 @@ io cg_to_time (st: Stage, e: Expr, a: Slot) -> i64 effects(read, write, alloc, t
   end
   cg_scale(st, a, e.scale, e)
 
-# A relation between two geometries. The operand that is a literal goes second,
-# where it can be prepared.
-io cg_geo2 (st: Stage, e: Expr, a: Slot, b: Slot) -> i64 effects(read, write, alloc, trap)
+// A relation between two geometries. The operand that is a literal goes second,
+// where it can be prepared.
+fn cg_geo2 (st: Stage, e: Expr, a: Slot, b: Slot) -> i64 effects(read, write, alloc, trap)
   op = e.op
   if op == Op.GeoContains
     op = Op.Within
@@ -263,7 +263,7 @@ io cg_geo2 (st: Stage, e: Expr, a: Slot, b: Slot) -> i64 effects(read, write, al
   end
   i.dst
 
-io cg (st: Stage, e: Expr) -> Slot effects(read, write, alloc, trap)
+fn cg (st: Stage, e: Expr) -> Slot effects(read, write, alloc, trap)
   if e.kind == Ex.Lit
     s = slot_new(e.name, new_const(st, e.val), e.ty, e.scale, 0)
     s.lit = e
@@ -371,13 +371,13 @@ io cg (st: Stage, e: Expr) -> Slot effects(read, write, alloc, trap)
   end
   slot_new(e.name, r, e.ty, e.scale, vol)
 
-# Keep only the slots named in `cols`, in that order.
-io env_keep (env: Vec<Slot>, cols: Vec<Col>) -> Vec<Slot> effects(read, write, alloc)
+// Keep only the slots named in `cols`, in that order.
+fn env_keep (env: Vec<Slot>, cols: Vec<Col>) -> Vec<Slot> effects(read, write, alloc)
   out: Vec<Slot> = vec_new(cols.len + 1)
   for i in 0..cols.len; vec_push(out, env_find(env, cols[i].name)); end
   out
 
-io cg_live (env: Vec<Slot>) -> vec effects(read, write, alloc)
+fn cg_live (env: Vec<Slot>) -> vec effects(read, write, alloc)
   live = vec_new(env.len + 1)
   for i in 0..env.len
     dup = 0
@@ -388,7 +388,7 @@ io cg_live (env: Vec<Slot>) -> vec effects(read, write, alloc)
   end
   live
 
-io stage_new (c: Ctx) -> Stage effects(write, alloc)
+fn stage_new (c: Ctx) -> Stage effects(write, alloc)
   st = alloc Stage
   st.c = c
   st.prog = vec_new(16)
@@ -397,15 +397,15 @@ io stage_new (c: Ctx) -> Stage effects(write, alloc)
   st.env = vec_new(8)
   st
 
-io stage_sink (st: Stage, sink, open, take, finish) effects(write)
+fn stage_sink (st: Stage, sink, open, take, finish) effects(write)
   st.sink = sink
   st.open = open
   st.take = take
   st.finish = finish
   0
 
-# Compile a filter, with or select onto the stage.
-io stage_add (st: Stage, nd: Node) -> i64 effects(read, write, alloc, trap)
+// Compile a filter, with or select onto the stage.
+fn stage_add (st: Stage, nd: Node) -> i64 effects(read, write, alloc, trap)
   match nd.kind
     Pk.Filter =>
       p = cg(st, nd.pred)
@@ -435,10 +435,10 @@ io stage_add (st: Stage, nd: Node) -> i64 effects(read, write, alloc, trap)
   end
   failed(st.c) == 0
 
-# ---- sources --------------------------------------------------------------
+// ---- sources --------------------------------------------------------------
 
-# Registers for the columns of a file that the plan uses.
-io stage_scan (st: Stage, nd: Node) effects(read, write, alloc)
+// Registers for the columns of a file that the plan uses.
+fn stage_scan (st: Stage, nd: Node) effects(read, write, alloc)
   s = nd.src
   sc = alloc Scan
   sc.src = s
@@ -463,8 +463,8 @@ io stage_scan (st: Stage, nd: Node) effects(read, write, alloc)
   st.scan = sc
   0
 
-# Registers for the columns of a frame.
-io stage_frame (st: Stage, fr: Frame, cols: Vec<Col>) effects(read, write, alloc)
+// Registers for the columns of a frame.
+fn stage_frame (st: Stage, fr: Frame, cols: Vec<Col>) effects(read, write, alloc)
   st.frame = fr
   st.fcols = vec_new(cols.len + 1)
   for i in 0..cols.len

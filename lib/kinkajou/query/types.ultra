@@ -1,4 +1,4 @@
-# query/types: the types of expressions, and the rules they have to follow.
+// query/types: the types of expressions, and the rules they have to follow.
 
 use ../base/cell
 use ../base/when
@@ -8,7 +8,7 @@ use ../core/frame
 use ../core/pool
 use ./ast
 
-io no_column (c: Ctx, cols: Vec<Col>, name: bytes) -> i64 effects(read, write, alloc)
+fn no_column (c: Ctx, cols: Vec<Col>, name: bytes) -> i64 effects(read, write, alloc)
   b = fmt "unknown column `{name:s}` (have:"
   for i in 0..min(cols.len, 24)
     if i > 0; bytes_push_u8(b, ','); end
@@ -19,35 +19,35 @@ io no_column (c: Ctx, cols: Vec<Col>, name: bytes) -> i64 effects(read, write, a
   bytes_push_u8(b, ')')
   fail(c, b)
 
-# A number of any kind; null goes with everything.
-io is_num (e: Expr) -> i64 effects(read)
+// A number of any kind; null goes with everything.
+fn is_num (e: Expr) -> i64 effects(read)
   is_exact(e) || e.ty == Ty.Float
 
-io is_exact (e: Expr) -> i64 effects(read)
+fn is_exact (e: Expr) -> i64 effects(read)
   e.ty == Ty.Int || e.ty == Ty.Dec || e.ty == Ty.Nil
 
-io is_stamp (e: Expr) -> i64 effects(read)
+fn is_stamp (e: Expr) -> i64 effects(read)
   e.ty == Ty.Time || e.ty == Ty.Utc
 
-io set_ty (e: Expr, ty, scale) -> i64 effects(write)
+fn set_ty (e: Expr, ty, scale) -> i64 effects(write)
   e.ty = ty
   e.scale = scale
   1
 
-io set_num (e: Expr, scale) -> i64 effects(write)
+fn set_num (e: Expr, scale) -> i64 effects(write)
   set_ty(e, if scale > 0 then Ty.Dec else Ty.Int end, scale)
 
-io ex_ty_name (e: Expr) -> bytes effects(read, write, alloc)
+fn ex_ty_name (e: Expr) -> bytes effects(read, write, alloc)
   ty_name(e.ty, e.scale)
 
-io want (c: Ctx, e: Expr, ok, what: bytes) -> i64 effects(read, write, alloc, trap)
+fn want (c: Ctx, e: Expr, ok, what: bytes) -> i64 effects(read, write, alloc, trap)
   if ok; return 1; end
   t = ex_text(e)
   c.type_err = 1
   fail(c, fmt "{what:s} in `{t:s}`")
 
-# Give `e` the common type of a and b, for coalesce() and if().
-io ex_unify (c: Ctx, e: Expr, a: Expr, b: Expr) -> i64 effects(read, write, alloc, trap)
+// Give `e` the common type of a and b, for coalesce() and if().
+fn ex_unify (c: Ctx, e: Expr, a: Expr, b: Expr) -> i64 effects(read, write, alloc, trap)
   e.crs = if a.crs != 0 then a.crs else b.crs end
   if a.ty == Ty.Nil; return set_ty(e, b.ty, b.scale); end
   if b.ty == Ty.Nil; return set_ty(e, a.ty, a.scale); end
@@ -58,15 +58,15 @@ io ex_unify (c: Ctx, e: Expr, a: Expr, b: Expr) -> i64 effects(read, write, allo
   if b.ty == Ty.Date && is_stamp(a); return set_ty(e, a.ty, a.scale); end
   want(c, e, 0, fmt "cannot mix {ex_ty_name(a):s} and {ex_ty_name(b):s}")
 
-io digits_arg (c: Ctx, e: Expr, i) -> i64 effects(read, write, alloc, trap)
+fn digits_arg (c: Ctx, e: Expr, i) -> i64 effects(read, write, alloc, trap)
   if e.args.len <= i; return 0; end
   a = e.args[i]
   if a.kind == Ex.Lit && a.ty == Ty.Int && a.val >= 0 && a.val <= MAX_SCALE; return a.val; end
   want(c, e, 0, fmt "the number of digits must be a literal from 0 to 9")
 
-# ---- literals of other types ----------------------------------------------
+// ---- literals of other types ----------------------------------------------
 
-io lit_new (ty, scale, val, name: bytes) -> Expr effects(write, alloc)
+fn lit_new (ty, scale, val, name: bytes) -> Expr effects(write, alloc)
   x = ex_new(Ex.Lit, 0)
   x.ty = ty
   x.scale = scale
@@ -74,26 +74,26 @@ io lit_new (ty, scale, val, name: bytes) -> Expr effects(write, alloc)
   x.name = name
   x
 
-# Decimals in the seconds of a timestamp.
-io frac_digits (s: bytes) -> i64 effects(read)
+// Decimals in the seconds of a timestamp.
+fn frac_digits (s: bytes) -> i64 effects(read)
   i = 19
   if s.len <= i || s[i] != '.'; return 0; end
   while i + 1 < s.len && ule(s[i + 1] - '0', 9); i += 1; end
   min(MAX_SCALE, i - 19)
 
-# The text literal `a` read as a date, time or geometry; 0 if it is not one.
-io lit_as (c: Ctx, a: Expr, ty, scale) -> Expr effects(read, write, alloc, trap)
+// The text literal `a` read as a date, time or geometry; 0 if it is not one.
+fn lit_as (c: Ctx, a: Expr, ty, scale) -> Expr effects(read, write, alloc, trap)
   s = a.name
   p = bytes_ptr(s)
   if ty == Ty.Geom
     pool: Pool = c.pool
-    w = pool.workers[0]
+    w = worker_at(pool, 0)
     v = geo_from_text(w.keep, w.gin, w.wkb, p, s.len)
   elif ty == Ty.Date && s.len <= 10
     scale = 0
     v = date_parse(p, s.len)
   else
-    # A date column may be compared with a point in time.
+    // A date column may be compared with a point in time.
     if ty == Ty.Date; ty = Ty.Time; end
     scale = max(scale, frac_digits(s))
     v = time_parse(p, s.len, scale)
@@ -101,9 +101,9 @@ io lit_as (c: Ctx, a: Expr, ty, scale) -> Expr effects(read, write, alloc, trap)
   if v == NUL; return 0; end
   lit_new(ty, scale, v, s)
 
-# Text next to a date, a time or a geometry stands for one: if argument i is a
-# text literal and argument j has such a type, convert i.
-io fold_text (c: Ctx, e: Expr, i, j) -> i64 effects(read, write, alloc, trap)
+// Text next to a date, a time or a geometry stands for one: if argument i is a
+// text literal and argument j has such a type, convert i.
+fn fold_text (c: Ctx, e: Expr, i, j) -> i64 effects(read, write, alloc, trap)
   a = e.args[i]
   b = e.args[j]
   if a.kind != Ex.Lit || a.ty != Ty.Str || b.ty < Ty.Date; return 1; end
@@ -112,8 +112,8 @@ io fold_text (c: Ctx, e: Expr, i, j) -> i64 effects(read, write, alloc, trap)
   e.args[i] = x
   1
 
-# Turn e into the literal x.
-io fold_into (e: Expr, x: Expr) -> i64 effects(read, write, alloc)
+// Turn e into the literal x.
+fn fold_into (e: Expr, x: Expr) -> i64 effects(read, write, alloc)
   e.kind = Ex.Lit
   e.name = x.name
   e.val = x.val
@@ -121,11 +121,11 @@ io fold_into (e: Expr, x: Expr) -> i64 effects(read, write, alloc)
   e.args = vec_new(1)
   set_ty(e, x.ty, x.scale)
 
-# ---- typing expressions ---------------------------------------------------
+// ---- typing expressions ---------------------------------------------------
 
-# Dates and times: a difference is a number of days or seconds, and such a
-# number can be added or taken away.
-io type_time (c: Ctx, e: Expr, op, a: Expr, b: Expr) -> i64 effects(read, write, alloc, trap)
+// Dates and times: a difference is a number of days or seconds, and such a
+// number can be added or taken away.
+fn type_time (c: Ctx, e: Expr, op, a: Expr, b: Expr) -> i64 effects(read, write, alloc, trap)
   if op == Op.Sub && a.ty >= Ty.Date && b.ty >= Ty.Date
     if a.ty == Ty.Date && b.ty == Ty.Date; return set_num(e, 0); end
     ok = a.ty == b.ty || a.ty == Ty.Date || b.ty == Ty.Date
@@ -142,7 +142,7 @@ io type_time (c: Ctx, e: Expr, op, a: Expr, b: Expr) -> i64 effects(read, write,
   end
   set_ty(e, t.ty, max(t.scale, d.scale))
 
-io type_arith (c: Ctx, e: Expr, op, a: Expr, b: Expr) -> i64 effects(read, write, alloc, trap)
+fn type_arith (c: Ctx, e: Expr, op, a: Expr, b: Expr) -> i64 effects(read, write, alloc, trap)
   if op == Op.Add && a.ty == Ty.Str && b.ty == Ty.Str; return set_ty(e, Ty.Str, 0); end
   if op <= Op.Sub
     if fold_text(c, e, 0, 1) == 0 || fold_text(c, e, 1, 0) == 0; return 0; end
@@ -168,7 +168,7 @@ io type_arith (c: Ctx, e: Expr, op, a: Expr, b: Expr) -> i64 effects(read, write
   end
   0
 
-io type_cmp (c: Ctx, e: Expr, op) -> i64 effects(read, write, alloc, trap)
+fn type_cmp (c: Ctx, e: Expr, op) -> i64 effects(read, write, alloc, trap)
   if fold_text(c, e, 0, 1) == 0 || fold_text(c, e, 1, 0) == 0; return 0; end
   a = e.args[0]
   b = e.args[1]
@@ -181,8 +181,8 @@ io type_cmp (c: Ctx, e: Expr, op) -> i64 effects(read, write, alloc, trap)
   ok = ok || a.ty == Ty.Date && is_stamp(b) || b.ty == Ty.Date && is_stamp(a)
   want(c, e, ok, fmt "cannot compare {ex_ty_name(a):s} with {ex_ty_name(b):s}")
 
-# Casts between text, numbers and times.
-io type_cast (c: Ctx, e: Expr, op, a: Expr) -> i64 effects(read, write, alloc, trap)
+// Casts between text, numbers and times.
+fn type_cast (c: Ctx, e: Expr, op, a: Expr) -> i64 effects(read, write, alloc, trap)
   if op == Op.ToStr; return set_ty(e, Ty.Str, 0); end
   if want(c, e, a.ty != Ty.Geom, fmt "cannot convert a geometry") == 0; return 0; end
   match op
@@ -199,15 +199,15 @@ io type_cast (c: Ctx, e: Expr, op, a: Expr) -> i64 effects(read, write, alloc, t
     return fold_into(e, x)
   end
   if op == Op.ToDate; return want(c, set_ty_of(e, ty, 0), a.ty != Ty.Dec, fmt "a date is a whole number of days"); end
-  # Text may carry fractions of a second; keep microseconds unless told otherwise.
+  // Text may carry fractions of a second; keep microseconds unless told otherwise.
   s = if e.args.len > 1 then digits_arg(c, e, 1) elif a.ty == Ty.Str then 6 else a.scale end
   set_ty(e, ty, s)
 
-io set_ty_of (e: Expr, ty, scale) -> Expr effects(write)
+fn set_ty_of (e: Expr, ty, scale) -> Expr effects(write)
   set_ty(e, ty, scale)
   e
 
-io type_geo (c: Ctx, e: Expr, op, a: Expr, b: Expr) -> i64 effects(read, write, alloc, trap)
+fn type_geo (c: Ctx, e: Expr, op, a: Expr, b: Expr) -> i64 effects(read, write, alloc, trap)
   if op == Op.ToGeom
     if a.kind == Ex.Lit && a.ty == Ty.Str
       x = lit_as(c, a, Ty.Geom, 0)
@@ -260,25 +260,25 @@ io type_geo (c: Ctx, e: Expr, op, a: Expr, b: Expr) -> i64 effects(read, write, 
   end
   0
 
-# Metres can only be measured between longitudes and latitudes. An unknown system
-# is given the benefit of the doubt; the coordinates themselves are checked later.
-io on_earth (c: Ctx, e: Expr, crs: bytes) -> i64 effects(read, write, alloc, trap)
+// Metres can only be measured between longitudes and latitudes. An unknown system
+// is given the benefit of the doubt; the coordinates themselves are checked later.
+fn on_earth (c: Ctx, e: Expr, crs: bytes) -> i64 effects(read, write, alloc, trap)
   id = crs_id(crs)
   if id == 0; return 1; end
   if crs_lonlat(id); return 1; end
   fail(c, fmt "{globe_text(e):s}; these are in {id:s}")
 
-io globe_text (e: Expr) -> bytes effects(read, write, alloc, trap)
+fn globe_text (e: Expr) -> bytes effects(read, write, alloc, trap)
   fmt "`{ex_text(e):s}` needs longitudes and latitudes in degrees, as in point(lon, lat); for other coordinates use area, length or distance"
 
-io globe_error (c: Ctx, e: Expr) -> i64 effects(read, write, alloc, trap)
+fn globe_error (c: Ctx, e: Expr) -> i64 effects(read, write, alloc, trap)
   fail(c, globe_text(e))
 
-io crs_clash (e: Expr, a: bytes, b: bytes) -> bytes effects(read, write, alloc, trap)
+fn crs_clash (e: Expr, a: bytes, b: bytes) -> bytes effects(read, write, alloc, trap)
   fmt "the geometries in `{ex_text(e):s}` have different coordinate systems, {crs_name(a):s} and {crs_name(b):s}"
 
-# Annotate `e` and its children with types, given the columns in scope.
-io ex_type (c: Ctx, e: Expr, cols: Vec<Col>) -> i64 effects(read, write, alloc, trap)
+// Annotate `e` and its children with types, given the columns in scope.
+fn ex_type (c: Ctx, e: Expr, cols: Vec<Col>) -> i64 effects(read, write, alloc, trap)
   if e.kind == Ex.Lit; return 1; end
   if e.kind == Ex.Col
     k = cols_find(cols, e.name)
@@ -294,7 +294,7 @@ io ex_type (c: Ctx, e: Expr, cols: Vec<Col>) -> i64 effects(read, write, alloc, 
   b = if e.args.len > 1 then e.args[1] else a end
   e.scale = 0
   op = e.op
-  # contains() asks about text or about shapes, whichever it is given.
+  // contains() asks about text or about shapes, whichever it is given.
   if op == Op.Contains && (a.ty == Ty.Geom || b.ty == Ty.Geom)
     op = Op.GeoContains
     e.op = op
@@ -315,7 +315,7 @@ io ex_type (c: Ctx, e: Expr, cols: Vec<Col>) -> i64 effects(read, write, alloc, 
       if fold_text(c, e, 1, 2) == 0 || fold_text(c, e, 2, 1) == 0; return 0; end
       return ex_unify(c, e, e.args[1], e.args[2])
     Op.Coalesce =>
-      # Folded to pairs, so each step only ever sees two arguments.
+      // Folded to pairs, so each step only ever sees two arguments.
       while e.args.len > 2
         last = vec_pop(e.args)
         prev = vec_pop(e.args)
@@ -345,7 +345,7 @@ io ex_type (c: Ctx, e: Expr, cols: Vec<Col>) -> i64 effects(read, write, alloc, 
   end
   1
 
-io ag_type (c: Ctx, e: Expr) -> i64 effects(read, write, alloc, trap)
+fn ag_type (c: Ctx, e: Expr) -> i64 effects(read, write, alloc, trap)
   e.crs = 0
   if e.op == Ag.Count || e.op == Ag.Nunique; return set_ty(e, Ty.Int, 0); end
   a = e.args[0]

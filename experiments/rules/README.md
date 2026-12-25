@@ -7,7 +7,7 @@ You write a rule as a function, with the values it accepts and what must always 
 
 1. **It is checked** on every input it accepts, not on examples: 11 million cases in about 35 milliseconds.
 2. **It runs on your data** as the same machine code that was checked. A value outside the checked range is an error.
-3. **It ships as one file** of about 750 KB, that contains its own source.
+3. **It ships as one file** of about 470 KB, that contains its own source.
 4. **It can prove itself.** Anyone can rebuild a program from the source inside and compare the bytes. A program whose
    machine code was changed is exposed.
 
@@ -47,13 +47,13 @@ BROKEN   nobody earns less than before
 ## Writing a rule
 
 ```
-# example: commission(gold, 800.00) = 120
-# units: basic|silver|gold, dec(2) -> dec(5)
+// example: commission(gold, 800.00) = 120
+// units: basic|silver|gold, dec(2) -> dec(5)
 fn commission (tier: 0..2, sale: 0..1000000) -> 0..150000000 effects(pure)
   return sale * rate(tier, sale)
 end
 
-# always: a larger sale never earns less
+// always: a larger sale never earns less
 fn larger_is_better (tier: 0..2, sale: 0..999999) -> b1 effects(pure)
   return commission(tier, sale) <= commission(tier, sale + 1)
 end

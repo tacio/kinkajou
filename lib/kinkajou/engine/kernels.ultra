@@ -1,9 +1,9 @@
-# engine/kernels: vectorized kernels. Each works on one batch of i64 cells.
-#
-# `nulls` says whether an input may hold NUL in this batch; the hot arithmetic
-# and comparison kernels take a tighter loop when it is 0. Kernels that can
-# overflow return non-zero to report it, leaving something outside +-MAXV in the
-# offending lanes.
+// engine/kernels: vectorized kernels. Each works on one batch of i64 cells.
+//
+// `nulls` says whether an input may hold NUL in this batch; the hot arithmetic
+// and comparison kernels take a tighter loop when it is 0. Kernels that can
+// overflow return non-zero to report it, leaving something outside +-MAXV in the
+// offending lanes.
 
 use ../base/cell
 use ../base/flt
@@ -15,11 +15,11 @@ use ../core/pool
 use ../core/text
 use ../query/ast
 
-io k_fill (d, v, n) effects(write)
+fn k_fill (d, v, n) effects(write)
   for i in 0..n; ptr_write_i64(d, i << 3, v); end
   0
 
-io k_add (a, b, d, n, nulls) -> i64 effects(read, write)
+fn k_add (a, b, d, n, nulls) -> i64 effects(read, write)
   bad = 0
   for i in 0..n
     x = ptr_read_i64(a, i << 3)
@@ -34,7 +34,7 @@ io k_add (a, b, d, n, nulls) -> i64 effects(read, write)
   end
   bad < 0
 
-io k_sub (a, b, d, n, nulls) -> i64 effects(read, write)
+fn k_sub (a, b, d, n, nulls) -> i64 effects(read, write)
   bad = 0
   for i in 0..n
     x = ptr_read_i64(a, i << 3)
@@ -49,8 +49,8 @@ io k_sub (a, b, d, n, nulls) -> i64 effects(read, write)
   end
   bad < 0
 
-# d = a * b / 10^k, rounded. Small products take one multiply.
-io k_mul (a, b, d, n, k) -> i64 effects(read, write, trap)
+// d = a * b / 10^k, rounded. Small products take one multiply.
+fn k_mul (a, b, d, n, k) -> i64 effects(read, write, trap)
   bad = 0
   for i in 0..n
     x = ptr_read_i64(a, i << 3)
@@ -67,8 +67,8 @@ io k_mul (a, b, d, n, k) -> i64 effects(read, write, trap)
   end
   bad
 
-# d = a * 10^k / b; dividing by zero gives null.
-io k_div (a, b, d, n, k) -> i64 effects(read, write, trap)
+// d = a * 10^k / b; dividing by zero gives null.
+fn k_div (a, b, d, n, k) -> i64 effects(read, write, trap)
   bad = 0
   for i in 0..n
     x = ptr_read_i64(a, i << 3)
@@ -82,8 +82,8 @@ io k_div (a, b, d, n, k) -> i64 effects(read, write, trap)
   end
   bad
 
-# Floored modulo: the result takes the divisor's sign, as in Python and Polars.
-io k_mod (a, b, d, n) effects(read, write, trap)
+// Floored modulo: the result takes the divisor's sign, as in Python and Polars.
+fn k_mod (a, b, d, n) effects(read, write, trap)
   for i in 0..n
     x = ptr_read_i64(a, i << 3)
     y = ptr_read_i64(b, i << 3)
@@ -96,9 +96,9 @@ io k_mod (a, b, d, n) effects(read, write, trap)
   end
   0
 
-# Scale up by 10^k. With `sat`, values that do not fit become larger (or
-# smaller) than every number, which is all a comparison needs to know.
-io k_up (a, d, n, k, sat) -> i64 effects(read, write, trap)
+// Scale up by 10^k. With `sat`, values that do not fit become larger (or
+// smaller) than every number, which is all a comparison needs to know.
+fn k_up (a, d, n, k, sat) -> i64 effects(read, write, trap)
   p = POW10[k]
   lim = MAXV / p
   bad = 0
@@ -116,9 +116,9 @@ io k_up (a, d, n, k, sat) -> i64 effects(read, write, trap)
   end
   bad
 
-# Scale down by 10^k. mode 0 rounds half away from zero, 1 truncates,
-# 2 floors, 3 takes the ceiling.
-io k_down (a, d, n, k, mode) effects(read, write, trap)
+// Scale down by 10^k. mode 0 rounds half away from zero, 1 truncates,
+// 2 floors, 3 takes the ceiling.
+fn k_down (a, d, n, k, mode) effects(read, write, trap)
   p = POW10[k]
   for i in 0..n
     x = ptr_read_i64(a, i << 3)
@@ -135,7 +135,7 @@ io k_down (a, d, n, k, mode) effects(read, write, trap)
   end
   0
 
-io k_neg (a, d, n, only_neg) effects(read, write)
+fn k_neg (a, d, n, only_neg) effects(read, write)
   for i in 0..n
     x = ptr_read_i64(a, i << 3)
     if x != NUL && (only_neg == 0 || x < 0); x = -x; end
@@ -143,10 +143,10 @@ io k_neg (a, d, n, only_neg) effects(read, write)
   end
   0
 
-# ---- floats ---------------------------------------------------------------
+// ---- floats ---------------------------------------------------------------
 
-# Number to float: v / 10^scale, correctly rounded.
-io k_to_f (t, a, d, n, scale) effects(read, write)
+// Number to float: v / 10^scale, correctly rounded.
+fn k_to_f (t, a, d, n, scale) effects(read, write)
   p = P10F[scale]
   for i in 0..n
     x = ptr_read_i64(a, i << 3)
@@ -155,8 +155,8 @@ io k_to_f (t, a, d, n, scale) effects(read, write)
   end
   0
 
-# Float to a decimal with `scale` digits; modes as in f_to_dec.
-io k_from_f (a, d, n, scale, mode) -> i64 effects(read, write)
+// Float to a decimal with `scale` digits; modes as in f_to_dec.
+fn k_from_f (a, d, n, scale, mode) -> i64 effects(read, write)
   bad = 0
   for i in 0..n
     x = ptr_read_i64(a, i << 3)
@@ -168,8 +168,8 @@ io k_from_f (a, d, n, scale, mode) -> i64 effects(read, write)
   end
   bad
 
-# Dividing by zero gives null, as it does for exact numbers.
-io k_farith (a, b, d, n, op) effects(read, write, trap)
+// Dividing by zero gives null, as it does for exact numbers.
+fn k_farith (a, b, d, n, op) effects(read, write, trap)
   for i in 0..n
     x = ptr_read_i64(a, i << 3)
     y = ptr_read_i64(b, i << 3)
@@ -192,7 +192,7 @@ io k_farith (a, b, d, n, op) effects(read, write, trap)
   end
   0
 
-io k_fneg (a, d, n, only_neg) effects(read, write)
+fn k_fneg (a, d, n, only_neg) effects(read, write)
   for i in 0..n
     x = ptr_read_i64(a, i << 3)
     if x != NUL && x != 0 && x != F_NAN && (only_neg == 0 || x < 0); x = x ^ NUL; end
@@ -200,8 +200,8 @@ io k_fneg (a, d, n, only_neg) effects(read, write)
   end
   0
 
-# Square root; null below zero.
-io k_sqrt (a, d, n) effects(read, write)
+// Square root; null below zero.
+fn k_sqrt (a, d, n) effects(read, write)
   for i in 0..n
     x = ptr_read_i64(a, i << 3)
     if x != NUL; x = if x < 0 then NUL else fsqrt(x) end; end
@@ -209,7 +209,7 @@ io k_sqrt (a, d, n) effects(read, write)
   end
   0
 
-io k_parse_f (t, a, d, n) effects(read, write, alloc, trap)
+fn k_parse_f (t, a, d, n) effects(read, write, alloc, trap)
   for i in 0..n
     x = ptr_read_i64(a, i << 3)
     if x != NUL
@@ -220,10 +220,10 @@ io k_parse_f (t, a, d, n) effects(read, write, alloc, trap)
   end
   0
 
-# ---- dates and times ------------------------------------------------------
+// ---- dates and times ------------------------------------------------------
 
-# Date to midnight of that day; `sat` as in k_up.
-io k_date_time (a, d, n, scale, sat) -> i64 effects(read, write, trap)
+// Date to midnight of that day; `sat` as in k_up.
+fn k_date_time (a, d, n, scale, sat) -> i64 effects(read, write, trap)
   p = DAY * POW10[scale]
   lim = MAXV / p
   bad = 0
@@ -241,7 +241,7 @@ io k_date_time (a, d, n, scale, sat) -> i64 effects(read, write, trap)
   end
   bad
 
-io k_time_date (a, d, n, scale) effects(read, write, trap)
+fn k_time_date (a, d, n, scale) effects(read, write, trap)
   p = DAY * POW10[scale]
   for i in 0..n
     x = ptr_read_i64(a, i << 3)
@@ -250,8 +250,8 @@ io k_time_date (a, d, n, scale) effects(read, write, trap)
   end
   0
 
-# Text to Date (scale -1) or Time; null when it is not one.
-io k_parse_time (a, d, n, scale) effects(read, write, trap)
+// Text to Date (scale -1) or Time; null when it is not one.
+fn k_parse_time (a, d, n, scale) effects(read, write, trap)
   for i in 0..n
     x = ptr_read_i64(a, i << 3)
     if x != NUL; x = if scale < 0 then date_parse(sv_ptr(x), sv_len(x)) else time_parse(sv_ptr(x), sv_len(x), scale) end; end
@@ -259,8 +259,8 @@ io k_parse_time (a, d, n, scale) effects(read, write, trap)
   end
   0
 
-# year, month, day or hour of a Date (scale -1) or a Time.
-io k_part (a, d, n, op, scale) effects(read, write, trap)
+// year, month, day or hour of a Date (scale -1) or a Time.
+fn k_part (a, d, n, op, scale) effects(read, write, trap)
   p = if scale < 0 then 1 else DAY * POW10[scale] end
   last = NUL
   c = 0
@@ -271,7 +271,7 @@ io k_part (a, d, n, op, scale) effects(read, write, trap)
       day = if scale < 0 then x else floor_div(x, p) end
       if op == Op.Hour; r = (x - day * p) / (p / 24)
       else
-        # Neighbouring rows are often from the same day.
+        // Neighbouring rows are often from the same day.
         if day != last
           c = civil(day)
           last = day
@@ -283,11 +283,11 @@ io k_part (a, d, n, op, scale) effects(read, write, trap)
   end
   0
 
-# Overflow inside a lazy branch marks its lane OVF instead of failing the query.
-# The next two carry the marks along; kernels themselves never see one.
+// Overflow inside a lazy branch marks its lane OVF instead of failing the query.
+// The next two carry the marks along; kernels themselves never see one.
 
-# Copy operand `a` with marked lanes nulled, noting them in the mask `m`.
-io k_lift (a, d, m, n) -> i64 effects(read, write)
+// Copy operand `a` with marked lanes nulled, noting them in the mask `m`.
+fn k_lift (a, d, m, n) -> i64 effects(read, write)
   for i in 0..n
     x = ptr_read_i64(a, i << 3)
     if x == OVF
@@ -298,9 +298,9 @@ io k_lift (a, d, m, n) -> i64 effects(read, write)
   end
   d
 
-# Mark every lane of d that overflowed just now or had a marked operand, and
-# say whether any is marked. `and` and `or` keep a result the good side decides.
-io k_settle (d, m, n, bad, logic) -> i64 effects(read, write)
+// Mark every lane of d that overflowed just now or had a marked operand, and
+// say whether any is marked. `and` and `or` keep a result the good side decides.
+fn k_settle (d, m, n, bad, logic) -> i64 effects(read, write)
   any = 0
   for i in 0..n
     x = ptr_read_i64(d, i << 3)
@@ -313,9 +313,9 @@ io k_settle (d, m, n, bad, logic) -> i64 effects(read, write)
   end
   any
 
-# ---- comparisons: op is Op.Eq .. Op.Le (callers swap operands for > and >=)
+// ---- comparisons: op is Op.Eq .. Op.Le (callers swap operands for > and >=)
 
-io k_cmp (a, b, d, n, op, nulls) effects(read, write)
+fn k_cmp (a, b, d, n, op, nulls) effects(read, write)
   if nulls
     for i in 0..n
       x = ptr_read_i64(a, i << 3)
@@ -339,8 +339,8 @@ io k_cmp (a, b, d, n, op, nulls) effects(read, write)
   end
   0
 
-# NaN is equal to itself and above everything else, as when sorting.
-io k_cmp_f (a, b, d, n, op) effects(read, write)
+// NaN is equal to itself and above everything else, as when sorting.
+fn k_cmp_f (a, b, d, n, op) effects(read, write)
   for i in 0..n
     x = ptr_read_i64(a, i << 3)
     y = ptr_read_i64(b, i << 3)
@@ -354,7 +354,7 @@ io k_cmp_f (a, b, d, n, op) effects(read, write)
   end
   0
 
-io k_cmp_str (a, b, d, n, op) effects(read, write)
+fn k_cmp_str (a, b, d, n, op) effects(read, write)
   for i in 0..n
     x = ptr_read_i64(a, i << 3)
     y = ptr_read_i64(b, i << 3)
@@ -370,9 +370,9 @@ io k_cmp_str (a, b, d, n, op) effects(read, write)
   end
   0
 
-# ---- three-valued logic ---------------------------------------------------
+// ---- three-valued logic ---------------------------------------------------
 
-io k_and (a, b, d, n) effects(read, write)
+fn k_and (a, b, d, n) effects(read, write)
   for i in 0..n
     x = ptr_read_i64(a, i << 3)
     y = ptr_read_i64(b, i << 3)
@@ -381,7 +381,7 @@ io k_and (a, b, d, n) effects(read, write)
   end
   0
 
-io k_or (a, b, d, n) effects(read, write)
+fn k_or (a, b, d, n) effects(read, write)
   for i in 0..n
     x = ptr_read_i64(a, i << 3)
     y = ptr_read_i64(b, i << 3)
@@ -390,7 +390,7 @@ io k_or (a, b, d, n) effects(read, write)
   end
   0
 
-io k_not (a, d, n) effects(read, write)
+fn k_not (a, d, n) effects(read, write)
   for i in 0..n
     x = ptr_read_i64(a, i << 3)
     if x != NUL; x = 1 - x; end
@@ -398,11 +398,11 @@ io k_not (a, d, n) effects(read, write)
   end
   0
 
-io k_is_null (a, d, n) effects(read, write)
+fn k_is_null (a, d, n) effects(read, write)
   for i in 0..n; ptr_write_i64(d, i << 3, ptr_read_i64(a, i << 3) == NUL); end
   0
 
-io k_coalesce (a, b, d, n) effects(read, write)
+fn k_coalesce (a, b, d, n) effects(read, write)
   for i in 0..n
     x = ptr_read_i64(a, i << 3)
     if x == NUL; x = ptr_read_i64(b, i << 3); end
@@ -410,16 +410,16 @@ io k_coalesce (a, b, d, n) effects(read, write)
   end
   0
 
-io k_if (c, a, b, d, n) effects(read, write)
+fn k_if (c, a, b, d, n) effects(read, write)
   for i in 0..n
     s = if ptr_read_i64(c, i << 3) == 1 then a else b end
     ptr_write_i64(d, i << 3, ptr_read_i64(s, i << 3))
   end
   0
 
-# ---- text -----------------------------------------------------------------
+// ---- text -----------------------------------------------------------------
 
-io k_concat (w: Worker, a, b, d, n) effects(read, write, alloc)
+fn k_concat (w: Worker, a, b, d, n) effects(read, write, alloc)
   for i in 0..n
     x = ptr_read_i64(a, i << 3)
     y = ptr_read_i64(b, i << 3)
@@ -436,7 +436,7 @@ io k_concat (w: Worker, a, b, d, n) effects(read, write, alloc)
   end
   0
 
-io k_case (w: Worker, a, d, n, lo) effects(read, write, alloc)
+fn k_case (w: Worker, a, d, n, lo) effects(read, write, alloc)
   for i in 0..n
     x = ptr_read_i64(a, i << 3)
     if x != NUL
@@ -454,7 +454,7 @@ io k_case (w: Worker, a, d, n, lo) effects(read, write, alloc)
   end
   0
 
-io k_find (a, b, d, n, op) effects(read, write)
+fn k_find (a, b, d, n, op) effects(read, write)
   for i in 0..n
     x = ptr_read_i64(a, i << 3)
     y = ptr_read_i64(b, i << 3)
@@ -474,9 +474,9 @@ io k_find (a, b, d, n, op) effects(read, write)
   end
   0
 
-# slice(s, start, len): byte positions, 0-based; a negative start counts from
-# the end. Shares the source bytes.
-io k_slice (w: Worker, a, s, l, d, n) effects(read, write, alloc)
+// slice(s, start, len): byte positions, 0-based; a negative start counts from
+// the end. Shares the source bytes.
+fn k_slice (w: Worker, a, s, l, d, n) effects(read, write, alloc)
   for i in 0..n
     x = ptr_read_i64(a, i << 3)
     if x != NUL
@@ -496,7 +496,7 @@ io k_slice (w: Worker, a, s, l, d, n) effects(read, write, alloc)
   end
   0
 
-io k_trim (w: Worker, a, d, n) effects(read, write, alloc)
+fn k_trim (w: Worker, a, d, n) effects(read, write, alloc)
   for i in 0..n
     x = ptr_read_i64(a, i << 3)
     if x != NUL
@@ -513,7 +513,7 @@ io k_trim (w: Worker, a, d, n) effects(read, write, alloc)
   end
   0
 
-io k_len (a, d, n) effects(read, write)
+fn k_len (a, d, n) effects(read, write)
   for i in 0..n
     x = ptr_read_i64(a, i << 3)
     if x != NUL; x = sv_len(x); end
@@ -521,8 +521,8 @@ io k_len (a, d, n) effects(read, write)
   end
   0
 
-# Two digits (or `k`) at offset `at` of an ISO date or timestamp, else null.
-io k_date (a, d, n, at, k) effects(read, write)
+// Two digits (or `k`) at offset `at` of an ISO date or timestamp, else null.
+fn k_date (a, d, n, at, k) effects(read, write)
   for i in 0..n
     x = ptr_read_i64(a, i << 3)
     r = NUL
@@ -546,7 +546,7 @@ io k_date (a, d, n, at, k) effects(read, write)
   end
   0
 
-io k_to_str (w: Worker, a, d, n, ty, scale) effects(read, write, alloc, trap)
+fn k_to_str (w: Worker, a, d, n, ty, scale) effects(read, write, alloc, trap)
   b = w.text
   for i in 0..n
     x = ptr_read_i64(a, i << 3)
@@ -561,8 +561,8 @@ io k_to_str (w: Worker, a, d, n, ty, scale) effects(read, write, alloc, trap)
   end
   0
 
-# Parse text as a number at `scale`; anything unparsable becomes null.
-io k_parse (w: Worker, a, d, n, scale, trunc) effects(read, write, trap)
+// Parse text as a number at `scale`; anything unparsable becomes null.
+fn k_parse (w: Worker, a, d, n, scale, trunc) effects(read, write, trap)
   o = w.num
   for i in 0..n
     x = ptr_read_i64(a, i << 3)
@@ -582,10 +582,10 @@ io k_parse (w: Worker, a, d, n, scale, trunc) effects(read, write, trap)
   end
   0
 
-# ---- selection ------------------------------------------------------------
+// ---- selection ------------------------------------------------------------
 
-# Positions where the condition holds; null counts as false.
-io k_select (c, sel, n) -> i64 effects(read, write)
+// Positions where the condition holds; null counts as false.
+fn k_select (c, sel, n) -> i64 effects(read, write)
   m = 0
   for i in 0..n
     ptr_write_i64(sel, m << 3, i)
@@ -593,18 +593,18 @@ io k_select (c, sel, n) -> i64 effects(read, write)
   end
   m
 
-io k_gather (src, sel, dst, m) effects(read, write)
+fn k_gather (src, sel, dst, m) effects(read, write)
   for i in 0..m
     ptr_write_i64(dst, i << 3, ptr_read_i64(src, ptr_read_i64(sel, i << 3) << 3))
   end
   0
 
-# ---- hashing --------------------------------------------------------------
+// ---- hashing --------------------------------------------------------------
 
 const SEED = 0x2545F4914F6CDD1D
 
-# Fold one key column into the row hashes.
-io hash_col (k, hs, n, ty) effects(read, write)
+// Fold one key column into the row hashes.
+fn hash_col (k, hs, n, ty) effects(read, write)
   if is_view(ty)
     for i in 0..n; ptr_write_i64(hs, i << 3, hash_mix(ptr_read_i64(hs, i << 3), sv_hash(ptr_read_i64(k, i << 3)))); end
   else

@@ -1,0 +1,93 @@
+diff --git a/lib/compiler/ir.ultra b/lib/compiler/ir.ultra
+index d47e0b6..b2dc1dd 100644
+--- a/lib/compiler/ir.ultra
++++ b/lib/compiler/ir.ultra
+@@ -17145,6 +17145,19 @@ fn __u_check_effects (c:__UComp) effects(read,write,alloc)
+   lines:vec = c.fn_hdr_line
+   code:vec = c.code
+   nf = c.fn_count
++  // An indirect call can reach any function whose address is taken, so it needs
++  // what all of them need together, and at least what it always did.
++  via_ref = 7
++  for f in 0..nf
++    pc = starts[f]
++    while pc < ends[f]
++      if code[pc] == 60 && code[pc + 3] == 1
++        ref_to = code[pc + 2]
++        if ref_to >= 0 && ref_to < nf && bounds[ref_to] > 0; via_ref = via_ref | (bounds[ref_to] - 1); end
++      end
++      pc += 4
++    end
++  end
+   for f in 0..nf
+     st = starts[f]
+     en = ends[f]
+@@ -17203,16 +17216,13 @@ fn __u_check_effects (c:__UComp) effects(read,write,alloc)
+         end
+       elif op == 60 && b == 1
+         if a < 0 || a >= nf; return __u_effect_error c f 7 -1 -1; end
+-        required = bounds[a] - 1
+-        if required < 0 || (required & 7) != required
+-          return __u_effect_error c f 7 required a
+-        end
++        if bounds[a] - 1 < 0; return __u_effect_error c f 7 -1 a; end
+       elif op == 60 && b == 2
+         if a < 0 || a >= nf || (bounds[a] - 1) < 0
+           return __u_effect_error c f allowed -1 -1
+         end
+       elif is_test == 0 && (op > 30 || op < 0)
+-        required = __u_op_effects op a
++        required = if op == 64 then via_ref else __u_op_effects op a end
+         if (required & allowed) != required
+           return __u_effect_error c f allowed required -1
+         end
+diff --git a/tests/lang/fn_refs_any_effect.ultra b/tests/lang/fn_refs_any_effect.ultra
+new file mode 100644
+index 0000000..b5da0c8
+--- /dev/null
++++ b/tests/lang/fn_refs_any_effect.ultra
+@@ -0,0 +1,44 @@
++// References to functions with any effects (linux-x86_64).
++//   ultra test tests/lang/fn_refs_any_effect.ultra
++
++struct Shape2 (area, side)
++
++fn sum4 (a, b, c, d) effects(pure)
++  a + b * 10 + c * 100 + d * 1000
++
++fn square_area (s: Shape2) effects(read)
++  s.side * s.side
++
++fn say (fd, n) effects(read, write, alloc, io, trap)
++  io_write(fd, "") + 100 / n
++
++fn twice (f, x) effects(read, write, alloc, io, trap)
++  call_ind(f, call_ind(f, x, 5), 5)
++
++fn fib (self, n) effects(read, write, alloc, io, trap)
++  if n < 2; return n; end
++  call_ind(self, self, n - 1) + call_ind(self, self, n - 2)
++
++test references_may_do_io
++  assert_eq(call_ind(fn_ref(say), 1, 5), 20)
++  assert_eq(twice(fn_ref(say), 1), 20)
++  assert_eq(call_ind(fn_ref(sum4), 1, 2, 3, 4), 4321)
++  s = alloc Shape2
++  s.side = 7
++  s.area = fn_ref(square_area)
++  assert_eq(call_ind(s.area, s), 49)
++end
++
++test values_survive_calls_through_references
++  total = 0
++  f = fn_ref(sum4)
++  a = 3
++  b = 5
++  c = 7
++  for i in 0..1000
++    total += call_ind(f, i, a, b, c) + a - b + c
++  end
++  assert_eq(total, 499500 + 1000 * (30 + 500 + 7000 + 5))
++  assert_eq(a * b * c, 105)
++  assert_eq(fib(fn_ref(fib), 20), 6765)
++end

@@ -1,71 +1,71 @@
-# format/flatbuf: just enough FlatBuffers for the metadata of Arrow.
+// format/flatbuf: just enough FlatBuffers for the metadata of Arrow.
 
 use ../base/mem
 
-# ---- reading --------------------------------------------------------------
+// ---- reading --------------------------------------------------------------
 
-# The message being read. Addresses outside lo..hi set `bad` and read as zero.
+// The message being read. Addresses outside lo..hi set `bad` and read as zero.
 struct Fb
   lo: i64
   hi: i64
   bad: i64
   zero: i64
-  # length of the vector or string just read
+  // length of the vector or string just read
   n: i64
 end
 
-io fb_new (p, n) -> Fb effects(write, alloc)
+fn fb_new (p, n) -> Fb effects(write, alloc)
   b = alloc Fb
   b.lo = p
   b.hi = p + n
   b.zero = buf_alloc(16)
   b
 
-io fb_ok (b: Fb, p, n) -> i64 effects(read, write)
+fn fb_ok (b: Fb, p, n) -> i64 effects(read, write)
   if p >= b.lo && n >= 0 && n <= b.hi - p; return p; end
   b.bad = 1
   b.zero
 
-io fb_u32 (b: Fb, p) -> i64 effects(read, write)
+fn fb_u32 (b: Fb, p) -> i64 effects(read, write)
   rd_u32(fb_ok(b, p, 4), 0)
 
-io fb_u16 (b: Fb, p) -> i64 effects(read, write)
+fn fb_u16 (b: Fb, p) -> i64 effects(read, write)
   p = fb_ok(b, p, 2)
   ptr_read_u8(p, 0) | (ptr_read_u8(p, 1) << 8)
 
-# Address of field i of the table at t, or 0 when it has its default.
-io fb_at (b: Fb, t, i) -> i64 effects(read, write)
+// Address of field i of the table at t, or 0 when it has its default.
+fn fb_at (b: Fb, t, i) -> i64 effects(read, write)
   if t == 0; return 0; end
   v = t - ptr_read_i32(fb_ok(b, t, 4), 0)
   if 4 + 2 * i >= fb_u16(b, v); return 0; end
   off = fb_u16(b, v + 4 + 2 * i)
   if off == 0 then 0 else t + off end
 
-io fb_i64 (b: Fb, t, i) -> i64 effects(read, write)
+fn fb_i64 (b: Fb, t, i) -> i64 effects(read, write)
   p = fb_at(b, t, i)
   if p == 0 then 0 else ptr_read_i64(fb_ok(b, p, 8), 0) end
 
-io fb_i32 (b: Fb, t, i, def) -> i64 effects(read, write)
+fn fb_i32 (b: Fb, t, i, def) -> i64 effects(read, write)
   p = fb_at(b, t, i)
   if p == 0 then def else ptr_read_i32(fb_ok(b, p, 4), 0) end
 
-io fb_i16 (b: Fb, t, i, def) -> i64 effects(read, write)
+fn fb_i16 (b: Fb, t, i, def) -> i64 effects(read, write)
   p = fb_at(b, t, i)
   if p == 0 then def else fb_u16(b, p) end
 
-io fb_i8 (b: Fb, t, i, def) -> i64 effects(read, write)
+fn fb_i8 (b: Fb, t, i, def) -> i64 effects(read, write)
   p = fb_at(b, t, i)
   if p == 0 then def else ptr_read_u8(fb_ok(b, p, 1), 0) end
 
-io fb_ref (b: Fb, p) -> i64 effects(read, write)
+fn fb_ref (b: Fb, p) -> i64 effects(read, write)
   if p == 0; return 0; end
   p + fb_u32(b, p)
 
-io fb_table (b: Fb, t, i) -> i64 effects(read, write)
+fn fb_table (b: Fb, t, i) -> i64 effects(read, write)
   fb_ref(b, fb_at(b, t, i))
 
-# First element of a vector whose elements take `size` bytes; its length in b.n.
-io fb_vec (b: Fb, t, i, size) -> i64 effects(read, write)
+// First element of a vector whose elements take `size` bytes; its length in b.n.
+fn fb_vec (b: Fb, t, i, size) -> i64 effects(read, write)
   p = fb_table(b, t, i)
   b.n = 0
   if p == 0; return 0; end
@@ -77,25 +77,25 @@ io fb_vec (b: Fb, t, i, size) -> i64 effects(read, write)
   b.n = n
   p + 4
 
-io fb_str (b: Fb, t, i) -> bytes effects(read, write, alloc)
+fn fb_str (b: Fb, t, i) -> bytes effects(read, write, alloc)
   p = fb_vec(b, t, i, 1)
   if p == 0; return fmt ""; end
   str_dup(p, b.n)
 
-# ---- writing --------------------------------------------------------------
+// ---- writing --------------------------------------------------------------
 
-#
-# Written front to back: a table comes before what it refers to, and each
-# reference is filled in when its target is placed. All fields take eight bytes,
-# which keeps everything aligned.
+//
+// Written front to back: a table comes before what it refers to, and each
+// reference is filled in when its target is placed. All fields take eight bytes,
+// which keeps everything aligned.
 
-io fw_align (b: bytes) effects(read, write, alloc)
+fn fw_align (b: bytes) effects(read, write, alloc)
   while (b.len & 7) != 0; bytes_push_u8(b, 0); end
   0
 
-# Start a table with fields 0..n-1, of which those in the bit mask `has` are
-# present. Returns its position.
-io fw_table (b: bytes, n, has) -> i64 effects(read, write, alloc)
+// Start a table with fields 0..n-1, of which those in the bit mask `has` are
+// present. Returns its position.
+fn fw_table (b: bytes, n, has) -> i64 effects(read, write, alloc)
   fw_align(b)
   v = b.len
   bytes_push_u8(b, 4 + 2 * n)
@@ -113,28 +113,28 @@ io fw_table (b: bytes, n, has) -> i64 effects(read, write, alloc)
   for i in 0..n; put_u64(b, 0); end
   t
 
-io fw_set (b: bytes, t, i, v) effects(read, write)
+fn fw_set (b: bytes, t, i, v) effects(read, write)
   ptr_write_i64(bytes_ptr(b), t + 8 + 8 * i, v)
   0
 
-# Let the reference at position `at` point here.
-io fw_here (b: bytes, at) effects(read, write)
+// Let the reference at position `at` point here.
+fn fw_here (b: bytes, at) effects(read, write)
   ptr_write_i32(bytes_ptr(b), at, b.len - at)
   0
 
-io fw_link (b: bytes, t, i) effects(read, write, alloc)
+fn fw_link (b: bytes, t, i) effects(read, write, alloc)
   fw_align(b)
   fw_here(b, t + 8 + 8 * i)
 
-io fw_str (b: bytes, t, i, p, n) effects(read, write, alloc)
+fn fw_str (b: bytes, t, i, p, n) effects(read, write, alloc)
   fw_link(b, t, i)
   put_u32(b, n)
   bytes_push(b, p, n)
   bytes_push_u8(b, 0)
   0
 
-# A vector of n references, to be filled in; returns the position of the first.
-io fw_refs (b: bytes, t, i, n) -> i64 effects(read, write, alloc)
+// A vector of n references, to be filled in; returns the position of the first.
+fn fw_refs (b: bytes, t, i, n) -> i64 effects(read, write, alloc)
   fw_link(b, t, i)
   put_u32(b, n)
   at = b.len
@@ -142,15 +142,15 @@ io fw_refs (b: bytes, t, i, n) -> i64 effects(read, write, alloc)
   fw_align(b)
   at
 
-# A vector of n elements of 8-byte words, whose length goes right before them.
-io fw_words (b: bytes, t, i, n) effects(read, write, alloc)
+// A vector of n elements of 8-byte words, whose length goes right before them.
+fn fw_words (b: bytes, t, i, n) effects(read, write, alloc)
   fw_align(b)
   put_u32(b, 0)
   fw_here(b, t + 8 + 8 * i)
   put_u32(b, n)
   0
 
-io fw_ref_table (b: bytes, at, n, has) -> i64 effects(read, write, alloc)
+fn fw_ref_table (b: bytes, at, n, has) -> i64 effects(read, write, alloc)
   e = fw_table(b, n, has)
   ptr_write_i32(bytes_ptr(b), at, e - at)
   e

@@ -1,4 +1,4 @@
-# engine/geo_join: the spatial join.
+// engine/geo_join: the spatial join.
 
 use ../base/cell
 use ../base/flt
@@ -18,9 +18,9 @@ use ./rtree
 struct SpatialT
   op: i64
   dist: i64
-  # register of the left side
+  // register of the left side
   lkey: i64
-  # right side: its cells, decoded shapes for the big ones, and the tree
+  // right side: its cells, decoded shapes for the big ones, and the tree
   n: i64
   cells: i64
   prep: i64
@@ -30,8 +30,8 @@ struct SpatialT
   bad: i64
 end
 
-# Boxes and decoded shapes of the right side.
-io job_geo_prep (w: Worker, s: SpatialT) effects(read, write, alloc, io, trap)
+// Boxes and decoded shapes of the right side.
+fn job_geo_prep (w: Worker, s: SpatialT) effects(read, write, alloc, io, trap)
   g = w.geo
   while 1
     lo = claim(w) * 256
@@ -50,7 +50,7 @@ io job_geo_prep (w: Worker, s: SpatialT) effects(read, write, alloc, io, trap)
       ptr_write_i64(q, 8, sh.y0)
       ptr_write_i64(q, 16, sh.x1)
       ptr_write_i64(q, 24, sh.y1)
-      # Decoding a few corners on the fly is cheap; keep the rest ready.
+      // Decoding a few corners on the fly is cheap; keep the rest ready.
       if sh.n >= 24 && geo_type(p) != Gt.Collection
         ptr_write_i64(s.prep, i << 3, sh)
         shape_index(sh)
@@ -60,15 +60,15 @@ io job_geo_prep (w: Worker, s: SpatialT) effects(read, write, alloc, io, trap)
   end
   0
 
-io spatial_build (p: Pool, s: SpatialT) effects(read, write, alloc, io, state, trap)
+fn spatial_build (p: Pool, s: SpatialT) effects(read, write, alloc, io, state, trap)
   s.prep = buf_alloc(s.n * 8 + 8)
   s.boxes = buf_alloc(s.n * 32 + 32)
   par_run(p, fn_ref(job_geo_prep), s, s.n < 512)
   s.tree = tree_build(p, s.boxes, s.n)
   0
 
-# Rows on the right that match left cell v, in ascending order.
-io spatial_hits (w: Worker, s: SpatialT, v, hits: vec) effects(read, write, alloc, trap)
+// Rows on the right that match left cell v, in ascending order.
+fn spatial_hits (w: Worker, s: SpatialT, v, hits: vec) effects(read, write, alloc, trap)
   vec_clear(hits)
   if v == NUL || s.tree.n == 0; return 0; end
   g = w.geo
@@ -98,7 +98,7 @@ io spatial_hits (w: Worker, s: SpatialT, v, hits: vec) effects(read, write, allo
       end
       return 0
     end
-    # Degrees of latitude, a touch generous; longitudes shrink towards the poles.
+    // Degrees of latitude, a touch generous; longitudes shrink towards the poles.
     dy = fmul(fdiv(s.dist, fmul(EARTH, F_RAD)), 0x3FF0000010000000)
     far = fadd(far, dy)
     dx = F_360
@@ -107,13 +107,13 @@ io spatial_hits (w: Worker, s: SpatialT, v, hits: vec) effects(read, write, allo
     x1 = fadd(x1, dx)
     y0 = fsub(y0, dy)
     y1 = fadd(y1, dy)
-    # The far side of the date line is close by.
+    // The far side of the date line is close by.
     if flt(x0, F_180 ^ NUL); tree_find(t, top, 0, t.cnt[top], fadd(x0, F_360), y0, fadd(x1, F_360), y1, hits); end
     if flt(F_180, x1); tree_find(t, top, 0, t.cnt[top], fsub(x0, F_360), y0, fsub(x1, F_360), y1, hits); end
   end
   tree_find(t, top, 0, t.cnt[top], x0, y0, x1, y1, hits)
   if hits.len == 0; return 0; end
-  # contains(left, right) asks whether right is within left, over and over.
+  // contains(left, right) asks whether right is within left, over and over.
   turn = s.op == Op.GeoContains
   own: Shape = 0
   if turn && hits.len > 4 && geo_type(p) != Gt.Collection
@@ -138,7 +138,7 @@ io spatial_hits (w: Worker, s: SpatialT, v, hits: vec) effects(read, write, allo
   end
   vec_trunc(hits, m)
   vec_sort(hits)
-  # Two boxes across the date line can find a row twice.
+  // Two boxes across the date line can find a row twice.
   k = 0
   for i in 0..m
     if k == 0 || hits[k - 1] != hits[i]
@@ -149,9 +149,9 @@ io spatial_hits (w: Worker, s: SpatialT, v, hits: vec) effects(read, write, allo
   vec_trunc(hits, k)
   0
 
-# Compile a spatial join: build the tree over the right side and emit the probe.
-# The right side has run already.
-io geo_join_add (st: Stage, nd: Node) -> i64 effects(read, write, alloc, io, state, trap)
+// Compile a spatial join: build the tree over the right side and emit the probe.
+// The right side has run already.
+fn geo_join_add (st: Stage, nd: Node) -> i64 effects(read, write, alloc, io, state, trap)
   c = st.c
   s = alloc SpatialT
   s.op = nd.geo.op
@@ -164,16 +164,16 @@ io geo_join_add (st: Stage, nd: Node) -> i64 effects(read, write, alloc, io, sta
   s.lkey = env_find(st.env, nd.keys[0].name).reg
   join_emit(st, nd, fn_ref(geo_probe), s)
 
-# Match the batch in the spatial join at `pc` and run the rest of the program on
-# the pairs, like join_probe.
-io geo_probe (w: Worker, st: Stage, pc, n) effects(read, write, alloc, io, state, trap)
+// Match the batch in the spatial join at `pc` and run the rest of the program on
+// the pairs, like join_probe.
+fn geo_probe (w: Worker, st: Stage, pc, n) effects(read, write, alloc, io, state, trap)
   j: Join = st.prog[pc].join
   s: SpatialT = j.side
   regs = w.regs
   cells = regs[s.lkey]
   l = regs[j.rl]
-  # Lists to use again. A second spatial join further down must not touch the hits
-  # of this one, so it takes another.
+  // Lists to use again. A second spatial join further down must not touch the hits
+  // of this one, so it takes another.
   if w.hits == 0; w.hits = vec_new(4); end
   spare: vec = w.hits
   hits: vec = if spare.len > 0 then vec_pop(spare) else vec_new(64) end

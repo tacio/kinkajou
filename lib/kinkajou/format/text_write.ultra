@@ -1,4 +1,4 @@
-# format/text_write: frames as CSV, JSON lines, and tables for people.
+// format/text_write: frames as CSV, JSON lines, and tables for people.
 
 use ../base/cell
 use ../base/flt
@@ -9,14 +9,14 @@ use ../core/frame
 use ../core/text
 use ./out
 
-io cell_put (o: Out, b: bytes, k: Col, i) effects(read, write, alloc, trap)
+fn cell_put (o: Out, b: bytes, k: Col, i) effects(read, write, alloc, trap)
   v = ptr_read_i64(k.data, i << 3)
   if v != NUL; val_put(b, v, k.ty, k.scale, o.p10, o.num); end
   0
 
-# ---- CSV ------------------------------------------------------------------
+// ---- CSV ------------------------------------------------------------------
 
-io csv_quote (b: bytes, p, n, force) effects(read, write, alloc)
+fn csv_quote (b: bytes, p, n, force) effects(read, write, alloc)
   need = force
   for i in 0..n
     c = ptr_read_u8(p, i)
@@ -35,7 +35,7 @@ io csv_quote (b: bytes, p, n, force) effects(read, write, alloc)
   bytes_push_u8(b, '"')
   0
 
-io write_csv (fr: Frame, o: Out) effects(read, write, alloc, io, trap)
+fn write_csv (fr: Frame, o: Out) effects(read, write, alloc, io, trap)
   b = o.b
   cols = fr.cols
   for c in 0..cols.len
@@ -49,10 +49,10 @@ io write_csv (fr: Frame, o: Out) effects(read, write, alloc, io, trap)
       k = cols[c]
       v = ptr_read_i64(k.data, i << 3)
       if k.ty == Ty.Str && v != NUL
-        # Quote "" so it reads back as text, not as a missing value.
+        // Quote "" so it reads back as text, not as a missing value.
         csv_quote(b, sv_ptr(v), sv_len(v), sv_len(v) == 0)
       elif v == NUL && cols.len == 1
-        # A bare empty line would be skipped as blank.
+        // A bare empty line would be skipped as blank.
         bytes_push(b, "\"\"")
       elif k.ty == Ty.Geom && v != NUL
         push_z(b, "\"")
@@ -67,9 +67,9 @@ io write_csv (fr: Frame, o: Out) effects(read, write, alloc, io, trap)
   end
   out_flush(o)
 
-# ---- JSON lines -----------------------------------------------------------
+// ---- JSON lines -----------------------------------------------------------
 
-io json_str (b: bytes, p, n) effects(read, write, alloc)
+fn json_str (b: bytes, p, n) effects(read, write, alloc)
   bytes_push_u8(b, '"')
   for i in 0..n
     c = ptr_read_u8(p, i)
@@ -92,7 +92,7 @@ io json_str (b: bytes, p, n) effects(read, write, alloc)
   bytes_push_u8(b, '"')
   0
 
-io json_cell (o: Out, b: bytes, k: Col, i) effects(read, write, alloc, trap)
+fn json_cell (o: Out, b: bytes, k: Col, i) effects(read, write, alloc, trap)
   v = ptr_read_i64(k.data, i << 3)
   if v == NUL
     bytes_push(b, "null")
@@ -101,7 +101,7 @@ io json_cell (o: Out, b: bytes, k: Col, i) effects(read, write, alloc, trap)
   elif k.ty == Ty.Geom
     geojson_put(b, o.p10, sv_ptr(v), o.num)
   elif k.ty == Ty.Float && (v & F_ABS) >= F_INF
-    # JSON has no way to write these.
+    // JSON has no way to write these.
     bytes_push(b, "null")
   elif k.ty >= Ty.Date
     bytes_push_u8(b, '"')
@@ -112,7 +112,7 @@ io json_cell (o: Out, b: bytes, k: Col, i) effects(read, write, alloc, trap)
   end
   0
 
-io write_json (fr: Frame, o: Out) effects(read, write, alloc, io, trap)
+fn write_json (fr: Frame, o: Out) effects(read, write, alloc, io, trap)
   b = o.b
   cols = fr.cols
   for i in 0..fr.n
@@ -129,26 +129,26 @@ io write_json (fr: Frame, o: Out) effects(read, write, alloc, io, trap)
   end
   out_flush(o)
 
-# ---- table ----------------------------------------------------------------
+// ---- table ----------------------------------------------------------------
 
-# Do values of this type line up on the right in a table?
-io is_right (k: Col) -> i64 effects(read)
+// Do values of this type line up on the right in a table?
+fn is_right (k: Col) -> i64 effects(read)
   k.ty == Ty.Int || k.ty == Ty.Dec || k.ty == Ty.Float
 
-# Display width: code points, which is right for everything but wide CJK.
-io text_width (p, n) -> i64 effects(read)
+// Display width: code points, which is right for everything but wide CJK.
+fn text_width (p, n) -> i64 effects(read)
   w = 0
   for i in 0..n; w += (ptr_read_u8(p, i) & 0xC0) != 0x80; end
   w
 
-io put_pad (b: bytes, n) effects(read, write, alloc)
+fn put_pad (b: bytes, n) effects(read, write, alloc)
   for i in 0..n; bytes_push_u8(b, ' '); end
   0
 
 const MAX_CELL = 40
 
-# One cell as shown: control characters blanked, long text cut with an ellipsis.
-io table_cell (o: Out, t: bytes, k: Col, i) effects(read, write, alloc, trap)
+// One cell as shown: control characters blanked, long text cut with an ellipsis.
+fn table_cell (o: Out, t: bytes, k: Col, i) effects(read, write, alloc, trap)
   bytes_clear(t)
   if ptr_read_i64(k.data, i << 3) == NUL
     bytes_push(t, "null")
@@ -172,7 +172,7 @@ io table_cell (o: Out, t: bytes, k: Col, i) effects(read, write, alloc, trap)
   bytes_push(t, "…")
   0
 
-io put_cell (b: bytes, p, n, w, right) effects(read, write, alloc)
+fn put_cell (b: bytes, p, n, w, right) effects(read, write, alloc)
   k = w - text_width(p, n)
   if right; put_pad(b, k); end
   bytes_push(b, p, n)
@@ -180,10 +180,10 @@ io put_cell (b: bytes, p, n, w, right) effects(read, write, alloc)
   bytes_push(b, "  ")
   0
 
-io write_table (fr: Frame, o: Out, limit) effects(read, write, alloc, io, trap)
+fn write_table (fr: Frame, o: Out, limit) effects(read, write, alloc, io, trap)
   b = o.b
   cols = fr.cols
-  # Long results show both ends.
+  // Long results show both ends.
   head = fr.n
   tail = fr.n
   if limit > 0 && fr.n > limit

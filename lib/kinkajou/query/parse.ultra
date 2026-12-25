@@ -1,8 +1,8 @@
-# query/parse: the query language.
-#
-#   trips.csv | filter fare > 10 and city == "NYC"
-#             | group city agg n = count(), avg = mean(fare)
-#             | sort avg desc | head 10
+// query/parse: the query language.
+//
+//   trips.csv | filter fare > 10 and city == "NYC"
+//             | group city agg n = count(), avg = mean(fare)
+//             | sort avg desc | head 10
 
 use ../base/cell
 use ../base/flt
@@ -12,7 +12,7 @@ use ../base/view
 use ../core/ctx
 use ./ast
 
-# ---- lexer ----------------------------------------------------------------
+// ---- lexer ----------------------------------------------------------------
 
 enum Tk { End, Ident, Num, Str, Pipe, Comma, LParen, RParen, Assign, Eq, Ne, Lt, Le, Gt, Ge, Plus, Minus, Star, Slash, Percent, Bad }
 
@@ -29,7 +29,7 @@ struct Lex
   aggs: i64
 end
 
-io lex_space (l: Lex) effects(read, write)
+fn lex_space (l: Lex) effects(read, write)
   while l.pos < l.n
     c = ptr_read_u8(l.p, l.pos)
     if c == '#'
@@ -42,7 +42,7 @@ io lex_space (l: Lex) effects(read, write)
   end
   0
 
-io lex_quoted (l: Lex, q) effects(read, write, alloc)
+fn lex_quoted (l: Lex, q) effects(read, write, alloc)
   i = l.pos + 1
   s = bytes_new(16)
   while i < l.n && ptr_read_u8(l.p, i) != q
@@ -66,10 +66,10 @@ io lex_quoted (l: Lex, q) effects(read, write, alloc)
   end
   0
 
-io is_word (c) -> i64 effects(pure)
+fn is_word (c) -> i64 effects(pure)
   c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c >= 128
 
-io lex_next (l: Lex) effects(read, write, alloc)
+fn lex_next (l: Lex) effects(read, write, alloc)
   l.prev_end = l.pos
   lex_space(l)
   l.at = l.pos
@@ -138,23 +138,23 @@ io lex_next (l: Lex) effects(read, write, alloc)
   l.pos = l.pos + 1 + two
   0
 
-# Is the current token the bare word `w`? (Backquoted names never are.)
-io lex_is (l: Lex, w: bytes) -> i64 effects(read)
+// Is the current token the bare word `w`? (Backquoted names never are.)
+fn lex_is (l: Lex, w: bytes) -> i64 effects(read)
   l.tk == Tk.Ident && l.tp == l.p + l.at && str_eq(l.tp, l.tl, bytes_ptr(w), w.len)
 
-io syntax (l: Lex, want: bytes) -> i64 effects(read, write, alloc)
+fn syntax (l: Lex, want: bytes) -> i64 effects(read, write, alloc)
   if l.tk == Tk.End; return fail(l.c, fmt "expected {want:s}, but the query ended"); end
   near = str_dup(l.p + l.at, min(24, l.n - l.at))
   fail(l.c, fmt "expected {want:s} at: {near:s}")
 
-io expect (l: Lex, tk, want: bytes) -> i64 effects(read, write, alloc)
+fn expect (l: Lex, tk, want: bytes) -> i64 effects(read, write, alloc)
   if l.tk != tk; return syntax(l, want); end
   lex_next(l)
   1
 
-# ---- expressions ----------------------------------------------------------
+// ---- expressions ----------------------------------------------------------
 
-io ex_num (l: Lex, p, n, neg) -> Expr effects(read, write, alloc, trap)
+fn ex_num (l: Lex, p, n, neg) -> Expr effects(read, write, alloc, trap)
   o = alloc Num
   num_scan(p, n, o)
   e = ex_new(Ex.Lit, 0)
@@ -173,15 +173,15 @@ io ex_num (l: Lex, p, n, neg) -> Expr effects(read, write, alloc, trap)
     if neg; e.val = -e.val; end
     return e
   end
-  # Too large for an exact number, as in 1e300.
+  // Too large for an exact number, as in 1e300.
   e.ty = Ty.Float
   e.val = e.fval
   e.name = str_dup(p, n)
   if neg; e.name = fmt "-{e.name:s}"; end
   e
 
-# Function name -> op | min args << 8 | max args << 16, or -1.
-io fn_lookup (p, n) -> i64 effects(read)
+// Function name -> op | min args << 8 | max args << 16, or -1.
+fn fn_lookup (p, n) -> i64 effects(read)
   one = 0x010100
   two = 0x020200
   match p n
@@ -237,7 +237,7 @@ io fn_lookup (p, n) -> i64 effects(read)
   end
   -1
 
-io ag_lookup (p, n) -> i64 effects(read)
+fn ag_lookup (p, n) -> i64 effects(read)
   match p n
     "count" => return Ag.Count
     "sum" => return Ag.Sum
@@ -252,7 +252,7 @@ io ag_lookup (p, n) -> i64 effects(read)
   end
   -1
 
-io parse_args (l: Lex, e: Expr) effects(read, write, alloc, trap)
+fn parse_args (l: Lex, e: Expr) effects(read, write, alloc, trap)
   lex_next(l)
   while l.tk != Tk.RParen
     vec_push(e.args, parse_expr(l, 0))
@@ -262,7 +262,7 @@ io parse_args (l: Lex, e: Expr) effects(read, write, alloc, trap)
   end
   expect(l, Tk.RParen, fmt "')'")
 
-io parse_call (l: Lex, p, n) -> Expr effects(read, write, alloc, trap)
+fn parse_call (l: Lex, p, n) -> Expr effects(read, write, alloc, trap)
   name = str_dup(p, n)
   ag = ag_lookup(p, n)
   if ag >= 0
@@ -291,7 +291,7 @@ io parse_call (l: Lex, p, n) -> Expr effects(read, write, alloc, trap)
   end
   e
 
-io parse_atom (l: Lex) -> Expr effects(read, write, alloc, trap)
+fn parse_atom (l: Lex) -> Expr effects(read, write, alloc, trap)
   if l.tk == Tk.Num
     e = ex_num(l, l.tp, l.tl, 0)
     lex_next(l)
@@ -348,8 +348,8 @@ io parse_atom (l: Lex) -> Expr effects(read, write, alloc, trap)
   syntax(l, fmt "an expression")
   ex_new(Ex.Lit, 0)
 
-# x in (a, b, c)  =>  x == a or x == b or x == c
-io parse_in (l: Lex, x: Expr) -> Expr effects(read, write, alloc, trap)
+// x in (a, b, c)  =>  x == a or x == b or x == c
+fn parse_in (l: Lex, x: Expr) -> Expr effects(read, write, alloc, trap)
   lex_next(l)
   e: Expr = 0
   if expect(l, Tk.LParen, fmt "'(' after in") == 0; return x; end
@@ -362,8 +362,8 @@ io parse_in (l: Lex, x: Expr) -> Expr effects(read, write, alloc, trap)
   if failed(l.c) == 0; expect(l, Tk.RParen, fmt "')'"); end
   e
 
-# Precedence climbing: or 1, and 2, not 3, comparisons 4, + - 5, * / % 6, unary - 7.
-io parse_expr (l: Lex, minp) -> Expr effects(read, write, alloc, trap)
+// Precedence climbing: or 1, and 2, not 3, comparisons 4, + - 5, * / % 6, unary - 7.
+fn parse_expr (l: Lex, minp) -> Expr effects(read, write, alloc, trap)
   a = parse_atom(l)
   while failed(l.c) == 0
     op = -1
@@ -417,10 +417,10 @@ io parse_expr (l: Lex, minp) -> Expr effects(read, write, alloc, trap)
   end
   a
 
-# ---- pipeline verbs -------------------------------------------------------
+// ---- pipeline verbs -------------------------------------------------------
 
-# [name =] expr. Unnamed expressions are called by their own source text.
-io parse_item (l: Lex) -> Item effects(read, write, alloc, trap)
+// [name =] expr. Unnamed expressions are called by their own source text.
+fn parse_item (l: Lex) -> Item effects(read, write, alloc, trap)
   start = l.at
   if l.tk == Tk.Ident
     nm = str_dup(l.tp, l.tl)
@@ -442,7 +442,7 @@ io parse_item (l: Lex) -> Item effects(read, write, alloc, trap)
   if e.kind == Ex.Col; return item_new(e.name, e); end
   item_new(str_dup(l.p + start, l.prev_end - start), e)
 
-io parse_items (l: Lex, out: Vec<Item>) effects(read, write, alloc, trap)
+fn parse_items (l: Lex, out: Vec<Item>) effects(read, write, alloc, trap)
   while failed(l.c) == 0
     vec_push(out, parse_item(l))
     if l.tk != Tk.Comma; break; end
@@ -450,20 +450,20 @@ io parse_items (l: Lex, out: Vec<Item>) effects(read, write, alloc, trap)
   end
   0
 
-io parse_name (l: Lex) -> bytes effects(read, write, alloc)
+fn parse_name (l: Lex) -> bytes effects(read, write, alloc)
   nm = str_dup(l.tp, l.tl)
   expect(l, Tk.Ident, fmt "a column name")
   nm
 
-io parse_count (l: Lex) -> i64 effects(read, write, alloc, trap)
+fn parse_count (l: Lex) -> i64 effects(read, write, alloc, trap)
   if l.tk != Tk.Num; return syntax(l, fmt "a row count"); end
   e = ex_num(l, l.tp, l.tl, 0)
   if e.ty != Ty.Int; return syntax(l, fmt "a whole number"); end
   lex_next(l)
   e.val
 
-# Swap each aggregate inside `e` for a hidden column computed by the group node.
-io lift_aggs (e: Expr, aggs: Vec<Item>) -> Expr effects(read, write, alloc, trap)
+// Swap each aggregate inside `e` for a hidden column computed by the group node.
+fn lift_aggs (e: Expr, aggs: Vec<Item>) -> Expr effects(read, write, alloc, trap)
   if e.kind == Ex.Agg
     text = ex_text(e)
     for i in 0..aggs.len
@@ -478,8 +478,8 @@ io lift_aggs (e: Expr, aggs: Vec<Item>) -> Expr effects(read, write, alloc, trap
   end
   e
 
-# First column of `e` that is neither aggregated nor a key, or 0.
-io loose_col (e: Expr, keys: Vec<Item>) -> bytes effects(read)
+// First column of `e` that is neither aggregated nor a key, or 0.
+fn loose_col (e: Expr, keys: Vec<Item>) -> bytes effects(read)
   if e.kind == Ex.Agg; return 0; end
   if e.kind == Ex.Col
     for i in 0..keys.len
@@ -493,9 +493,9 @@ io loose_col (e: Expr, keys: Vec<Item>) -> bytes effects(read)
   end
   0
 
-# Append `group keys agg items`, desugaring computed keys into a `with` before
-# it and arithmetic over aggregates into a `select` after it.
-io plan_group (l: Lex, pl: Plan, keys: Vec<Item>, aggs: Vec<Item>) effects(read, write, alloc, trap)
+// Append `group keys agg items`, desugaring computed keys into a `with` before
+// it and arithmetic over aggregates into a `select` after it.
+fn plan_group (l: Lex, pl: Plan, keys: Vec<Item>, aggs: Vec<Item>) effects(read, write, alloc, trap)
   pre = node_new(Pk.With)
   g = node_new(Pk.Group)
   for i in 0..keys.len
@@ -525,7 +525,7 @@ io plan_group (l: Lex, pl: Plan, keys: Vec<Item>, aggs: Vec<Item>) effects(read,
   vec_push(pl.nodes, post)
   0
 
-io parse_group (l: Lex, pl: Plan, has_keys) effects(read, write, alloc, trap)
+fn parse_group (l: Lex, pl: Plan, has_keys) effects(read, write, alloc, trap)
   keys: Vec<Item> = vec_new(4)
   aggs: Vec<Item> = vec_new(4)
   if has_keys
@@ -540,13 +540,13 @@ io parse_group (l: Lex, pl: Plan, has_keys) effects(read, write, alloc, trap)
   if failed(l.c); return 0; end
   plan_group(l, pl, keys, aggs)
 
-io parse_join (l: Lex, pl: Plan) effects(read, write, alloc, trap)
+fn parse_join (l: Lex, pl: Plan) effects(read, write, alloc, trap)
   nd = node_new(Pk.Join)
   if lex_is(l, fmt "left"); nd.how = Jk.Left
   elif lex_is(l, fmt "semi"); nd.how = Jk.Semi
   elif lex_is(l, fmt "anti"); nd.how = Jk.Anti
   end
-  # The kind is a keyword only when a source follows it, not `join left on x`.
+  // The kind is a keyword only when a source follows it, not `join left on x`.
   if nd.how != Jk.Inner || lex_is(l, fmt "inner")
     c = l.pos
     lex_space(l)
@@ -563,9 +563,10 @@ io parse_join (l: Lex, pl: Plan) effects(read, write, alloc, trap)
     if expect(l, Tk.RParen, fmt "')' after the joined query") == 0; return 0; end
   else
     l.pos = l.at
-    nd.right = alloc Plan
-    nd.right.nodes = vec_new(4)
-    vec_push(nd.right.nodes, parse_source(l))
+    rt = alloc Plan
+    rt.nodes = vec_new(4)
+    vec_push(rt.nodes, parse_source(l))
+    nd.right = rt
   end
   if failed(l.c); return 0; end
   if lex_is(l, fmt "on") == 0; return syntax(l, fmt "`on` and the join keys"); end
@@ -585,16 +586,16 @@ io parse_join (l: Lex, pl: Plan) effects(read, write, alloc, trap)
   vec_push(pl.nodes, nd)
   0
 
-# Is the current token a word directly followed by a parenthesis?
-io lex_is_call (l: Lex) -> i64 effects(read)
+// Is the current token a word directly followed by a parenthesis?
+fn lex_is_call (l: Lex) -> i64 effects(read)
   if l.tk != Tk.Ident || l.tp != l.p + l.at; return 0; end
   i = l.pos
   while i < l.n && ptr_read_u8(l.p, i) == ' '; i += 1; end
   i < l.n && ptr_read_u8(l.p, i) == '('
 
-# join FILE on within(LEFT, RIGHT). LEFT may be any expression of the left side;
-# it is then computed into a hidden column first.
-io parse_on_geo (l: Lex, pl: Plan, nd: Node) effects(read, write, alloc, trap)
+// join FILE on within(LEFT, RIGHT). LEFT may be any expression of the left side;
+// it is then computed into a hidden column first.
+fn parse_on_geo (l: Lex, pl: Plan, nd: Node) effects(read, write, alloc, trap)
   e = parse_expr(l, 0)
   if failed(l.c); return 0; end
   if e.kind == Ex.Op && e.op == Op.Contains; e.op = Op.GeoContains; end
@@ -620,8 +621,8 @@ io parse_on_geo (l: Lex, pl: Plan, nd: Node) effects(read, write, alloc, trap)
   vec_push(pl.nodes, nd)
   0
 
-# A file path (quoted if it has spaces), `-` for stdin, or @name for a frame.
-io parse_source (l: Lex) -> Node effects(read, write, alloc)
+// A file path (quoted if it has spaces), `-` for stdin, or @name for a frame.
+fn parse_source (l: Lex) -> Node effects(read, write, alloc)
   nd = node_new(Pk.Scan)
   lex_space(l)
   l.at = l.pos
@@ -643,7 +644,7 @@ io parse_source (l: Lex) -> Node effects(read, write, alloc)
   lex_next(l)
   nd
 
-io parse_verb (l: Lex, pl: Plan) effects(read, write, alloc, trap)
+fn parse_verb (l: Lex, pl: Plan) effects(read, write, alloc, trap)
   p = l.tp
   n = l.tl
   verb = str_dup(l.p + l.at, min(24, l.n - l.at))
@@ -680,7 +681,7 @@ io parse_verb (l: Lex, pl: Plan) effects(read, write, alloc, trap)
         if nd.items[i].ex.kind != Ex.Col; return fail(l.c, fmt "rename takes new = old pairs"); end
       end
     Pk.Group =>
-      # distinct: group with no aggregates; no names means every column.
+      // distinct: group with no aggregates; no names means every column.
       nd.n = l.tk != Tk.Ident
       while nd.n == 0
         nm = parse_name(l)
@@ -710,7 +711,7 @@ io parse_verb (l: Lex, pl: Plan) effects(read, write, alloc, trap)
   end
   0
 
-io parse_pipeline (l: Lex) -> Plan effects(read, write, alloc, trap)
+fn parse_pipeline (l: Lex) -> Plan effects(read, write, alloc, trap)
   pl = alloc Plan
   pl.nodes = vec_new(8)
   vec_push(pl.nodes, parse_source(l))
@@ -720,7 +721,7 @@ io parse_pipeline (l: Lex) -> Plan effects(read, write, alloc, trap)
   end
   pl
 
-io parse_query (c: Ctx, q: bytes) -> Plan effects(read, write, alloc, trap)
+fn parse_query (c: Ctx, q: bytes) -> Plan effects(read, write, alloc, trap)
   l = alloc Lex
   l.c = c
   l.p = bytes_ptr(q)

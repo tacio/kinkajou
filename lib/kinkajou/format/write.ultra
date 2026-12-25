@@ -1,4 +1,4 @@
-# format/write: which writer a frame goes to.
+// format/write: which writer a frame goes to.
 
 use ../base/cell
 use ../base/flt
@@ -12,13 +12,13 @@ use ./out
 use ./parquet_write
 use ./text_write
 
-# Output formats. Arrow is the stream, ArrowFile the file with an index.
+// Output formats. Arrow is the stream, ArrowFile the file with an index.
 enum Of { Table, Csv, Json, Arrow, ArrowFile, Parquet, GeoJson, GeoLines }
 
-io has_end (s: bytes, z: bytes) -> i64 effects(read)
+fn has_end (s: bytes, z: bytes) -> i64 effects(read)
   s.len > z.len && mem_cmp_ci(bytes_ptr(s) + s.len - z.len, z.len, bytes_ptr(z), z.len) == 0
 
-io format_of (path: bytes) -> i64 effects(read, write, alloc)
+fn format_of (path: bytes) -> i64 effects(read, write, alloc)
   if has_end(path, fmt ".parquet") || has_end(path, fmt ".pq") || has_end(path, fmt ".geoparquet"); return Of.Parquet; end
   if has_end(path, fmt ".arrow") || has_end(path, fmt ".feather") || has_end(path, fmt ".ipc"); return Of.ArrowFile; end
   if has_end(path, fmt ".arrows"); return Of.Arrow; end
@@ -27,9 +27,9 @@ io format_of (path: bytes) -> i64 effects(read, write, alloc)
   if has_end(path, fmt ".json") || has_end(path, fmt ".jsonl") || has_end(path, fmt ".ndjson"); return Of.Json; end
   Of.Csv
 
-# Can the frame be written in this format? Called before the output is opened, so
-# that nothing gets overwritten in vain.
-io write_check (c: Ctx, fr: Frame, mode) -> i64 effects(read, write, alloc, trap)
+// Can the frame be written in this format? Called before the output is opened, so
+// that nothing gets overwritten in vain.
+fn write_check (c: Ctx, fr: Frame, mode) -> i64 effects(read, write, alloc, trap)
   if mode == Of.Table || mode == Of.Csv || mode == Of.Json; return 1; end
   if mode == Of.GeoJson || mode == Of.GeoLines
     if geo_col(fr) < 0; return fail(c, fmt "cannot write GeoJSON: there is no geometry column (see point() and geom())"); end
@@ -55,7 +55,7 @@ io write_check (c: Ctx, fr: Frame, mode) -> i64 effects(read, write, alloc, trap
       end
     end
     if is_view(k.ty)
-      # Offsets and page sizes have 32 bits.
+      // Offsets and page sizes have 32 bits.
       sum = 0
       for i in 0..fr.n
         if (i & (PQ_PAGE - 1)) == 0 && (mode == Of.Parquet || (i & (AR_GROUP - 1)) == 0); sum = 0; end
@@ -67,8 +67,8 @@ io write_check (c: Ctx, fr: Frame, mode) -> i64 effects(read, write, alloc, trap
   end
   1
 
-# Returns 0 when the writing itself failed.
-io write_as (c: Ctx, fr: Frame, o: Out, mode, rows) -> i64 effects(read, write, alloc, io, state, trap)
+// Returns 0 when the writing itself failed.
+fn write_as (c: Ctx, fr: Frame, o: Out, mode, rows) -> i64 effects(read, write, alloc, io, state, trap)
   match mode
     Of.Table => write_table(fr, o, rows)
     Of.Csv => write_csv(fr, o)

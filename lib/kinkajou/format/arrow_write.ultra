@@ -1,4 +1,4 @@
-# format/arrow_write: frames as Arrow IPC.
+// format/arrow_write: frames as Arrow IPC.
 
 use ../base/cell
 use ../base/mem
@@ -14,11 +14,11 @@ use ./text_write
 
 const AR_GROUP = 131072
 
-io ar_kv (b: bytes, t, i, n, keys: Vec<bytes>) effects(read, write, alloc)
+fn ar_kv (b: bytes, t, i, n, keys: Vec<bytes>) effects(read, write, alloc)
   at = fw_refs(b, t, i, n)
   for k in 0..n
     fw_align(b)
-    # The table proper follows its list of offsets.
+    // The table proper follows its list of offsets.
     e = fw_table(b, 2, 3)
     ptr_write_i32(bytes_ptr(b), at + (k << 2), e - at - (k << 2))
     fw_str(b, e, 0, bytes_ptr(keys[2 * k]), keys[2 * k].len)
@@ -26,14 +26,14 @@ io ar_kv (b: bytes, t, i, n, keys: Vec<bytes>) effects(read, write, alloc)
   end
   0
 
-io ar_schema (b: bytes, at, fr: Frame) effects(read, write, alloc, trap)
+fn ar_schema (b: bytes, at, fr: Frame) effects(read, write, alloc, trap)
   s = fw_ref_table(b, at, 2, 3)
   nc = fr.cols.len
   refs = fw_refs(b, s, 1, nc)
   for i in 0..nc
     k = fr.cols[i]
     geo = k.ty == Ty.Geom
-    # name, nullable, type_type, type, dictionary, children, custom_metadata
+    // name, nullable, type_type, type, dictionary, children, custom_metadata
     f = fw_ref_table(b, refs + (i << 2), 7, 0x2F | (geo << 6))
     fw_set(b, f, 1, 1)
     fw_str(b, f, 0, bytes_ptr(k.name), k.name.len)
@@ -93,42 +93,43 @@ io ar_schema (b: bytes, at, fr: Frame) effects(read, write, alloc, trap)
   end
   0
 
-# Start a message and return the position of its table.
-io ar_message (b: bytes, kind, body) -> i64 effects(read, write, alloc)
+// Start a message and return the position of its table.
+fn ar_message (b: bytes, kind, body) -> i64 effects(read, write, alloc)
   bytes_clear(b)
   put_u32(b, 0xFFFFFFFF)
   put_u32(b, 0)
-  # Positions count from the start of the metadata, eight bytes in, which leaves
-  # the alignment as it is.
+  // Positions count from the start of the metadata, eight bytes in, which leaves
+  // the alignment as it is.
   put_u64(b, 0)
   t = fw_ref_table(b, 8, 4, 15)
-  # Version 5 of the format.
+  // Version 5 of the format.
   fw_set(b, t, 0, 4)
   fw_set(b, t, 1, kind)
   fw_set(b, t, 3, body)
   t
 
-io ar_send (o: Out, b: bytes) effects(read, write, alloc, io)
+fn ar_send (o: Out, b: bytes) effects(read, write, alloc, io)
   fw_align(b)
   ptr_write_i32(bytes_ptr(b), 4, b.len - 8)
   out_bytes(o, b)
 
-io ar_pad (b: bytes) effects(read, write, alloc)
+fn ar_pad (b: bytes) effects(read, write, alloc)
   while (b.len & 63) != 0; bytes_push_u8(b, 0); end
   0
 
-# A chunk keeps the offset and the length of each of its buffers.
-io ar_bufs (ch: WChunk) -> vec effects(read, write, alloc)
+// A chunk keeps the offset and the length of each of its buffers.
+fn ar_bufs (ch: WChunk) -> vec effects(read, write, alloc)
   if ch.own == 0; ch.own = vec_new(8); end
   ch.own
 
-io ar_buf_end (ch: WChunk, from) effects(read, write, alloc)
+fn ar_buf_end (ch: WChunk, from) effects(read, write, alloc)
   bs = ar_bufs(ch)
   vec_push(bs, from)
   vec_push(bs, ch.b.len - from)
   ar_pad(ch.b)
 
-io ar_encode (w: Worker, ch: WChunk, k: Col, d, n) effects(read, write, alloc)
+fn ar_encode (w: Worker, ch: WChunk, k: Col, d) effects(read, write, alloc)
+  n = ch.n
   b = ch.b
   vec_clear(ar_bufs(ch))
   nulls = 0
@@ -182,8 +183,8 @@ io ar_encode (w: Worker, ch: WChunk, k: Col, d, n) effects(read, write, alloc)
   ar_buf_end(ch, from)
   0
 
-# As a stream, or with `file` as a file, which has an index of its batches.
-io write_arrow (c: Ctx, fr: Frame, o: Out, file) -> i64 effects(read, write, alloc, io, state, trap)
+// As a stream, or with `file` as a file, which has an index of its batches.
+fn write_arrow (c: Ctx, fr: Frame, o: Out, file) -> i64 effects(read, write, alloc, io, state, trap)
   p: Pool = c.pool
   nc = fr.cols.len
   b = bytes_new(4096)
@@ -239,7 +240,7 @@ io write_arrow (c: Ctx, fr: Frame, o: Out, file) -> i64 effects(read, write, all
   put_u32(b, 0)
   out_bytes(o, b)
   if file
-    # version, schema, dictionaries, recordBatches
+    // version, schema, dictionaries, recordBatches
     bytes_clear(b)
     put_u64(b, 0)
     f = fw_ref_table(b, 0, 4, 15)

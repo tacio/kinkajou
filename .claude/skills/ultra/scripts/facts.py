@@ -4,8 +4,8 @@
     facts.py                                              the pinned compiler
     facts.py --build "path/to/s1 build --native" --lib path/to/lib    another one
 
-A function in facts.txt that does not declare its effects is given all of them, or
-`pure` if it is a `fn`, to keep the programs short.
+A function in facts.txt that does not declare its effects is given all of them, to
+keep the programs short.
 
 facts.txt has a program per fact. After its `=== name` comes what to expect:
 
@@ -39,8 +39,7 @@ ALL = " effects(read, write, alloc, io, state, trap)"
 
 
 def adapt(text):
-    text = re.sub(r"^(io \w+ \([^()]*\)(?: -> \S+)?)$", r"\1" + ALL, text, flags=re.M)
-    return re.sub(r"^(fn \w+ \([^()]*\) -> \S+)$", r"\1 effects(pure)", text, flags=re.M)
+    return re.sub(r"^(fn \w+ \([^()]*\)(?: -> \S+)?)$", r"\1" + ALL, text, flags=re.M)
 
 
 def check(fact):

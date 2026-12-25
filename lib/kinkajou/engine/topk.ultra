@@ -1,4 +1,4 @@
-# engine/topk: the sink of `sort | head k`.
+// engine/topk: the sink of `sort | head k`.
 
 use ../base/cell
 use ../base/view
@@ -9,9 +9,9 @@ use ../query/ast
 use ./program
 use ./sort
 
-# What to keep: k rows of the columns in `cols`, sorted like `items` say, and in the
-# end only the columns in `out`. Of `by`, the keys are positions in `cols`; `kreg` is
-# the register of the first one.
+// What to keep: k rows of the columns in `cols`, sorted like `items` say, and in the
+// end only the columns in `out`. Of `by`, the keys are positions in `cols`; `kreg` is
+// the register of the first one.
 struct TopSpec
   k: i64
   by: SortSpec
@@ -21,8 +21,8 @@ struct TopSpec
   out: Vec<Col>
 end
 
-# Each worker buffers rows and, when full, sorts and keeps the best k. Once it
-# has k rows, anything worse than the k-th is dropped on its first key alone.
+// Each worker buffers rows and, when full, sorts and keeps the best k. Once it
+// has k rows, anything worse than the k-th is dropped on its first key alone.
 struct Top
   n: i64
   cap: i64
@@ -34,7 +34,7 @@ struct Top
   worst: i64
 end
 
-io top_open (w: Worker, st: Stage) effects(read, write, alloc)
+fn top_open (w: Worker, st: Stage) effects(read, write, alloc)
   g: TopSpec = st.sink
   t = alloc Top
   t.cap = g.k * 2 + 1024
@@ -50,8 +50,8 @@ io top_open (w: Worker, st: Stage) effects(read, write, alloc)
   w.sink = t
   0
 
-# A private view of the shared spec, keyed by this worker's own columns.
-io top_prune (g: TopSpec, t: Top) effects(read, write, alloc)
+// A private view of the shared spec, keyed by this worker's own columns.
+fn top_prune (g: TopSpec, t: Top) effects(read, write, alloc)
   sp = alloc SortSpec
   sp.nk = g.by.nk
   sp.tys = g.by.tys
@@ -81,7 +81,7 @@ io top_prune (g: TopSpec, t: Top) effects(read, write, alloc)
   end
   0
 
-io top_take (w: Worker, st: Stage, n) effects(read, write, alloc)
+fn top_take (w: Worker, st: Stage, n) effects(read, write, alloc)
   t: Top = w.sink
   g: TopSpec = st.sink
   ty = g.by.tys[0]
@@ -106,15 +106,15 @@ io top_take (w: Worker, st: Stage, n) effects(read, write, alloc)
   w.seq = w.seq + n
   0
 
-# Merge the workers' candidates. The arrival order is the last sort key, which
-# makes ties come out exactly as a stable full sort would leave them.
-io top_finish (c: Ctx, p: Pool, st: Stage) -> Frame effects(read, write, alloc, io, state, trap)
+// Merge the workers' candidates. The arrival order is the last sort key, which
+// makes ties come out exactly as a stable full sort would leave them.
+fn top_finish (c: Ctx, p: Pool, st: Stage) -> Frame effects(read, write, alloc, io, state, trap)
   g: TopSpec = st.sink
   fr = alloc Frame
   fr.cols = vec_new(8)
   ts: Vec<Top> = vec_new(p.nw)
   for i in 0..p.nw
-    t: Top = p.workers[i].sink
+    t: Top = worker_at(p, i).sink
     if t != 0
       vec_push(ts, t)
       fr.n = fr.n + t.n
@@ -136,8 +136,8 @@ io top_finish (c: Ctx, p: Pool, st: Stage) -> Frame effects(read, write, alloc, 
   sp = sort_spec(fr.cols, by)
   frame_gather(p, fr, g.out, sort_pairs(p, sp, sort_keys(sp, fr.n), fr.n), min(fr.n, g.k))
 
-# Compile the sink for `sort nd.items | head k`.
-io top_add (st: Stage, nd: Node, k) effects(read, write, alloc, io)
+// Compile the sink for `sort nd.items | head k`.
+fn top_add (st: Stage, nd: Node, k) effects(read, write, alloc, io)
   g = alloc TopSpec
   g.k = k
   g.cols = st.env

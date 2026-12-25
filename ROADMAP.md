@@ -28,7 +28,7 @@ should have used it on a rule of their own before milestone 0.5 is called finish
 ### Why Ultra
 
 It began as a way to try the language. What it turned out to give in return is step 3 and 4 above: every binary carries
-its source, the compiler is a single file of about 4 MB, and it rebuilds the whole engine in half a second, byte for byte.
+its source, the compiler is a single file of 4.5 MB, and it rebuilds the whole engine in half a second, byte for byte.
 To a user the language is otherwise a cost, and should never be something they have to care about. What we have learned
 about it is in [docs/ultra-notes.md](docs/ultra-notes.md).
 
@@ -36,9 +36,8 @@ about it is in [docs/ultra-notes.md](docs/ultra-notes.md).
 
 ### 0.3 Solid ground
 
-- [ ] Move to a current UltraLang. It has native floats, function references and a license now, so most of our compiler
-      patches can go. We are on the last commit that bootstraps on Linux x86-64, as of 2026-12-24; what comes after it
-      is in [toolchain/README.md](toolchain/README.md).
+- [x] Move to a current UltraLang: v0.89, with native floats, function references and a license. Two small
+      [patches](toolchain/README.md) are left.
 - [ ] Give memory back after every query. Today nothing is freed before exit.
 - [ ] Running out of memory is an error with a message. Today it is a crash.
 - [ ] Output files appear complete or not at all. Today `-o` empties the old file before writing.

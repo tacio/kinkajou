@@ -1,4 +1,4 @@
-# engine/geo_kernels: geometry functions over batches.
+// engine/geo_kernels: geometry functions over batches.
 
 use ../base/cell
 use ../base/flt
@@ -11,8 +11,8 @@ use ../query/ast
 use ./collections
 use ./program
 
-# Geometry from text or WKB; null when it cannot be read.
-io k_geo_in (w: Worker, a, d, n) effects(read, write, alloc, trap)
+// Geometry from text or WKB; null when it cannot be read.
+fn k_geo_in (w: Worker, a, d, n) effects(read, write, alloc, trap)
   for i in 0..n
     x = ptr_read_i64(a, i << 3)
     if x != NUL; x = geo_from_text(w.tmp, w.gin, w.wkb, sv_ptr(x), sv_len(x)); end
@@ -20,7 +20,7 @@ io k_geo_in (w: Worker, a, d, n) effects(read, write, alloc, trap)
   end
   0
 
-io k_point (w: Worker, a, b, d, n) effects(read, write, alloc)
+fn k_point (w: Worker, a, b, d, n) effects(read, write, alloc)
   for i in 0..n
     x = ptr_read_i64(a, i << 3)
     y = ptr_read_i64(b, i << 3)
@@ -30,7 +30,7 @@ io k_point (w: Worker, a, b, d, n) effects(read, write, alloc)
   end
   0
 
-io k_geohash (w: Worker, a, b, d, n) effects(read, write, alloc)
+fn k_geohash (w: Worker, a, b, d, n) effects(read, write, alloc)
   t = w.text
   for i in 0..n
     x = ptr_read_i64(a, i << 3)
@@ -48,9 +48,9 @@ io k_geohash (w: Worker, a, b, d, n) effects(read, write, alloc)
   end
   0
 
-# Functions of one geometry. Returns 2 when a lane could not be computed; it is
-# then marked OVF, see k_lift.
-io k_geo1 (w: Worker, i: Ins, a, d, n) -> i64 effects(read, write, alloc, trap)
+// Functions of one geometry. Returns 2 when a lane could not be computed; it is
+// then marked OVF, see k_lift.
+fn k_geo1 (w: Worker, i: Ins, a, d, n) -> i64 effects(read, write, alloc, trap)
   bad = 0
   op = i.op
   g = w.geo
@@ -76,7 +76,7 @@ io k_geo1 (w: Worker, i: Ins, a, d, n) -> i64 effects(read, write, alloc, trap)
       Op.NPoints => r = geo_count(p)
       Op.Centroid =>
         k = geo_dim(p)
-        # An empty polygon next to a line leaves the line to speak for both.
+        // An empty polygon next to a line leaves the line to speak for both.
         while k >= 0
           if centroid(g, shape_dim(s, p, k))
             r = geo_point(w.tmp, g.bx, g.by)
@@ -98,16 +98,16 @@ io k_geo1 (w: Worker, i: Ins, a, d, n) -> i64 effects(read, write, alloc, trap)
   end
   bad
 
-# Coordinates that are not degrees. Only an error if the result gets used.
-io geo_err (w: Worker, i: Ins) -> i64 effects(read, write)
+// Coordinates that are not degrees. Only an error if the result gets used.
+fn geo_err (w: Worker, i: Ins) -> i64 effects(read, write)
   if w.err == 0 && i.lazy == 0
     w.err = Er.Globe
     w.err_ex = i.ex
   end
   OVF
 
-# Functions of two geometries. When b is a literal, i.prep holds it decoded.
-io k_geo2 (w: Worker, i: Ins, a, b, e, d, n) -> i64 effects(read, write, alloc)
+// Functions of two geometries. When b is a literal, i.prep holds it decoded.
+fn k_geo2 (w: Worker, i: Ins, a, b, e, d, n) -> i64 effects(read, write, alloc)
   bad = 0
   op = i.op
   g = w.geo

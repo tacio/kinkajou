@@ -1,15 +1,15 @@
-# Types, geometry and file formats through the library API. Comparisons with
-# other implementations live in tests/format_fuzz.py and tests/geo_fuzz.py.
-#   ultra test tests/formats_test.ultra
+// Types, geometry and file formats through the library API. Comparisons with
+// other implementations live in tests/format_fuzz.py and tests/geo_fuzz.py.
+//   ultra test tests/formats_test.ultra
 use kinkajou
 
-io temp (text: bytes, ext: bytes) -> bytes effects(read, write, alloc, io)
+fn temp (text: bytes, ext: bytes) -> bytes effects(read, write, alloc, io, trap)
   path = fmt "/tmp/kinkajou_formats_{clock_ns}{ext:s}"
-  file_write(path, text)
+  assert_eq(file_write(path, text), 0)
   path
 
-# The result of query q over a file with this text, as CSV, or the error.
-io ask (text: bytes, q: bytes) -> bytes effects(read, write, alloc, io, state, trap)
+// The result of query q over a file with this text, as CSV, or the error.
+fn ask (text: bytes, q: bytes) -> bytes effects(read, write, alloc, io, state, trap)
   c = kj_new(1)
   path = temp(text, fmt ".txt")
   fr = kj_query(c, fmt "{path:s} | {q:s}")
@@ -17,20 +17,20 @@ io ask (text: bytes, q: bytes) -> bytes effects(read, write, alloc, io, state, t
   if fr == 0; return fmt "error: {c.err:s}"; end
   kj_csv(c, fr)
 
-io same (got: bytes, want: bytes) -> i64 effects(read, write, alloc, io)
+fn same (got: bytes, want: bytes) -> i64 effects(read, write, alloc, io)
   if str_eq(got, want); return 1; end
   println "got:\n{got:s}\nwant:\n{want:s}"
   0
 
-# Does this input end in an error that mentions `what`?
-io refuses (text: bytes, what) -> i64 effects(read, write, alloc, io, state, trap)
+// Does this input end in an error that mentions `what`?
+fn refuses (text: bytes, what) -> i64 effects(read, write, alloc, io, state, trap)
   r = ask(text, fmt "head 1")
   if r.len < 7 || str_eq(bytes_ptr(r), 6, "error:", 6) == 0; return same(r, fmt "an error"); end
   if mem_find(bytes_ptr(r), r.len, what, str_len(what)) >= 0; return 1; end
   same(r, fmt "another error")
 
-# Save the result of a query in a format, read that back, and compare.
-io survives (text: bytes, q: bytes, ext: bytes) -> i64 effects(read, write, alloc, io, state, trap)
+// Save the result of a query in a format, read that back, and compare.
+fn survives (text: bytes, q: bytes, ext: bytes) -> i64 effects(read, write, alloc, io, state, trap)
   c = kj_new(2)
   path = temp(text, fmt ".txt")
   fr = kj_query(c, fmt "{path:s} | {q:s}")
@@ -73,12 +73,12 @@ test geometry_functions
   assert_eq(same(ask(t, fmt "select t = geom_type(geom(w)), a = area(geom(w)), l = length(geom(w)), n = n_points(geom(w))"), fmt "t,a,l,n\nPOLYGON,11.0,0.0,10\nLINESTRING,0.0,5.0,2\nPOINT,0.0,0.0,0\n,,,\n"), 1)
   p = fmt "x,y\n0.5,0.5\n1.5,1.5\n1,1.5\n4,3\n9,9\n"
   g = fmt "geom(\"POLYGON ((0 0, 4 0, 4 3, 0 3, 0 0), (1 1, 2 1, 2 2, 1 2, 1 1))\")"
-  # In the hole, on the edge of the hole, on a corner, outside.
+  // In the hole, on the edge of the hole, on a corner, outside.
   assert_eq(same(ask(p, fmt "select w = within(point(x, y), {g:s}), i = intersects({g:s}, point(x, y))"), fmt "w,i\ntrue,true\nfalse,false\nfalse,true\nfalse,true\nfalse,false\n"), 1)
 end
 
 test distances_on_the_globe
-  # A degree along the equator, and across the date line.
+  // A degree along the equator, and across the date line.
   assert_eq(same(ask(fmt "a,b\n0,1\n179.5,-179.5\n", fmt "select d = round(distance_m(point(a, 0), point(b, 0))), n = near(point(a, 0), point(b, 0), 111200)"), fmt "d,n\n111195,true\n111195,true\n"), 1)
   assert_eq(same(ask(fmt "x\n-9.14\n", fmt "select h = geohash(point(x, 38.72), 6)"), fmt "h\neycs20\n"), 1)
 end
@@ -101,7 +101,7 @@ test every_type_survives_every_format
   assert_eq(survives(t, q, fmt ".parquet"), 1)
   assert_eq(survives(t, q, fmt ".arrow"), 1)
   assert_eq(survives(t, q, fmt ".arrows"), 1)
-  # An empty frame keeps its columns.
+  // An empty frame keeps its columns.
   assert_eq(survives(t, fmt "{q:s} | filter i > 99", fmt ".parquet"), 1)
   assert_eq(survives(t, fmt "{q:s} | filter i > 99", fmt ".arrow"), 1)
 end
@@ -123,7 +123,7 @@ test coordinate_systems_are_kept_and_compared
   assert_eq(kj_save(c, fr, out), 1)
   back = kj_query(c, out)
   assert_eq(same(back.cols[0].crs, fmt "EPSG:31983"), 1)
-  # Metres on the globe need longitudes and latitudes.
+  // Metres on the globe need longitudes and latitudes.
   assert_eq(kj_query(c, fmt "{out:s} | select a = area_m2(geometry)"), 0)
   path_remove(path)
   path_remove(out)

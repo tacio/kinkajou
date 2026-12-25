@@ -1,4 +1,4 @@
-# core/text: any value as text.
+// core/text: any value as text.
 
 use ../base/cell
 use ../base/flt
@@ -8,8 +8,8 @@ use ../base/view
 use ../base/when
 use ../geo/wkb
 
-# Any value but null as text.
-io val_put (b: bytes, v, ty, scale, p10, o: Num) effects(read, write, alloc, trap)
+// Any value but null as text.
+fn val_put (b: bytes, v, ty, scale, p10, o: Num) effects(read, write, alloc, trap)
   match ty
     Ty.Str => bytes_push(b, sv_ptr(v), sv_len(v))
     Ty.Bool => push_z(b, if v then "true" else "false" end)

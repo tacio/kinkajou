@@ -1,15 +1,15 @@
-# geo/relate: how shapes relate: where a point is, whether they meet, whether one
-# covers the other. All of it comes down to `orient`, which is exact.
+// geo/relate: how shapes relate: where a point is, whether they meet, whether one
+// covers the other. All of it comes down to `orient`, which is exact.
 
 use ../base/cell
 use ../base/flt
 use ./shape
 
-# ---- where is a point? ----------------------------------------------------
+// ---- where is a point? ----------------------------------------------------
 
-# How the ray from (x, y) to the right meets an edge: 0 not at all, 1 crosses
-# it, 2 the point is on the edge.
-io edge_hit (g: Geo, q, x, y) -> i64 effects(read, write)
+// How the ray from (x, y) to the right meets an edge: 0 not at all, 1 crosses
+// it, 2 the point is on the edge.
+fn edge_hit (g: Geo, q, x, y) -> i64 effects(read, write)
   ax = ptr_read_i64(q, 0)
   ay = ptr_read_i64(q, 8)
   bx = ptr_read_i64(q, 16)
@@ -26,12 +26,12 @@ io edge_hit (g: Geo, q, x, y) -> i64 effects(read, write)
   if flt(ax, x) && flt(bx, x); return 0; end
   o = orient(g, ax, ay, bx, by, x, y)
   if o == 0; return 2; end
-  # Going up, the point must be to the left for the ray to cross.
+  // Going up, the point must be to the left for the ray to cross.
   if a then o < 0 elif b then o > 0 else 0 end
 
-# 1 inside, 0 on the border, -1 outside. Counting crossings over all rings at
-# once takes care of holes and of the parts of a multipolygon.
-io locate (g: Geo, s: Shape, x, y) -> i64 effects(read, write)
+// 1 inside, 0 on the border, -1 outside. Counting crossings over all rings at
+// once takes care of holes and of the parts of a multipolygon.
+fn locate (g: Geo, s: Shape, x, y) -> i64 effects(read, write)
   if flt(x, s.x0) || flt(s.x1, x) || flt(y, s.y0) || flt(s.y1, y); return -1; end
   if s.dim != 2; return on_edges(g, s, x, y); end
   odd = 0
@@ -51,8 +51,8 @@ io locate (g: Geo, s: Shape, x, y) -> i64 effects(read, write)
   end
   if odd & 1 then 1 else -1 end
 
-# The same for points and lines, whose border is the ends of open lines.
-io on_edges (g: Geo, s: Shape, x, y) -> i64 effects(read, write)
+// The same for points and lines, whose border is the ends of open lines.
+fn on_edges (g: Geo, s: Shape, x, y) -> i64 effects(read, write)
   hit = 0
   ends = 0
   for k in 0..s.np
@@ -74,19 +74,19 @@ io on_edges (g: Geo, s: Shape, x, y) -> i64 effects(read, write)
   if hit == 0; return -1; end
   if ends & 1 then 0 else 1 end
 
-# Is (x, y) on the segment a-b?
-io point_on (g: Geo, ax, ay, bx, by, x, y) -> i64 effects(read, write)
+// Is (x, y) on the segment a-b?
+fn point_on (g: Geo, ax, ay, bx, by, x, y) -> i64 effects(read, write)
   if flt(x, f_min(ax, bx)) || flt(f_max(ax, bx), x) || flt(y, f_min(ay, by)) || flt(f_max(ay, by), y); return 0; end
   orient(g, ax, ay, bx, by, x, y) == 0
 
-# ---- segments -------------------------------------------------------------
+// ---- segments -------------------------------------------------------------
 
-io boxes_apart (a: Shape, b: Shape) -> i64 effects(read)
+fn boxes_apart (a: Shape, b: Shape) -> i64 effects(read)
   flt(a.x1, b.x0) || flt(b.x1, a.x0) || flt(a.y1, b.y0) || flt(b.y1, a.y0)
 
-# 0 when the edges at p and q are apart, 2 when they cross at a point inside
-# both, 1 when they touch or overlap.
-io cross (g: Geo, p, q) -> i64 effects(read, write)
+// 0 when the edges at p and q are apart, 2 when they cross at a point inside
+// both, 1 when they touch or overlap.
+fn cross (g: Geo, p, q) -> i64 effects(read, write)
   ax = ptr_read_i64(p, 0)
   ay = ptr_read_i64(p, 8)
   bx = ptr_read_i64(p, 16)
@@ -107,11 +107,11 @@ io cross (g: Geo, p, q) -> i64 effects(read, write)
   if o3 * o4 > 0; return 0; end
   if o1 * o2 * o3 * o4 != 0 then 2 else 1 end
 
-# Do any edges of a and b meet?
-io edges_meet (g: Geo, a: Shape, b: Shape) -> i64 effects(read, write)
+// Do any edges of a and b meet?
+fn edges_meet (g: Geo, a: Shape, b: Shape) -> i64 effects(read, write)
   for i in 0..a.n
     p = a.ed + (i << 5)
-    # Skip edges that stay clear of b altogether.
+    // Skip edges that stay clear of b altogether.
     if flt(f_max(ptr_read_i64(p, 0), ptr_read_i64(p, 16)), b.x0) || flt(b.x1, f_min(ptr_read_i64(p, 0), ptr_read_i64(p, 16))); continue; end
     y0 = f_min(ptr_read_i64(p, 8), ptr_read_i64(p, 24))
     y1 = f_max(ptr_read_i64(p, 8), ptr_read_i64(p, 24))
@@ -128,10 +128,10 @@ io edges_meet (g: Geo, a: Shape, b: Shape) -> i64 effects(read, write)
   end
   0
 
-# ---- relations ------------------------------------------------------------
+// ---- relations ------------------------------------------------------------
 
-# Is some path of a, known not to touch b's border, inside b?
-io part_inside (g: Geo, a: Shape, b: Shape) -> i64 effects(read, write)
+// Is some path of a, known not to touch b's border, inside b?
+fn part_inside (g: Geo, a: Shape, b: Shape) -> i64 effects(read, write)
   if b.dim != 2; return 0; end
   for k in 0..a.np
     q = a.ed + (ptr_read_i64(a.ps, k << 3) << 5)
@@ -139,8 +139,8 @@ io part_inside (g: Geo, a: Shape, b: Shape) -> i64 effects(read, write)
   end
   0
 
-# Do a and b share a point?
-io meets (g: Geo, a: Shape, b: Shape) -> i64 effects(read, write)
+// Do a and b share a point?
+fn meets (g: Geo, a: Shape, b: Shape) -> i64 effects(read, write)
   if a.n == 0 || b.n == 0 || boxes_apart(a, b); return 0; end
   if a.dim == 0
     for i in 0..a.n
@@ -152,13 +152,13 @@ io meets (g: Geo, a: Shape, b: Shape) -> i64 effects(read, write)
   if b.dim == 0; return meets(g, b, a); end
   edges_meet(g, a, b) || part_inside(g, a, b) || part_inside(g, b, a)
 
-io cut_add (g: Geo, x, y) effects(read, write, alloc)
+fn cut_add (g: Geo, x, y) effects(read, write, alloc)
   if g.ncut >= 64 && (g.ncut & (g.ncut - 1)) == 0
     q = buf_alloc(g.ncut * 32)
     mem_copy(q, g.cuts, g.ncut * 16)
     g.cuts = q
   end
-  # Kept in order along the edge, which runs from the first cut to the second.
+  // Kept in order along the edge, which runs from the first cut to the second.
   ax = ptr_read_i64(g.cuts, 0)
   ay = ptr_read_i64(g.cuts, 8)
   i = g.ncut
@@ -166,7 +166,7 @@ io cut_add (g: Geo, x, y) effects(read, write, alloc)
     q = g.cuts + ((i - 1) << 4)
     px = ptr_read_i64(q, 0)
     py = ptr_read_i64(q, 8)
-    # On one line, further along means further away in both coordinates.
+    // On one line, further along means further away in both coordinates.
     far = flt(fsub(x, ax) & F_ABS, fsub(px, ax) & F_ABS) || flt(fsub(y, ay) & F_ABS, fsub(py, ay) & F_ABS)
     if far == 0; break; end
     ptr_write_i64(q, 16, px)
@@ -178,10 +178,10 @@ io cut_add (g: Geo, x, y) effects(read, write, alloc)
   g.ncut = g.ncut + 1
   0
 
-# How edge p runs through area b: -1 when some of it is outside, 1 when some of
-# it is strictly inside, 0 when all of it follows the border. With `any`, stop at
-# the first piece that is strictly inside and ignore the outside.
-io edge_in (g: Geo, p, b: Shape, any) -> i64 effects(read, write, alloc)
+// How edge p runs through area b: -1 when some of it is outside, 1 when some of
+// it is strictly inside, 0 when all of it follows the border. With `any`, stop at
+// the first piece that is strictly inside and ignore the outside.
+fn edge_in (g: Geo, p, b: Shape, any) -> i64 effects(read, write, alloc)
   ax = ptr_read_i64(p, 0)
   ay = ptr_read_i64(p, 8)
   bx = ptr_read_i64(p, 16)
@@ -197,8 +197,8 @@ io edge_in (g: Geo, p, b: Shape, any) -> i64 effects(read, write, alloc)
     lo = ptr_read_i64(b.off, shape_slab(b, b.ns, y0) << 3)
     hi = ptr_read_i64(b.off, (shape_slab(b, b.ns, y1) + 1) << 3)
   end
-  # b's border can only change sides of the edge at a proper crossing or at one
-  # of b's corners on the edge; cut there.
+  // b's border can only change sides of the edge at a proper crossing or at one
+  // of b's corners on the edge; cut there.
   for j in lo..hi
     q = b.ed + ((if b.ns > 0 then ptr_read_i64(b.idx, j << 3) else j end) << 5)
     c = cross(g, p, q)
@@ -220,8 +220,8 @@ io edge_in (g: Geo, p, b: Shape, any) -> i64 effects(read, write, alloc)
     u = ptr_read_i64(c, 16)
     v = ptr_read_i64(c, 24)
     if feq(x, u) && feq(y, v); continue; end
-    # Between two cuts the piece either follows one edge of b or stays on one
-    # side; the midpoint tells which.
+    // Between two cuts the piece either follows one edge of b or stays on one
+    // side; the midpoint tells which.
     along = 0
     for j in lo..hi
       q = b.ed + ((if b.ns > 0 then ptr_read_i64(b.idx, j << 3) else j end) << 5)
@@ -243,8 +243,8 @@ io edge_in (g: Geo, p, b: Shape, any) -> i64 effects(read, write, alloc)
   end
   inside
 
-# Is edge p covered by the lines of b? Collects the stretches that run along it.
-io edge_on_lines (g: Geo, p, b: Shape) -> i64 effects(read, write)
+// Is edge p covered by the lines of b? Collects the stretches that run along it.
+fn edge_on_lines (g: Geo, p, b: Shape) -> i64 effects(read, write)
   ax = ptr_read_i64(p, 0)
   ay = ptr_read_i64(p, 8)
   bx = ptr_read_i64(p, 16)
@@ -252,7 +252,7 @@ io edge_on_lines (g: Geo, p, b: Shape) -> i64 effects(read, write)
   x = ax
   y = ay
   while 1
-    # The furthest point reachable from (x, y) along one edge of b.
+    // The furthest point reachable from (x, y) along one edge of b.
     fx = x
     fy = y
     for j in 0..b.n
@@ -279,9 +279,9 @@ io edge_on_lines (g: Geo, p, b: Shape) -> i64 effects(read, write)
   end
   0
 
-# A point strictly inside polygon path range lo..hi of a: halfway across the
-# widest gap on a horizontal line that avoids the corners.
-io inner_point (g: Geo, a: Shape, lo, hi) -> i64 effects(read, write)
+// A point strictly inside polygon path range lo..hi of a: halfway across the
+// widest gap on a horizontal line that avoids the corners.
+fn inner_point (g: Geo, a: Shape, lo, hi) -> i64 effects(read, write)
   e0 = ptr_read_i64(a.ps, lo << 3)
   e1 = if hi < a.np then ptr_read_i64(a.ps, hi << 3) else a.n end
   y0 = F_INF
@@ -291,7 +291,7 @@ io inner_point (g: Geo, a: Shape, lo, hi) -> i64 effects(read, write)
     y1 = f_max(y1, ptr_read_i64(a.ed, (i << 5) + 8))
   end
   mid = fmul(fadd(y0, y1), F_HALF)
-  # The corners just below and above the middle.
+  // The corners just below and above the middle.
   lowy = y0
   high = y1
   for i in e0..e1
@@ -301,8 +301,8 @@ io inner_point (g: Geo, a: Shape, lo, hi) -> i64 effects(read, write)
   y = fmul(fadd(lowy, high), F_HALF)
   g.ncut = 0
   best = 0
-  # Crossings in ascending order, by repeated selection: inner points are only
-  # needed for polygons whose whole border lies on another's.
+  // Crossings in ascending order, by repeated selection: inner points are only
+  // needed for polygons whose whole border lies on another's.
   prev = F_INF ^ NUL
   left = 0
   open = 0
@@ -336,9 +336,9 @@ io inner_point (g: Geo, a: Shape, lo, hi) -> i64 effects(read, write)
   g.by = y
   flt(0, best)
 
-# -1 when part of a is outside b; 1 when a is within b; 0 when a is covered by b
-# but only touches its border, which does not count as within.
-io covered (g: Geo, a: Shape, b: Shape) -> i64 effects(read, write, alloc)
+// -1 when part of a is outside b; 1 when a is within b; 0 when a is covered by b
+// but only touches its border, which does not count as within.
+fn covered (g: Geo, a: Shape, b: Shape) -> i64 effects(read, write, alloc)
   if a.n == 0 || b.n == 0; return -1; end
   if flt(a.x0, b.x0) || flt(b.x1, a.x1) || flt(a.y0, b.y0) || flt(b.y1, a.y1); return -1; end
   if a.dim == 0
@@ -358,7 +358,7 @@ io covered (g: Geo, a: Shape, b: Shape) -> i64 effects(read, write, alloc)
     end
     return 1
   end
-  # Each part of a (a line, or a polygon with its holes) on its own.
+  // Each part of a (a line, or a polygon with its holes) on its own.
   any = 0
   k = 0
   while k < a.np
@@ -373,7 +373,7 @@ io covered (g: Geo, a: Shape, b: Shape) -> i64 effects(read, write, alloc)
       inside |= r
     end
     if a.dim == 2 && inside == 0
-      # The border of this polygon lies wholly on b's: it may be a hole of b.
+      // The border of this polygon lies wholly on b's: it may be a hole of b.
       if inner_point(g, a, k, m)
         if locate(g, b, g.bx, g.by) < 0; return -1; end
       end
@@ -383,7 +383,7 @@ io covered (g: Geo, a: Shape, b: Shape) -> i64 effects(read, write, alloc)
     k = m
   end
   if a.dim == 2
-    # Nothing of b's border may run through the inside of a.
+    // Nothing of b's border may run through the inside of a.
     for i in 0..b.n
       if edge_in(g, b.ed + (i << 5), a, 1) > 0; return -1; end
     end

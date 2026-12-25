@@ -1,4 +1,4 @@
-# format/out: where output goes.
+// format/out: where output goes.
 
 use ../base/num
 use ../core/ctx
@@ -9,11 +9,11 @@ struct Out
   bad: i64
   num: Num
   p10: i64
-  # bytes handed over so far, where the format needs to know
+  // bytes handed over so far, where the format needs to know
   pos: i64
 end
 
-io out_new (c: Ctx, fd) -> Out effects(read, write, alloc)
+fn out_new (c: Ctx, fd) -> Out effects(read, write, alloc)
   o = alloc Out
   o.num = alloc Num
   o.p10 = c.p10
@@ -21,8 +21,8 @@ io out_new (c: Ctx, fd) -> Out effects(read, write, alloc)
   o.b = bytes_new(131072)
   o
 
-# fd -1 keeps everything in the buffer.
-io out_flush (o: Out) effects(read, write, io)
+// fd -1 keeps everything in the buffer.
+fn out_flush (o: Out) effects(read, write, io)
   if o.fd < 0; return 0; end
   p = bytes_ptr(o.b)
   n = o.b.len
@@ -35,7 +35,7 @@ io out_flush (o: Out) effects(read, write, io)
   bytes_clear(o.b)
   0
 
-io out_raw (o: Out, p, n) effects(read, write, alloc, io)
+fn out_raw (o: Out, p, n) effects(read, write, alloc, io)
   if o.fd < 0
     bytes_push(o.b, p, n)
   else
@@ -55,5 +55,5 @@ io out_raw (o: Out, p, n) effects(read, write, alloc, io)
   o.pos = o.pos + n
   0
 
-io out_bytes (o: Out, b: bytes) effects(read, write, alloc, io)
+fn out_bytes (o: Out, b: bytes) effects(read, write, alloc, io)
   out_raw(o, bytes_ptr(b), b.len)

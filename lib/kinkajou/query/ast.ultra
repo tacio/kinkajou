@@ -1,4 +1,4 @@
-# query/ast: expressions, plans, and how they are written.
+// query/ast: expressions, plans, and how they are written.
 
 use ../base/cell
 use ../base/mem
@@ -6,7 +6,7 @@ use ../base/num
 use ../core/frame
 use ../core/source
 
-# ---- expressions ----------------------------------------------------------
+// ---- expressions ----------------------------------------------------------
 
 enum Ex { Col, Lit, Op, Agg }
 
@@ -18,11 +18,11 @@ enum Op {
   Len, Lower, Upper, Trim, Contains, Starts, Ends, Slice,
   Coalesce, If, Year, Month, Day, Hour,
   ToFloat, ToDate, ToTime, ToUtc, Sqrt,
-  # Geometry: constructors, functions of one, relations between two.
+  // Geometry: constructors, functions of one, relations between two.
   ToGeom, Point, GeoX, GeoY, XMin, YMin, XMax, YMax, GeoType, NPoints,
   Centroid, Area, AreaM, Length, LengthM, Geohash,
   Within, GeoContains, Meets, Dist, DistM, Near,
-  # Only the stage compiler emits these: conversions, typed comparisons, control.
+  // Only the stage compiler emits these: conversions, typed comparisons, control.
   Up, Down, FromF, FArith, FNeg, DateTime, TimeDate, Part,
   CmpInt, CmpStr, CmpFlt, Parse, Concat, Filter, Probe
 }
@@ -37,30 +37,30 @@ struct Expr
   ty: i64
   scale: i64
   args: Vec<Expr>
-  # A number literal as a float, before rounding to a decimal.
+  // A number literal as a float, before rounding to a decimal.
   fval: i64
   crs: bytes
 end
 
-io ex_new (kind, op) -> Expr effects(write, alloc)
+fn ex_new (kind, op) -> Expr effects(write, alloc)
   e = alloc Expr
   e.kind = kind
   e.op = op
   e.args = vec_new(2)
   e
 
-io ex_op (op, a: Expr, b: Expr) -> Expr effects(read, write, alloc)
+fn ex_op (op, a: Expr, b: Expr) -> Expr effects(read, write, alloc)
   e = ex_new(Ex.Op, op)
   vec_push(e.args, a)
   if b != 0; vec_push(e.args, b); end
   e
 
-io ex_col (name: bytes) -> Expr effects(write, alloc)
+fn ex_col (name: bytes) -> Expr effects(write, alloc)
   e = ex_new(Ex.Col, 0)
   e.name = name
   e
 
-# ---- plans ----------------------------------------------------------------
+// ---- plans ----------------------------------------------------------------
 
 enum Pk { Scan, Filter, With, Select, Drop, Rename, Group, Sort, Head, Tail, Join }
 
@@ -79,9 +79,10 @@ struct Node
   pred: Expr
   n: i64
   how: i64
-  # The predicate of a spatial join, as an expression over one key pair.
+  // The predicate of a spatial join, as an expression over one key pair.
   geo: Expr
-  right: Plan
+  // A Plan, which consists of nodes and so has to be declared after them.
+  right: i64
   path: bytes
   src: Src
   frame: Frame
@@ -92,11 +93,11 @@ end
 
 struct Plan
   nodes: Vec<Node>
-  # Output columns in the order the query asked for; pruning can reorder.
+  // Output columns in the order the query asked for; pruning can reorder.
   order: Vec<Col>
 end
 
-io node_new (kind) -> Node effects(write, alloc)
+fn node_new (kind) -> Node effects(write, alloc)
   nd = alloc Node
   nd.kind = kind
   nd.items = vec_new(8)
@@ -104,25 +105,25 @@ io node_new (kind) -> Node effects(write, alloc)
   nd.out = vec_new(8)
   nd
 
-io item_new (name: bytes, ex: Expr) -> Item effects(write, alloc)
+fn item_new (name: bytes, ex: Expr) -> Item effects(write, alloc)
   it = alloc Item
   it.name = name
   it.ex = ex
   it
 
-io plan_out (pl: Plan) -> Vec<Col> effects(read)
+fn plan_out (pl: Plan) -> Vec<Col> effects(read)
   pl.nodes[pl.nodes.len - 1].out
 
-# `sort | head k` keeps k rows per worker instead of sorting everything.
-io topk_of (pl: Plan, i) -> i64 effects(read)
+// `sort | head k` keeps k rows per worker instead of sorting everything.
+fn topk_of (pl: Plan, i) -> i64 effects(read)
   if i + 1 >= pl.nodes.len; return 0; end
   nx = pl.nodes[i + 1]
   if pl.nodes[i].kind == Pk.Sort && nx.kind == Pk.Head && nx.n > 0 && nx.n <= 65536; return nx.n; end
   0
 
-# ---- printing -------------------------------------------------------------
+// ---- printing -------------------------------------------------------------
 
-io op_text (op) -> i64 effects(read)
+fn op_text (op) -> i64 effects(read)
   match op
     Op.Add => return "+"
     Op.Sub => return "-"
@@ -192,7 +193,7 @@ io op_text (op) -> i64 effects(read)
   end
   ""
 
-io ag_text (op) -> i64 effects(read)
+fn ag_text (op) -> i64 effects(read)
   match op
     Ag.Count => return "count"
     Ag.Sum => return "sum"
@@ -206,7 +207,7 @@ io ag_text (op) -> i64 effects(read)
   end
   ""
 
-io ex_put (b: bytes, e: Expr, nested) effects(read, write, alloc, trap)
+fn ex_put (b: bytes, e: Expr, nested) effects(read, write, alloc, trap)
   if e.kind == Ex.Col
     bytes_push(b, e.name)
     return 0
@@ -217,7 +218,7 @@ io ex_put (b: bytes, e: Expr, nested) effects(read, write, alloc, trap)
     elif e.ty == Ty.Float
       bytes_push(b, e.name)
     elif e.ty >= Ty.Str
-      # Text, or a date, time or geometry that was written as text.
+      // Text, or a date, time or geometry that was written as text.
       bytes_push_u8(b, '"')
       bytes_push(b, e.name)
       bytes_push_u8(b, '"')
@@ -252,7 +253,7 @@ io ex_put (b: bytes, e: Expr, nested) effects(read, write, alloc, trap)
   bytes_push_u8(b, ')')
   0
 
-io ex_text (e: Expr) -> bytes effects(read, write, alloc, trap)
+fn ex_text (e: Expr) -> bytes effects(read, write, alloc, trap)
   b = bytes_new(64)
   ex_put(b, e, 0)
   b

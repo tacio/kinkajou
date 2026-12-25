@@ -1,24 +1,24 @@
-# kinkajou: a small columnar dataframe engine in pure UltraLang.
-#
-#   use kinkajou
-#   io main ()
-#     kj = kj_new(0)
-#     df = kj_query(kj, fmt "trips.csv | filter fare > 10 | group city agg n = count()")
-#     if df == 0; println "{kj.err:s}"; exit(1); end
-#     for i in 0..df.n; println "{kj_text(kj, df, i, 0):s} {kj_int(df, i, 1)}"; end
-#
-# See README.md for the query language.
-#
-# This module is the public API. The layers below it, each of which only knows the
-# ones before:
-#
-#   base    cells, memory, numbers, dates, JSON
-#   codec   decompression
-#   geo     geometries
-#   core    the session, the worker pool, frames and sources
-#   query   from text to a plan with types
-#   engine  running a plan
-#   format  reading and writing files
+// kinkajou: a small columnar dataframe engine in pure UltraLang.
+//
+//   use kinkajou
+//   io main ()
+//     kj = kj_new(0)
+//     df = kj_query(kj, fmt "trips.csv | filter fare > 10 | group city agg n = count()")
+//     if df == 0; println "{kj.err:s}"; exit(1); end
+//     for i in 0..df.n; println "{kj_text(kj, df, i, 0):s} {kj_int(df, i, 1)}"; end
+//
+// See README.md for the query language.
+//
+// This module is the public API. The layers below it, each of which only knows the
+// ones before:
+//
+//   base    cells, memory, numbers, dates, JSON
+//   codec   decompression
+//   geo     geometries
+//   core    the session, the worker pool, frames and sources
+//   query   from text to a plan with types
+//   engine  running a plan
+//   format  reading and writing files
 
 use ./base/cell
 use ./base/flt
@@ -34,9 +34,9 @@ use ./format/out
 use ./format/text_write
 use ./format/write
 
-# A session: options, the worker pool and registered frames. threads = 0 means
-# one per CPU.
-io kj_new (threads) -> Ctx effects(read, write, alloc, io, trap)
+// A session: options, the worker pool and registered frames. threads = 0 means
+// one per CPU.
+fn kj_new (threads) -> Ctx effects(read, write, alloc, io, trap)
   c = alloc Ctx
   c.err = bytes_new(128)
   c.note = bytes_new(128)
@@ -47,10 +47,10 @@ io kj_new (threads) -> Ctx effects(read, write, alloc, io, trap)
   c.pool = pool_new(c)
   c
 
-# Testing aid: read tiny blocks and take every parallel path, however small the
-# input, so that boundary and merge bugs show up on small cases. Odd sizes also
-# start a new hash table for every batch.
-io kj_stress (c: Ctx, block) effects(read, write, trap)
+// Testing aid: read tiny blocks and take every parallel path, however small the
+// input, so that boundary and merge bugs show up on small cases. Odd sizes also
+// start a new hash table for every batch.
+fn kj_stress (c: Ctx, block) effects(read, write, trap)
   p: Pool = c.pool
   p.block = max(1, block)
   p.morsel = max(1, block / 8)
@@ -58,8 +58,8 @@ io kj_stress (c: Ctx, block) effects(read, write, trap)
   if block & 1; p.cached = 0; end
   0
 
-# Parse, bind and optimize a query without running it. Returns 0 on error.
-io kj_plan (c: Ctx, q: bytes) -> Plan effects(read, write, alloc, io, state, trap)
+// Parse, bind and optimize a query without running it. Returns 0 on error.
+fn kj_plan (c: Ctx, q: bytes) -> Plan effects(read, write, alloc, io, state, trap)
   bytes_clear(c.err)
   bytes_clear(c.note)
   c.restarts = 0
@@ -68,52 +68,52 @@ io kj_plan (c: Ctx, q: bytes) -> Plan effects(read, write, alloc, io, state, tra
   pl = parse_query(c, q)
   if failed(c); return 0; end
   p: Pool = c.pool
-  if plan_open(c, p.workers[0], pl) == 0; return 0; end
+  if plan_open(c, worker_at(p, 0), pl) == 0; return 0; end
   if plan_prepare(c, pl) == 0; return 0; end
   pl
 
-# The plan as text, a line per step.
-io kj_explain (pl: Plan) -> bytes effects(read, write, alloc, trap)
+// The plan as text, a line per step.
+fn kj_explain (pl: Plan) -> bytes effects(read, write, alloc, trap)
   b = bytes_new(1024)
   plan_explain(b, pl, 0)
   b
 
-# Run a query. Returns 0 on error, with the message in c.err.
-io kj_query (c: Ctx, q: bytes) -> Frame effects(read, write, alloc, io, state, trap)
+// Run a query. Returns 0 on error, with the message in c.err.
+fn kj_query (c: Ctx, q: bytes) -> Frame effects(read, write, alloc, io, state, trap)
   pl = kj_plan(c, q)
   if pl == 0; return 0; end
   fr = exec_plan(c, pl, pl)
   if failed(c); return 0; end
   frame_pick(fr, pl.order, 0, fr.n)
 
-# Make a frame available to queries as @name.
-io kj_register (c: Ctx, name: bytes, fr: Frame) effects(read, write, alloc)
+// Make a frame available to queries as @name.
+fn kj_register (c: Ctx, name: bytes, fr: Frame) effects(read, write, alloc)
   frames = c.frames
   map_set_i64(frames, name, fr)
   0
 
-io kj_int (fr: Frame, row, col) -> i64 effects(read)
+fn kj_int (fr: Frame, row, col) -> i64 effects(read)
   ptr_read_i64(fr.cols[col].data, row << 3)
 
-io kj_is_null (fr: Frame, row, col) -> i64 effects(read)
+fn kj_is_null (fr: Frame, row, col) -> i64 effects(read)
   kj_int(fr, row, col) == NUL
 
-io kj_text (c: Ctx, fr: Frame, row, col) -> bytes effects(read, write, alloc, trap)
+fn kj_text (c: Ctx, fr: Frame, row, col) -> bytes effects(read, write, alloc, trap)
   b = bytes_new(32)
   cell_put(out_new(c, -1), b, fr.cols[col], row)
   b
 
-# Write the frame to a file, in the format that its name asks for: .parquet,
-# .arrow, .arrows, .geojson, .geojsonl, .json, or else CSV. Returns 0 on error.
-io kj_save (c: Ctx, fr: Frame, path: bytes) -> i64 effects(read, write, alloc, io, state, trap)
+// Write the frame to a file, in the format that its name asks for: .parquet,
+// .arrow, .arrows, .geojson, .geojsonl, .json, or else CSV. Returns 0 on error.
+fn kj_save (c: Ctx, fr: Frame, path: bytes) -> i64 effects(read, write, alloc, io, state, trap)
   kj_save_as(c, fr, path, format_of(path))
 
-io kj_save_as (c: Ctx, fr: Frame, path: bytes, mode) -> i64 effects(read, write, alloc, io, state, trap)
+fn kj_save_as (c: Ctx, fr: Frame, path: bytes, mode) -> i64 effects(read, write, alloc, io, state, trap)
   bytes_clear(c.err)
   if write_check(c, fr, mode) == 0; return 0; end
-  # Opening for writing neither creates a file nor empties it. Pipes and devices
-  # have no size and are left alone.
-  if path_stat(path) != 0; file_write(path, fmt ""); end
+  // Opening for writing neither creates a file nor empties it. Pipes and devices
+  // have no size and are left alone. If this fails, so does opening it.
+  if path_stat(path) != 0; _ = file_write(path, fmt ""); end
   fd = fd_open(path, 1)
   if fd < 0; return fail(c, fmt "cannot write {path:s}"); end
   ok = write_as(c, fr, out_new(c, fd), mode, 0)
@@ -121,14 +121,14 @@ io kj_save_as (c: Ctx, fr: Frame, path: bytes, mode) -> i64 effects(read, write,
   if ok == 0; return fail(c, fmt "writing {path:s} failed"); end
   1
 
-# The frame as CSV text.
-io kj_csv (c: Ctx, fr: Frame) -> bytes effects(read, write, alloc, io, trap)
+// The frame as CSV text.
+fn kj_csv (c: Ctx, fr: Frame) -> bytes effects(read, write, alloc, io, trap)
   o = out_new(c, -1)
   write_csv(fr, o)
   o.b
 
-# The frame as JSON lines.
-io kj_json (c: Ctx, fr: Frame) -> bytes effects(read, write, alloc, io, trap)
+// The frame as JSON lines.
+fn kj_json (c: Ctx, fr: Frame) -> bytes effects(read, write, alloc, io, trap)
   o = out_new(c, -1)
   write_json(fr, o)
   o.b

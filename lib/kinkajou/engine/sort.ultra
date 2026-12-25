@@ -1,23 +1,22 @@
-# engine/sort: a stable parallel merge sort.
-#
-# Rows are sorted as (prefix, row) pairs. The prefix is an i64 whose signed
-# order matches the first key's order, so most comparisons touch no column.
+// engine/sort: a stable parallel merge sort.
+//
+// Rows are sorted as (prefix, row) pairs. The prefix is an i64 whose signed
+// order matches the first key's order, so most comparisons touch no column.
 
 use ../base/cell
 use ../base/flt
-use ../base/mem
 use ../base/view
 use ../core/frame
 use ../core/pool
 use ../query/ast
 
-# What to sort by: the cells of each key, its type and its direction.
+// What to sort by: the cells of each key, its type and its direction.
 struct SortSpec
   nk: i64
   keys: vec
   tys: vec
   desc: vec
-  # Is the prefix not enough to tell two rows apart?
+  // Is the prefix not enough to tell two rows apart?
   tie: i64
 end
 
@@ -39,8 +38,8 @@ struct GatherJob
   dst: vec
 end
 
-# Order-preserving first word of a key; nulls sort last in either direction.
-io sort_prefix (v, ty, desc) -> i64 effects(read)
+// Order-preserving first word of a key; nulls sort last in either direction.
+fn sort_prefix (v, ty, desc) -> i64 effects(read)
   if v == NUL; return NUL - 1; end
   if ty == Ty.Float
     v = f_key(v)
@@ -58,8 +57,8 @@ io sort_prefix (v, ty, desc) -> i64 effects(read)
   end
   if desc then -1 - v else v end
 
-# Full comparison of rows i and j, for when prefixes are equal.
-io sort_tie (sp: SortSpec, i, j) -> i64 effects(read)
+// Full comparison of rows i and j, for when prefixes are equal.
+fn sort_tie (sp: SortSpec, i, j) -> i64 effects(read)
   for k in 0..sp.nk
     p = sp.keys[k]
     x = ptr_read_i64(p, i << 3)
@@ -77,16 +76,16 @@ io sort_tie (sp: SortSpec, i, j) -> i64 effects(read)
   end
   0
 
-# Does pair `y` sort strictly before pair `x`?
-io pair_before (sp: SortSpec, y, x) -> i64 effects(read)
+// Does pair `y` sort strictly before pair `x`?
+fn pair_before (sp: SortSpec, y, x) -> i64 effects(read)
   a = ptr_read_i64(y, 0)
   b = ptr_read_i64(x, 0)
   if a != b; return a < b; end
   if sp.tie == 0; return 0; end
   sort_tie(sp, ptr_read_i64(y, 8), ptr_read_i64(x, 8)) < 0
 
-# Stable merge of pair ranges [a, ae) and [b, be) into d.
-io merge_pairs (sp: SortSpec, a, ae, b, be, d) effects(read, write)
+// Stable merge of pair ranges [a, ae) and [b, be) into d.
+fn merge_pairs (sp: SortSpec, a, ae, b, be, d) effects(read, write)
   tie = sp.tie
   while a < ae && b < be
     x = ptr_read_i64(a, 0)
@@ -108,8 +107,8 @@ io merge_pairs (sp: SortSpec, a, ae, b, be, d) effects(read, write)
   if b < be; mem_copy(d, b, be - b); end
   0
 
-# Sort pairs a[0..n] in place, using t as scratch.
-io sort_run (sp: SortSpec, a, t, n) effects(read, write)
+// Sort pairs a[0..n] in place, using t as scratch.
+fn sort_run (sp: SortSpec, a, t, n) effects(read, write)
   i = 0
   while i < n
     e = min(i + 12, n)
@@ -153,12 +152,12 @@ io sort_run (sp: SortSpec, a, t, n) effects(read, write)
   if src != a; mem_copy(a, src, n << 4); end
   0
 
-io run_at (j: SortJob, r) -> i64 effects(read, trap)
+fn run_at (j: SortJob, r) -> i64 effects(read, trap)
   if r >= j.runs; return j.n; end
   j.n * r / j.runs
 
-# How many of the first `d` merged pairs come from A (merge-path co-ranking).
-io corank (sp: SortSpec, a, na, b, nb, d) -> i64 effects(read, trap)
+// How many of the first `d` merged pairs come from A (merge-path co-ranking).
+fn corank (sp: SortSpec, a, na, b, nb, d) -> i64 effects(read, trap)
   lo = max(0, d - nb)
   hi = min(d, na)
   while lo < hi
@@ -167,7 +166,7 @@ io corank (sp: SortSpec, a, na, b, nb, d) -> i64 effects(read, trap)
   end
   lo
 
-io job_sort_run (w: Worker, j: SortJob) effects(read, write, io, trap)
+fn job_sort_run (w: Worker, j: SortJob) effects(read, write, io, trap)
   while 1
     r = claim(w)
     if r >= j.runs; break; end
@@ -176,8 +175,8 @@ io job_sort_run (w: Worker, j: SortJob) effects(read, write, io, trap)
   end
   0
 
-# One merge round: each pair of runs is split into `parts` independent slices.
-io job_sort_merge (w: Worker, j: SortJob) effects(read, write, io, trap)
+// One merge round: each pair of runs is split into `parts` independent slices.
+fn job_sort_merge (w: Worker, j: SortJob) effects(read, write, io, trap)
   while 1
     t = claim(w)
     if t >= j.tasks; break; end
@@ -198,8 +197,8 @@ io job_sort_merge (w: Worker, j: SortJob) effects(read, write, io, trap)
   end
   0
 
-# Sort n pairs; returns whichever buffer holds the result.
-io sort_pairs (p: Pool, sp: SortSpec, a, n) -> i64 effects(read, write, alloc, io, state, trap)
+// Sort n pairs; returns whichever buffer holds the result.
+fn sort_pairs (p: Pool, sp: SortSpec, a, n) -> i64 effects(read, write, alloc, io, state, trap)
   j = alloc SortJob
   j.sp = sp
   j.a = a
@@ -224,8 +223,8 @@ io sort_pairs (p: Pool, sp: SortSpec, a, n) -> i64 effects(read, write, alloc, i
   end
   j.a
 
-# dst[c][i] = src[c][perm[i].row]
-io job_gather (w: Worker, j: GatherJob) effects(read, write, io)
+// dst[c][i] = src[c][perm[i].row]
+fn job_gather (w: Worker, j: GatherJob) effects(read, write, io)
   while 1
     lo = claim(w) * 16384
     if lo >= j.n; break; end
@@ -240,8 +239,8 @@ io job_gather (w: Worker, j: GatherJob) effects(read, write, io)
   end
   0
 
-# The first `n` rows of `fr` in `perm` order, keeping the columns in `cols`.
-io frame_gather (p: Pool, fr: Frame, cols: Vec<Col>, perm, n) -> Frame effects(read, write, alloc, io, state, trap)
+// The first `n` rows of `fr` in `perm` order, keeping the columns in `cols`.
+fn frame_gather (p: Pool, fr: Frame, cols: Vec<Col>, perm, n) -> Frame effects(read, write, alloc, io, state, trap)
   out = alloc Frame
   out.n = n
   out.cols = vec_new(cols.len + 1)
@@ -260,7 +259,7 @@ io frame_gather (p: Pool, fr: Frame, cols: Vec<Col>, perm, n) -> Frame effects(r
   par_run(p, fn_ref(job_gather), j, n < p.cutoff)
   out
 
-io sort_spec (cols: Vec<Col>, items: Vec<Item>) -> SortSpec effects(read, write, alloc)
+fn sort_spec (cols: Vec<Col>, items: Vec<Item>) -> SortSpec effects(read, write, alloc)
   sp = alloc SortSpec
   sp.nk = items.len
   sp.keys = vec_new(4)
@@ -275,8 +274,8 @@ io sort_spec (cols: Vec<Col>, items: Vec<Item>) -> SortSpec effects(read, write,
   sp.tie = sp.nk > 1 || is_view(sp.tys[0])
   sp
 
-# (prefix, row) for every row of the first key.
-io sort_keys (sp: SortSpec, n) -> i64 effects(read, write, alloc)
+// (prefix, row) for every row of the first key.
+fn sort_keys (sp: SortSpec, n) -> i64 effects(read, write, alloc)
   a = buf_alloc(n * 16 + 16)
   p = sp.keys[0]
   ty = sp.tys[0]
@@ -287,6 +286,6 @@ io sort_keys (sp: SortSpec, n) -> i64 effects(read, write, alloc)
   end
   a
 
-io frame_sort (p: Pool, fr: Frame, items: Vec<Item>, cols: Vec<Col>) -> Frame effects(read, write, alloc, io, state, trap)
+fn frame_sort (p: Pool, fr: Frame, items: Vec<Item>, cols: Vec<Col>) -> Frame effects(read, write, alloc, io, state, trap)
   sp = sort_spec(fr.cols, items)
   frame_gather(p, fr, cols, sort_pairs(p, sp, sort_keys(sp, fr.n), fr.n), fr.n)

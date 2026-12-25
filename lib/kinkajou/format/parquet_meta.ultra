@@ -1,4 +1,4 @@
-# format/parquet_meta: what the footer of a Parquet file says.
+// format/parquet_meta: what the footer of a Parquet file says.
 
 use ../base/json
 use ../base/mem
@@ -11,16 +11,16 @@ use ./thrift
 
 enum Pt { Bool, Int32, Int64, Int96, Float, Double, Bytes, Fixed }
 
-# One column of one row group, from the footer.
+// One column of one row group, from the footer.
 struct PqChunk
   codec: i64
   off: i64
   size: i64
-  # statistics: views of the encoded bounds or 0, and nulls or -1
+  // statistics: views of the encoded bounds or 0, and nulls or -1
   lo: i64
   hi: i64
   nulls: i64
-  # bounds of geometries: address of xmin, xmax, ymin, ymax, or 0
+  // bounds of geometries: address of xmin, xmax, ymin, ymax, or 0
   box: i64
 end
 
@@ -32,7 +32,7 @@ struct PqElem
   kids: i64
   conv: i64
   scale: i64
-  # logical type: its number, and the parameters of the ones that have any
+  // logical type: its number, and the parameters of the ones that have any
   logic: i64
   utc: i64
   unit: i64
@@ -44,19 +44,19 @@ end
 struct Pq
   elems: Vec<PqElem>
   at: i64
-  # chunks of group g are at g * leaves
+  // chunks of group g are at g * leaves
   leaves: i64
   chunks: Vec<PqChunk>
-  # column names left out because they repeat
+  // column names left out because they repeat
   skipped: bytes
-  # per column: columns holding the bounds of its geometries, see geo_meta
+  // per column: columns holding the bounds of its geometries, see geo_meta
   cover: vec
 end
 
-# ---- thrift structures ----------------------------------------------------
+// ---- thrift structures ----------------------------------------------------
 
-io pq_unit (t: Th) -> i64 effects(read, write)
-  # A union of empty structs: milliseconds, microseconds or nanoseconds.
+fn pq_unit (t: Th) -> i64 effects(read, write)
+  // A union of empty structs: milliseconds, microseconds or nanoseconds.
   id = th_field(t, 0)
   if id > 0
     th_skip(t, t.ty, 0)
@@ -64,7 +64,7 @@ io pq_unit (t: Th) -> i64 effects(read, write)
   end
   max(1, id) * 3
 
-io pq_logic (t: Th, x: PqElem) effects(read, write, alloc)
+fn pq_logic (t: Th, x: PqElem) effects(read, write, alloc)
   id = th_field(t, 0)
   x.logic = id
   if id == 0; return 0; end
@@ -83,11 +83,11 @@ io pq_logic (t: Th, x: PqElem) effects(read, write, alloc)
     else th_skip(t, t.ty, 0)
     end
   end
-  # End of the union itself.
+  // End of the union itself.
   th_field(t, id)
   0
 
-io pq_elem (t: Th) -> PqElem effects(read, write, alloc)
+fn pq_elem (t: Th) -> PqElem effects(read, write, alloc)
   x = alloc PqElem
   x.conv = -1
   x.phys = -1
@@ -109,7 +109,7 @@ io pq_elem (t: Th) -> PqElem effects(read, write, alloc)
   end
   x
 
-io pq_stats (t: Th, ch: PqChunk, a: Arena) effects(read, write, alloc)
+fn pq_stats (t: Th, ch: PqChunk, a: Arena) effects(read, write, alloc)
   old_lo = 0
   old_hi = 0
   k = 0
@@ -128,15 +128,15 @@ io pq_stats (t: Th, ch: PqChunk, a: Arena) effects(read, write, alloc)
     else th_skip(t, t.ty, 0)
     end
   end
-  # The older pair was written with an unspecified order; it can only be trusted
-  # for signed numbers, which pq_bound checks.
+  // The older pair was written with an unspecified order; it can only be trusted
+  // for signed numbers, which pq_bound checks.
   if ch.lo == 0 && ch.hi == 0 && old_lo != 0 && old_hi != 0 && sv_len(old_lo) <= 8
     ch.lo = -old_lo
     ch.hi = -old_hi
   end
   0
 
-io pq_geo_stats (t: Th, ch: PqChunk) effects(read, write, alloc)
+fn pq_geo_stats (t: Th, ch: PqChunk) effects(read, write, alloc)
   k = 0
   while 1
     k = th_field(t, k)
@@ -161,7 +161,7 @@ io pq_geo_stats (t: Th, ch: PqChunk) effects(read, write, alloc)
   end
   0
 
-io pq_col (t: Th, a: Arena) -> PqChunk effects(read, write, alloc)
+fn pq_col (t: Th, a: Arena) -> PqChunk effects(read, write, alloc)
   ch = alloc PqChunk
   ch.nulls = -1
   data = 0
@@ -189,31 +189,31 @@ io pq_col (t: Th, a: Arena) -> PqChunk effects(read, write, alloc)
       end
     end
   end
-  # Some writers leave the offset of a missing dictionary at zero.
+  // Some writers leave the offset of a missing dictionary at zero.
   ch.off = if dict > 0 && dict < data then dict else data end
   ch
 
-io pq_of (s: Src) -> Pq effects(read)
+fn pq_of (s: Src) -> Pq effects(read)
   cf: ColFile = s.file
   cf.meta
 
-# The chunk of column f in row group g.
-io pq_chunk_of (s: Src, g, f) -> PqChunk effects(read)
+// The chunk of column f in row group g.
+fn pq_chunk_of (s: Src, g, f) -> PqChunk effects(read)
   cf: ColFile = s.file
   pq: Pq = cf.meta
   pq.chunks[g * pq.leaves + cf.fields[f].leaf]
 
-io pq_bad (c: Ctx, s: Src) -> i64 effects(read, write, alloc)
+fn pq_bad (c: Ctx, s: Src) -> i64 effects(read, write, alloc)
   fail(c, fmt "{s.path:s}: the Parquet metadata is damaged")
 
-# ---- columns --------------------------------------------------------------
+// ---- columns --------------------------------------------------------------
 
-# Leaves are counted under a name no column can have.
-io names_left (names: map) -> i64 effects(read)
+// Leaves are counted under a name no column can have.
+fn names_left (names: map) -> i64 effects(read)
   map_get_i64(names, "\n", 0)
 
-# Coordinate system of a GEOMETRY column as the format spells it.
-io pq_crs (s: bytes, metas: map) -> bytes effects(read, write, alloc)
+// Coordinate system of a GEOMETRY column as the format spells it.
+fn pq_crs (s: bytes, metas: map) -> bytes effects(read, write, alloc)
   if s == 0; return fmt "OGC:CRS84"; end
   if s.len == 0; return fmt "OGC:CRS84"; end
   if s.len > 5 && str_eq(bytes_ptr(s), 5, "srid:", 5)
@@ -226,9 +226,9 @@ io pq_crs (s: bytes, metas: map) -> bytes effects(read, write, alloc)
   end
   s
 
-# Walk the schema depth first. Members of a struct become columns `a.b`; anything
-# below a repeated element is left out.
-io pq_field (s: Src, cf: ColFile, pq: Pq, prefix: bytes, maxdef, gone, names: map) effects(read, write, alloc)
+// Walk the schema depth first. Members of a struct become columns `a.b`; anything
+// below a repeated element is left out.
+fn pq_field (s: Src, cf: ColFile, pq: Pq, prefix: bytes, maxdef, gone, names: map) effects(read, write, alloc)
   if pq.at >= pq.elems.len; return 0; end
   x = pq.elems[pq.at]
   pq.at = pq.at + 1
@@ -241,7 +241,7 @@ io pq_field (s: Src, cf: ColFile, pq: Pq, prefix: bytes, maxdef, gone, names: ma
     gone = 1
   end
   if x.kids > 0 || x.phys < 0
-    # Of a list or map only its own name is worth mentioning.
+    // Of a list or map only its own name is worth mentioning.
     for i in 0..x.kids; pq_field(s, cf, pq, name, maxdef, gone, names); end
     return 0
   end
@@ -267,7 +267,7 @@ io pq_field (s: Src, cf: ColFile, pq: Pq, prefix: bytes, maxdef, gone, names: ma
   vec_push(s.crs, 0)
   0
 
-io pq_conv (f: Field, x: PqElem) effects(read, write)
+fn pq_conv (f: Field, x: PqElem) effects(read, write)
   g = x.logic
   v = x.conv
   dec = g == 5 || v == 5
@@ -316,14 +316,14 @@ io pq_conv (f: Field, x: PqElem) effects(read, write)
   end
   0
 
-io is_bytes (f: Field) -> i64 effects(read)
+fn is_bytes (f: Field) -> i64 effects(read)
   f.phys == Pt.Bytes || f.phys == Pt.Fixed || f.phys == Pt.Int96
 
-# ---- GeoParquet -----------------------------------------------------------
+// ---- GeoParquet -----------------------------------------------------------
 
-# The `geo` entry of GeoParquet: which columns are geometries, in which
-# coordinate system, and which other columns hold their bounds.
-io geo_meta (s: Src, cf: ColFile, pq: Pq, geo: bytes) effects(read, write, alloc)
+// The `geo` entry of GeoParquet: which columns are geometries, in which
+// coordinate system, and which other columns hold their bounds.
+fn geo_meta (s: Src, cf: ColFile, pq: Pq, geo: bytes) effects(read, write, alloc)
   cols = json_get(bytes_ptr(geo), geo.len, "columns")
   if cols == 0; return 0; end
   for i in 0..s.names.len
@@ -349,8 +349,8 @@ io geo_meta (s: Src, cf: ColFile, pq: Pq, geo: bytes) effects(read, write, alloc
   end
   0
 
-# Column numbers of xmin, ymin, xmax and ymax, or 0.
-io geo_cover (s: Src, cf: ColFile, p, n) -> i64 effects(read, write, alloc)
+// Column numbers of xmin, ymin, xmax and ymax, or 0.
+fn geo_cover (s: Src, cf: ColFile, p, n) -> i64 effects(read, write, alloc)
   v = json_get(p, n, "covering")
   if v == 0; return 0; end
   v = json_get(sv_ptr(v), sv_len(v), "bbox")

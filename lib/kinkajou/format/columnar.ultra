@@ -1,15 +1,15 @@
-# format/columnar: reading columnar files.
-#
-# A file is a list of groups (row groups in Parquet, record batches in Arrow) of
-# column chunks. Groups are read in waves, a few at a time, each in three steps
-# that all workers share:
-#
-#   1  fetch each chunk, find its parts, and decode its dictionary
-#   2  decode each part into the wave's cell buffers, one buffer per column
-#   3  run the query over the rows, straight from those buffers
-#
-# Buffers are used again for the next wave, so memory depends on the size of the
-# groups and not on that of the file.
+// format/columnar: reading columnar files.
+//
+// A file is a list of groups (row groups in Parquet, record batches in Arrow) of
+// column chunks. Groups are read in waves, a few at a time, each in three steps
+// that all workers share:
+//
+//   1  fetch each chunk, find its parts, and decode its dictionary
+//   2  decode each part into the wave's cell buffers, one buffer per column
+//   3  run the query over the rows, straight from those buffers
+//
+// Buffers are used again for the next wave, so memory depends on the size of the
+// groups and not on that of the file.
 
 use ../base/cell
 use ../base/mem
@@ -25,22 +25,22 @@ use ./convert
 const WAVE_ROWS = 1048576
 const WAVE_CELLS = 16777216
 
-# Rows a group may claim to have; more can only be a damaged file.
+// Rows a group may claim to have; more can only be a damaged file.
 const MAX_GROUP = 1 << 30
 
-# The `file` of a source in a columnar format: rows per group, how to read each
-# column, and the format's metadata with references to its functions. Those that a
-# format has no use for are 0.
-#
-#   prepare  io (r: Reader, ch: Chunk)   Before a wave, on one thread.
-#   fetch    io (r: Reader, ch: Chunk)   Step 1: read the chunk, list its parts.
-#   part     io (r: Reader, ch: Chunk, pt: Part)
-#                                        Step 2: put the cells of the part at
-#                                        `ch.out`, from row `pt.first` on.
-#   matches  io (c: Ctx, s: Src, g, tests: Vec<Expr>) -> i64
-#                                        May group g hold a row that passes?
-#
-# Problems go to `col_fault`, or to `r.fault` where the column is not at hand.
+// The `file` of a source in a columnar format: rows per group, how to read each
+// column, and the format's metadata with references to its functions. Those that a
+// format has no use for are 0.
+//
+//   prepare  fn (r: Reader, ch: Chunk)   Before a wave, on one thread.
+//   fetch    fn (r: Reader, ch: Chunk)   Step 1: read the chunk, list its parts.
+//   part     fn (r: Reader, ch: Chunk, pt: Part)
+//                                        Step 2: put the cells of the part at
+//                                        `ch.out`, from row `pt.first` on.
+//   matches  fn (c: Ctx, s: Src, g, tests: Vec<Expr>) -> i64
+//                                        May group g hold a row that passes?
+//
+// Problems go to `col_fault`, or to `r.fault` where the column is not at hand.
 struct ColFile
   rows: vec
   fields: Vec<Field>
@@ -56,33 +56,34 @@ struct Chunk
   group: i64
   f: i64
   fld: Field
-  # type of the cells to make, and where they go
+  // type of the cells to make, and where they go
   ty: i64
   out: i64
-  # rows before this group in the wave, and in this group
+  // rows before this group in the wave, and in this group
   at: i64
   n: i64
-  parts: Vec<Part>
-  # memory for the encoded bytes, used again for the next wave
+  // Of Part, which knows its chunk and so has to be declared after it.
+  parts: vec
+  // memory for the encoded bytes, used again for the next wave
   buf: i64
   cap: i64
-  # the dictionary as cells, and whether it has a null
+  // the dictionary as cells, and whether it has a null
   dict: i64
   ndict: i64
   dcap: i64
   dnull: i64
-  # did a part have nulls?
+  // did a part have nulls?
   nulls: i64
-  # what the format wants to remember
+  // what the format wants to remember
   own: i64
 end
 
-# A stretch of consecutive rows of a chunk that can be decoded on its own.
+// A stretch of consecutive rows of a chunk that can be decoded on its own.
 struct Part
   ch: Chunk
   first: i64
   n: i64
-  # what the format wants to remember
+  // what the format wants to remember
   own: i64
 end
 
@@ -95,15 +96,15 @@ struct Wave
   chunks: Vec<Chunk>
   nc: i64
   parts: Vec<Part>
-  # per column read: its buffer of `cap` cells, whether it holds nulls, its register
+  // per column read: its buffer of `cap` cells, whether it holds nulls, its register
   cells: vec
   nulls: vec
   regs: vec
   cap: i64
 end
 
-# Make `s` a columnar source. The format fills in the columns and the rest.
-io cols_new (s: Src, meta) -> ColFile effects(write, alloc, io)
+// Make `s` a columnar source. The format fills in the columns and the rest.
+fn cols_new (s: Src, meta) -> ColFile effects(write, alloc, io)
   cf = alloc ColFile
   cf.rows = vec_new(16)
   cf.fields = vec_new(16)
@@ -114,7 +115,7 @@ io cols_new (s: Src, meta) -> ColFile effects(write, alloc, io)
   s.scan = fn_ref(cols_scan)
   cf
 
-io part_add (ch: Chunk, first, n, own) effects(read, write, alloc)
+fn part_add (ch: Chunk, first, n, own) effects(read, write, alloc)
   pt = alloc Part
   pt.ch = ch
   pt.first = first
@@ -123,18 +124,18 @@ io part_add (ch: Chunk, first, n, own) effects(read, write, alloc)
   vec_push(ch.parts, pt)
   0
 
-# ---- problems -------------------------------------------------------------
+// ---- problems -------------------------------------------------------------
 
-# Note a problem with column f; the first one is reported when the wave is done.
-io col_fault (r: Reader, f, what) effects(read, write)
+// Note a problem with column f; the first one is reported when the wave is done.
+fn col_fault (r: Reader, f, what) effects(read, write)
   if r.fault == 0 || r.fault_f < 0
     r.fault = what
     r.fault_f = f
   end
   0
 
-# After converting values of column f: pass on what `convert` noticed.
-io col_notes (r: Reader, s: Src, f) effects(read, write, io)
+// After converting values of column f: pass on what `convert` noticed.
+fn col_notes (r: Reader, s: Src, f) effects(read, write, io)
   w = r.w
   if r.wide
     need = w.need
@@ -150,9 +151,9 @@ io col_notes (r: Reader, s: Src, f) effects(read, write, io)
   if r.fault && r.fault_f < 0; r.fault_f = f; end
   0
 
-io cols_faults (c: Ctx, p: Pool, s: Src) -> i64 effects(read, write, alloc)
+fn cols_faults (c: Ctx, p: Pool, s: Src) -> i64 effects(read, write, alloc)
   for i in 0..p.nw
-    r: Reader = p.workers[i].reader
+    r: Reader = worker_at(p, i).reader
     if r == 0; continue; end
     if r.fault == 0; continue; end
     z = match r.fault
@@ -170,9 +171,9 @@ io cols_faults (c: Ctx, p: Pool, s: Src) -> i64 effects(read, write, alloc)
   end
   0
 
-# ---- jobs -----------------------------------------------------------------
+// ---- jobs -----------------------------------------------------------------
 
-io job_chunk (w: Worker, wv: Wave) effects(read, write, alloc, io, state, trap)
+fn job_chunk (w: Worker, wv: Wave) effects(read, write, alloc, io, state, trap)
   r = reader_of(w)
   arena_rewind(r.wave)
   if w.need.len == 0; need_reset(w, wv.src.names.len); end
@@ -181,30 +182,30 @@ io job_chunk (w: Worker, wv: Wave) effects(read, write, alloc, io, state, trap)
     if i >= wv.nc; break; end
     ch = wv.chunks[i]
     vec_clear(ch.parts)
-    fn_call(wv.file.fetch, r, ch)
+    call_ind(wv.file.fetch, r, ch)
     col_notes(r, wv.src, ch.f)
   end
   0
 
-io job_part (w: Worker, wv: Wave) effects(read, write, alloc, io, state, trap)
+fn job_part (w: Worker, wv: Wave) effects(read, write, alloc, io, state, trap)
   r = reader_of(w)
   while 1
     i = claim(w)
     if i >= wv.parts.len; break; end
     pt = wv.parts[i]
     ch = pt.ch
-    fn_call(wv.file.part, r, ch, pt)
+    call_ind(wv.file.part, r, ch, pt)
     col_notes(r, wv.src, ch.f)
   end
   0
 
-io job_rows (w: Worker, st: Stage) effects(read, write, alloc, io, state, trap)
+fn job_rows (w: Worker, st: Stage) effects(read, write, alloc, io, state, trap)
   wv: Wave = st.feed
   stage_enter(w, st)
   regs = w.regs
   nf = w.nf
   nc = wv.regs.len
-  # The registers of the source point into the wave for now.
+  // The registers of the source point into the wave for now.
   own = vec_new(nc + 1)
   for j in 0..nc; vec_push(own, regs[wv.regs[j]]); end
   while have_enough(st) == 0
@@ -229,8 +230,8 @@ io job_rows (w: Worker, st: Stage) effects(read, write, alloc, io, state, trap)
   for j in 0..nc; regs[wv.regs[j]] = own[j]; end
   0
 
-# Give the wave a chunk to read: column j of the scan, column f of the source.
-io wave_chunk (wv: Wave, g, j, f, ty) effects(read, write, alloc)
+// Give the wave a chunk to read: column j of the scan, column f of the source.
+fn wave_chunk (wv: Wave, g, j, f, ty) effects(read, write, alloc)
   if wv.nc == wv.chunks.len
     ch = alloc Chunk
     ch.parts = vec_new(16)
@@ -247,12 +248,12 @@ io wave_chunk (wv: Wave, g, j, f, ty) effects(read, write, alloc)
   ch.n = wv.file.rows[g]
   ch.ndict = 0
   ch.nulls = 0
-  # Filled in once the size of the wave is known.
+  // Filled in once the size of the wave is known.
   ch.out = j
   0
 
-# Stream the source through the stage, see Src.
-io cols_scan (c: Ctx, s: Src, st: Stage, tests: Vec<Expr>) effects(read, write, alloc, io, state, trap)
+// Stream the source through the stage, see Src.
+fn cols_scan (c: Ctx, s: Src, st: Stage, tests: Vec<Expr>) effects(read, write, alloc, io, state, trap)
   p: Pool = c.pool
   sc = st.scan
   cf: ColFile = s.file
@@ -278,7 +279,7 @@ io cols_scan (c: Ctx, s: Src, st: Stage, tests: Vec<Expr>) effects(read, write, 
   st.feed = wv
   most = min(WAVE_ROWS, max(65536, WAVE_CELLS / max(1, cols.len)))
   if p.cutoff == 0; most = 1; end
-  # `head n` with nothing before it that drops rows only needs that many.
+  // `head n` with nothing before it that drops rows only needs that many.
   stop = 1 << 62
   if st.limit > 0
     keeps = 1
@@ -294,7 +295,7 @@ io cols_scan (c: Ctx, s: Src, st: Stage, tests: Vec<Expr>) effects(read, write, 
       k = rows[g]
       if wv.n > 0 && wv.n + k > most || wv.n >= stop; break; end
       c.groups = c.groups + 1
-      if k > 0 && (cf.matches == 0 || fn_call(cf.matches, c, s, g, tests))
+      if k > 0 && (cf.matches == 0 || call_ind(cf.matches, c, s, g, tests))
         c.groups_read = c.groups_read + 1
         for j in 0..cols.len; wave_chunk(wv, g, j, cols[j], ptr_read_i64(sc.act, cols[j] << 3)); end
         wv.n = wv.n + k
@@ -309,7 +310,7 @@ io cols_scan (c: Ctx, s: Src, st: Stage, tests: Vec<Expr>) effects(read, write, 
   end
   0
 
-io wave_run (c: Ctx, p: Pool, st: Stage, wv: Wave, stop) effects(read, write, alloc, io, state, trap)
+fn wave_run (c: Ctx, p: Pool, st: Stage, wv: Wave, stop) effects(read, write, alloc, io, state, trap)
   if wv.n > wv.cap
     wv.cap = wv.n + wv.n / 4
     for j in 0..wv.cells.len; vec_set(wv.cells, j, buf_alloc(wv.cap * 8 + PAD)); end
@@ -321,18 +322,18 @@ io wave_run (c: Ctx, p: Pool, st: Stage, wv: Wave, stop) effects(read, write, al
       ch.out = wv.cells[ch.out] + (ch.at << 3)
     end
     for i in 0..p.nw
-      r: Reader = p.workers[i].reader
+      r: Reader = worker_at(p, i).reader
       if r != 0
         r.fault = 0
         r.fault_f = -1
       end
     end
     if wv.file.prepare != 0
-      w = p.workers[0]
+      w = worker_at(p, 0)
       r = reader_of(w)
       if w.need.len == 0; need_reset(w, wv.src.names.len); end
       for i in 0..wv.nc
-        fn_call(wv.file.prepare, r, wv.chunks[i])
+        call_ind(wv.file.prepare, r, wv.chunks[i])
         col_notes(r, wv.src, wv.chunks[i].f)
       end
     end
@@ -342,7 +343,8 @@ io wave_run (c: Ctx, p: Pool, st: Stage, wv: Wave, stop) effects(read, write, al
     for i in 0..wv.nc
       ch = wv.chunks[i]
       for k in 0..ch.parts.len
-        if ch.at + ch.parts[k].first < stop; vec_push(wv.parts, ch.parts[k]); end
+        pt: Part = ch.parts[k]
+        if ch.at + pt.first < stop; vec_push(wv.parts, pt); end
       end
     end
     par_run(p, fn_ref(job_part), wv, solo)

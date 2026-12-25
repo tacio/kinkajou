@@ -1,11 +1,11 @@
-# kinkajou as a library: build a small frame, join a big file against it, then
-# walk the result. Build and run from the repository root:
-#
-#   .toolchain/ultra build examples/top_cities.ultra --lib-dir lib -o top_cities
-#   ./top_cities trips.csv
+// kinkajou as a library: build a small frame, join a big file against it, then
+// walk the result. Build and run from the repository root:
+//
+//   .toolchain/ultra build examples/top_cities.ultra --lib-dir lib -o top_cities
+//   ./top_cities trips.csv
 use kinkajou
 
-io main () effects(read, write, alloc, io, state, trap)
+fn main () effects(read, write, alloc, io, state, trap)
   if arg_count != 1
     println "usage: top_cities TRIPS.csv"
     exit(2)
@@ -13,7 +13,7 @@ io main () effects(read, write, alloc, io, state, trap)
   trips = str_dup(arg_ptr(0), arg_len(0))
   kj = kj_new(0)
 
-  # Results are frames, and a registered frame is a source like any file.
+  // Results are frames, and a registered frame is a source like any file.
   busy = kj_query(kj, fmt "{trips:s} | group city agg trips = count() | sort trips desc | head 3")
   if busy == 0
     println "{kj.err:s}"

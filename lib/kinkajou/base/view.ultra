@@ -1,50 +1,50 @@
-# base/view: text as one i64, and hashing.
+// base/view: text as one i64, and hashing.
 
 use ./cell
 use ./mem
 
-# (address << 16) | length. Lengths of 65535 and up go through a two-word box
-# holding [length, address], flagged by the low bits being all ones.
-io sv_new (a: Arena, p, n) -> i64 effects(read, write, alloc)
+// (address << 16) | length. Lengths of 65535 and up go through a two-word box
+// holding [length, address], flagged by the low bits being all ones.
+fn sv_new (a: Arena, p, n) -> i64 effects(read, write, alloc)
   if n < 0xFFFF; return (p << 16) | n; end
   h = arena_alloc(a, 16)
   ptr_write_i64(h, 0, n)
   ptr_write_i64(h, 8, p)
   (h << 16) | 0xFFFF
 
-io sv_len (v) -> i64 effects(read)
+fn sv_len (v) -> i64 effects(read)
   n = v & 0xFFFF
   if n == 0xFFFF; return ptr_read_i64(v >> 16, 0); end
   n
 
-io sv_ptr (v) -> i64 effects(read)
+fn sv_ptr (v) -> i64 effects(read)
   if (v & 0xFFFF) == 0xFFFF; return ptr_read_i64(v >> 16, 8); end
   v >> 16
 
-# Copy a view's bytes into `a` so it outlives the buffer it points into.
-io sv_dup (a: Arena, v) -> i64 effects(read, write, alloc)
+// Copy a view's bytes into `a` so it outlives the buffer it points into.
+fn sv_dup (a: Arena, v) -> i64 effects(read, write, alloc)
   if v == NUL; return NUL; end
   n = sv_len(v)
   q = arena_alloc(a, n)
   if n > 0; mem_copy(q, sv_ptr(v), n); end
   sv_new(a, q, n)
 
-io sv_eq (x, y) -> i64 effects(read)
+fn sv_eq (x, y) -> i64 effects(read)
   if x == y; return 1; end
   if ((x ^ y) & 0xFFFF) != 0 || x == NUL || y == NUL; return 0; end
   n = sv_len(x)
   if n != sv_len(y); return 0; end
   mem_eq(sv_ptr(x), sv_ptr(y), n)
 
-io sv_cmp (x, y) -> i64 effects(read)
+fn sv_cmp (x, y) -> i64 effects(read)
   mem_cmp(sv_ptr(x), sv_len(x), sv_ptr(y), sv_len(y))
 
-io sv_hash (v) -> i64 effects(read)
+fn sv_hash (v) -> i64 effects(read)
   if v == NUL; return 0x51ED270B; end
   mem_hash(sv_ptr(v), sv_len(v))
 
-# A view of a copy of `b` in `a`.
-io sv_keep (a: Arena, b: bytes) -> i64 effects(read, write, alloc)
+// A view of a copy of `b` in `a`.
+fn sv_keep (a: Arena, b: bytes) -> i64 effects(read, write, alloc)
   q = arena_alloc(a, b.len)
   mem_copy(q, bytes_ptr(b), b.len)
   sv_new(a, q, b.len)

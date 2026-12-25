@@ -1,8 +1,8 @@
-# format/csv: a streaming, parallel CSV reader.
-#
-# Workers take turns pulling blocks off one descriptor; each block is cut at a
-# record boundary and the tail carried into the next, so blocks always start
-# outside quotes and memory stays constant however large the file is.
+// format/csv: a streaming, parallel CSV reader.
+//
+// Workers take turns pulling blocks off one descriptor; each block is cut at a
+// record boundary and the tail carried into the next, so blocks always start
+// outside quotes and memory stays constant however large the file is.
 
 use ../base/cell
 use ../base/mem
@@ -15,44 +15,44 @@ use ../query/ast
 use ../engine/program
 use ../engine/stage
 
-# A file being read. Everything below `body` is guarded by `lock`.
+// A file being read. Everything below `body` is guarded by `lock`.
 struct Csv
   src: Src
   sep: i64
-  # where records start, after the header
+  // where records start, after the header
   body: i64
   fd: i64
   mem: bytes
   mpos: i64
-  # the end of the last block, which belongs to the next one
+  // the end of the last block, which belongs to the next one
   carry: i64
   ncarry: i64
   carry_cap: i64
   eof: i64
-  # number of the next block
+  // number of the next block
   next: i64
   lock: i64
 end
 
-# The block a worker is parsing.
+// The block a worker is parsing.
 struct Block
   w: Worker
   buf: i64
   cap: i64
-  # where parsing has got to, and the end
+  // where parsing has got to, and the end
   p: i64
   e: i64
-  # Are there quotes in it?
+  // Are there quotes in it?
   hasq: i64
-  # the field last read: its text, and whether that was quoted
+  // the field last read: its text, and whether that was quoted
   fp: i64
   fl: i64
   fq: i64
-  # Did a value not fit the type of its column?
+  // Did a value not fit the type of its column?
   dirty: i64
 end
 
-io block_of (w: Worker) -> Block effects(read, write, alloc)
+fn block_of (w: Worker) -> Block effects(read, write, alloc)
   if w.block == 0
     b = alloc Block
     b.w = w
@@ -60,8 +60,8 @@ io block_of (w: Worker) -> Block effects(read, write, alloc)
   end
   w.block
 
-# Go to the start of the file. Returns 0 on error.
-io csv_start (c: Ctx, s: Csv) -> i64 effects(read, write, alloc, io)
+// Go to the start of the file. Returns 0 on error.
+fn csv_start (c: Ctx, s: Csv) -> i64 effects(read, write, alloc, io)
   s.eof = 0
   s.ncarry = 0
   s.next = 0
@@ -73,7 +73,7 @@ io csv_start (c: Ctx, s: Csv) -> i64 effects(read, write, alloc, io)
   if s.fd < 0; return fail(c, fmt "cannot open {s.src.path:s}"); end
   1
 
-io csv_read (s: Csv, dst, cap) -> i64 effects(read, write, io)
+fn csv_read (s: Csv, dst, cap) -> i64 effects(read, write, io)
   if s.mem != 0
     n = min(cap, s.mem.len - s.mpos)
     if n > 0; mem_copy(dst, bytes_ptr(s.mem) + s.mpos, n); end
@@ -82,14 +82,14 @@ io csv_read (s: Csv, dst, cap) -> i64 effects(read, write, io)
   end
   io_read(s.fd, dst, cap)
 
-# Length of the longest prefix of p[0..n] that ends a record, or 0.
-io csv_cut (b: Block, p, n) -> i64 effects(read, write)
+// Length of the longest prefix of p[0..n] that ends a record, or 0.
+fn csv_cut (b: Block, p, n) -> i64 effects(read, write)
   nl = n - 1
   while nl >= 0 && ptr_read_u8(p, nl) != '\n'; nl -= 1; end
   if nl < 0; return 0; end
   b.hasq = mem_find_u8(p, n, '"') >= 0
   if b.hasq == 0; return nl + 1; end
-  # An odd number of quotes before a newline means the newline is inside one.
+  // An odd number of quotes before a newline means the newline is inside one.
   q = mem_count_u8(p, nl + 1, '"')
   while (q & 1) != 0
     if ptr_read_u8(p, nl) == '"'; q -= 1; end
@@ -102,8 +102,8 @@ io csv_cut (b: Block, p, n) -> i64 effects(read, write)
   end
   nl + 1
 
-# Load the next block. Returns 0 at end of input.
-io csv_next (b: Block, s: Csv) -> i64 effects(read, write, alloc, io)
+// Load the next block. Returns 0 at end of input.
+fn csv_next (b: Block, s: Csv) -> i64 effects(read, write, alloc, io)
   w = b.w
   spins = 0
   while atomic_cas_i64(s, offsetof(Csv, lock), 0, 1) != 0
@@ -137,7 +137,7 @@ io csv_next (b: Block, s: Csv) -> i64 effects(read, write, alloc, io)
     end
     cut = csv_cut(b, b.buf, have)
     if cut == 0
-      # One record longer than the buffer: grow and keep reading.
+      // One record longer than the buffer: grow and keep reading.
       nb = buf_alloc(b.cap * 2 + 64)
       mem_copy(nb, b.buf, have)
       b.buf = nb
@@ -160,9 +160,9 @@ io csv_next (b: Block, s: Csv) -> i64 effects(read, write, alloc, io)
   w.seq = 0
   cut > 0
 
-# Delimit the field at p, leaving its text in b.fp / b.fl / b.fq (quoted).
-# Returns the address of the separator or newline that ended it.
-io csv_field (b: Block, p, sep) -> i64 effects(read, write, alloc)
+// Delimit the field at p, leaving its text in b.fp / b.fl / b.fq (quoted).
+// Returns the address of the separator or newline that ended it.
+fn csv_field (b: Block, p, sep) -> i64 effects(read, write, alloc)
   q = p
   if ptr_read_u8(p, 0) == '"'
     q = p + 1
@@ -215,17 +215,17 @@ io csv_field (b: Block, p, sep) -> i64 effects(read, write, alloc)
   if c == '\n' && q > p && ptr_read_u8(q, -1) == '\r'; b.fl = q - p - 1; end
   q
 
-# True when the current field stands for a missing value.
-io csv_missing (b: Block) -> i64 effects(read)
+// True when the current field stands for a missing value.
+fn csv_missing (b: Block) -> i64 effects(read)
   if b.fq; return 0; end
   if b.fl == 0; return 1; end
   t = b.w.ctx.null_tok
   if t.len == 0; return 0; end
   str_eq(b.fp, b.fl, bytes_ptr(t), t.len)
 
-# Everything the fast path declined: nulls, quotes, exponents, CRLF, and values
-# that do not fit the column's type (recorded in w.need for a widened rescan).
-io csv_slow (b: Block, sc: Scan, f, p, dst, reg) -> i64 effects(read, write, alloc, io, trap)
+// Everything the fast path declined: nulls, quotes, exponents, CRLF, and values
+// that do not fit the column's type (recorded in w.need for a widened rescan).
+fn csv_slow (b: Block, sc: Scan, f, p, dst, reg) -> i64 effects(read, write, alloc, io, trap)
   w = b.w
   s: Csv = sc.src.file
   q = csv_field(b, p, s.sep)
@@ -263,7 +263,7 @@ io csv_slow (b: Block, sc: Scan, f, p, dst, reg) -> i64 effects(read, write, all
   ptr_write_i64(dst, 0, v)
   q
 
-io csv_skip_record (b: Block, p) -> i64 effects(read)
+fn csv_skip_record (b: Block, p) -> i64 effects(read)
   if b.hasq == 0; return p + mem_find_u8(p, b.e - p, '\n') + 1; end
   while p < b.e
     c = ptr_read_u8(p, 0)
@@ -275,8 +275,8 @@ io csv_skip_record (b: Block, p) -> i64 effects(read)
   end
   p
 
-# Parse up to BATCH records into the registers named by `sc`; returns the count.
-io csv_batch (b: Block, sc: Scan) -> i64 effects(read, write, alloc, io, trap)
+// Parse up to BATCH records into the registers named by `sc`; returns the count.
+fn csv_batch (b: Block, sc: Scan) -> i64 effects(read, write, alloc, io, trap)
   w = b.w
   s: Csv = sc.src.file
   p = b.p
@@ -388,7 +388,7 @@ io csv_batch (b: Block, sc: Scan) -> i64 effects(read, write, alloc, io, trap)
       end
       p += 1
     end
-    # Short record: the missing fields are nulls.
+    // Short record: the missing fields are nulls.
     while f < nf
       if ptr_read_i64(act, f << 3) >= 0
         reg = ptr_read_i64(regs, f << 3)
@@ -403,9 +403,9 @@ io csv_batch (b: Block, sc: Scan) -> i64 effects(read, write, alloc, io, trap)
   b.p = p
   n
 
-# Join the types of the values in b.p..b.e into w.need, for the fields `sc`
-# reads (all of them when sc is 0). `limit` bounds the bytes looked at.
-io csv_infer (b: Block, s: Csv, sc: Scan, limit) effects(read, write, alloc, trap)
+// Join the types of the values in b.p..b.e into w.need, for the fields `sc`
+// reads (all of them when sc is 0). `limit` bounds the bytes looked at.
+fn csv_infer (b: Block, s: Csv, sc: Scan, limit) effects(read, write, alloc, trap)
   w = b.w
   p = b.p
   e = min(b.e, p + limit)
@@ -426,7 +426,7 @@ io csv_infer (b: Block, s: Csv, sc: Scan, limit) effects(read, write, alloc, tra
       if sc != 0; want = ptr_read_i64(sc.act, f << 3) >= 0; end
       if want && need[f] != Ty.Str && csv_missing(b) == 0
         k = num_scan(b.fp, b.fl, w.num)
-        # A quoted empty string is text, not a missing value.
+        // A quoted empty string is text, not a missing value.
         if k == Ty.Nil; k = Ty.Str; end
         need[f] = ty_join(need[f], ty_code(k, w.num.scale))
       end
@@ -443,7 +443,7 @@ io csv_infer (b: Block, s: Csv, sc: Scan, limit) effects(read, write, alloc, tra
   b.p = b.e
   0
 
-io csv_sniff_sep (p, n) -> i64 effects(read)
+fn csv_sniff_sep (p, n) -> i64 effects(read)
   best = ','
   top = mem_count_u8(p, n, ',')
   for i in 0..3
@@ -456,9 +456,9 @@ io csv_sniff_sep (p, n) -> i64 effects(read)
   end
   best
 
-# Open a file (or "-" for stdin), read its header and infer types from a sample.
-# Every value is re-checked during the scan, so the sample is only a hint.
-io csv_open (c: Ctx, w: Worker, r: Src) effects(read, write, alloc, io, trap)
+// Open a file (or "-" for stdin), read its header and infer types from a sample.
+// Every value is re-checked during the scan, so the sample is only a hint.
+fn csv_open (c: Ctx, w: Worker, r: Src) effects(read, write, alloc, io, trap)
   s = alloc Csv
   s.src = r
   r.file = s
@@ -499,16 +499,16 @@ io csv_open (c: Ctx, w: Worker, r: Src) effects(read, write, alloc, io, trap)
   if w.err == Er.Quote; fail(c, fmt "{path:s}: malformed quoted field"); end
   0
 
-# ---- the pipeline ---------------------------------------------------------
+// ---- the pipeline ---------------------------------------------------------
 
-# Stream the file through a stage, see Src.
-io csv_scan (c: Ctx, s: Src, st: Stage, tests: Vec<Expr>) effects(read, write, alloc, io, state, trap)
+// Stream the file through a stage, see Src.
+fn csv_scan (c: Ctx, s: Src, st: Stage, tests: Vec<Expr>) effects(read, write, alloc, io, state, trap)
   p: Pool = c.pool
   if csv_start(c, s.file) == 0; return 0; end
   par_run(p, fn_ref(job_csv), st, s.size < 2 * p.block)
   0
 
-io job_csv (w: Worker, st: Stage) effects(read, write, alloc, io, state, trap)
+fn job_csv (w: Worker, st: Stage) effects(read, write, alloc, io, state, trap)
   sc = st.scan
   s: Csv = sc.src.file
   b = block_of(w)
@@ -519,7 +519,7 @@ io job_csv (w: Worker, st: Stage) effects(read, write, alloc, io, state, trap)
     if csv_next(b, s) == 0; break; end
     start = b.p
     if src_dirty(sc.src) != 0
-      # This pass is already void: only collect types for the restart.
+      // This pass is already void: only collect types for the restart.
       csv_infer(b, s, sc, b.e - start)
       continue
     end
@@ -546,28 +546,28 @@ io job_csv (w: Worker, st: Stage) effects(read, write, alloc, io, state, trap)
   end
   0
 
-# Look at every value for the types of the columns, see Src.
-io csv_learn (c: Ctx, s: Src) -> i64 effects(read, write, alloc, io, state, trap)
+// Look at every value for the types of the columns, see Src.
+fn csv_learn (c: Ctx, s: Src) -> i64 effects(read, write, alloc, io, state, trap)
   if csv_start(c, s.file) == 0; return 0; end
   par_run(c.pool, fn_ref(job_infer), s.file, 0)
   1
 
-io job_infer (w: Worker, s: Csv) effects(read, write, alloc, io, trap)
+fn job_infer (w: Worker, s: Csv) effects(read, write, alloc, io, trap)
   b = block_of(w)
   need_reset(w, s.src.names.len)
   w.err = 0
   while csv_next(b, s); csv_infer(b, s, 0, b.e - b.p); end
   0
 
-# Records in the block when that is just its line count, else -1: quotes may
-# hide newlines, and blank lines are not records.
-io csv_count (b: Block) -> i64 effects(read)
+// Records in the block when that is just its line count, else -1: quotes may
+// hide newlines, and blank lines are not records.
+fn csv_count (b: Block) -> i64 effects(read)
   p = b.p
   n = b.e - p
   if n == 0; return 0; end
   if b.hasq || ptr_read_u8(p, 0) == '\n' || mem_find_u8(p, n, '\r') >= 0; return -1; end
-  # Newline mask of 8 bytes at a time; two in a row are a blank line. The mask
-  # can only err towards seeing one, which just takes the slow path.
+  // Newline mask of 8 bytes at a time; two in a row are a blank line. The mask
+  // can only err towards seeing one, which just takes the slow path.
   prev = 0
   bad = 0
   i = 0

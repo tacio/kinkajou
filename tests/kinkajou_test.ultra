@@ -1,26 +1,26 @@
-# End-to-end tests through the library API. Random cross-checks against an
-# independent reference live in tests/fuzz.py.
-#   ultra test tests/kinkajou_test.ultra
+// End-to-end tests through the library API. Random cross-checks against an
+// independent reference live in tests/fuzz.py.
+//   ultra test tests/kinkajou_test.ultra
 use kinkajou
 
-# Write `csv` to a scratch file, run `q` on it (as `t`) and return the result
-# as CSV text, or the error message.
-io ask (csv: bytes, q: bytes) -> bytes effects(read, write, alloc, io, state, trap)
+// Write `csv` to a scratch file, run `q` on it (as `t`) and return the result
+// as CSV text, or the error message.
+fn ask (csv: bytes, q: bytes) -> bytes effects(read, write, alloc, io, state, trap)
   ask_with(kj_new(1), csv, q)
 
-io scratch (csv: bytes) -> bytes effects(read, write, alloc, io)
+fn scratch (csv: bytes) -> bytes effects(read, write, alloc, io, trap)
   path = fmt "/tmp/kinkajou_test_{clock_ns}.csv"
-  file_write(path, csv)
+  assert_eq(file_write(path, csv), 0)
   path
 
-io ask_with (c: Ctx, csv: bytes, q: bytes) -> bytes effects(read, write, alloc, io, state, trap)
+fn ask_with (c: Ctx, csv: bytes, q: bytes) -> bytes effects(read, write, alloc, io, state, trap)
   path = scratch(csv)
   fr = kj_query(c, fmt "{path:s} | {q:s}")
   path_remove(path)
   if fr == 0; return fmt "error: {c.err:s}"; end
   kj_csv(c, fr)
 
-io same (got: bytes, want: bytes) -> i64 effects(read, write, alloc, io)
+fn same (got: bytes, want: bytes) -> i64 effects(read, write, alloc, io)
   if str_eq(got, want); return 1; end
   println "got:\n{got:s}\nwant:\n{want:s}"
   0

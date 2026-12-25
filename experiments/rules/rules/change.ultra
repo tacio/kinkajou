@@ -1,4 +1,4 @@
-# The old rule next to the one proposed for July: 9% from 700.00.
+// The old rule next to the one proposed for July: 9% from 700.00.
 const GOLD = 2
 fn rate (tier: 0..2, sale: 0..1000000) -> 0..150 effects(pure)
   if sale < 50000; return 50; end
@@ -11,15 +11,15 @@ fn rate_new (tier: 0..2, sale: 0..1000000) -> 0..150 effects(pure)
   if sale < 90000; return 90; end
   return sel (tier == GOLD) 150 100
 end
-# units: basic|silver|gold, dec(2) -> dec(5)
+// units: basic|silver|gold, dec(2) -> dec(5)
 fn before (tier: 0..2, sale: 0..1000000) -> 0..150000000 effects(pure)
   return sale * rate(tier, sale)
 end
-# units: basic|silver|gold, dec(2) -> dec(5)
+// units: basic|silver|gold, dec(2) -> dec(5)
 fn after (tier: 0..2, sale: 0..1000000) -> 0..150000000 effects(pure)
   return sale * rate_new(tier, sale)
 end
-# always: nobody earns less than before
+// always: nobody earns less than before
 fn nobody_loses (tier: 0..2, sale: 0..1000000) -> b1 effects(pure)
   return before(tier, sale) <= after(tier, sale)
 end

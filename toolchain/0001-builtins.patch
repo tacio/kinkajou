@@ -1,0 +1,244 @@
+diff --git a/lib/binfmt/x86_64.ultra b/lib/binfmt/x86_64.ultra
+index b675bf2..dde8b97 100644
+--- a/lib/binfmt/x86_64.ultra
++++ b/lib/binfmt/x86_64.ultra
+@@ -1245,6 +1245,13 @@ fn x64_bsf (code:bytes, dst_r, src_r) effects(read,write,alloc)
+   __x64_modrm code 3 dst_r src_r
+   return 0
+ 
++fn x64_bsr (code:bytes, dst_r, src_r) effects(read,write,alloc)
++  __x64_rex code 1 ((dst_r >> 3) & 1) 0 ((src_r >> 3) & 1)
++  bytes_push_u8 code 0x0F
++  bytes_push_u8 code 0xBD
++  __x64_modrm code 3 dst_r src_r
++  return 0
++
+ // Standard System V AMD64 frame prologue:
+ // `push rbp; mov rbp, rsp; [sub rsp, align16(frame_size)]`
+ // Returns the 16-byte aligned local frame allocation size.
+diff --git a/lib/compiler/ir.ultra b/lib/compiler/ir.ultra
+index 1b6f7c6..d47e0b6 100644
+--- a/lib/compiler/ir.ultra
++++ b/lib/compiler/ir.ultra
+@@ -4701,8 +4701,23 @@ fn __u_apply_postfix (c:__UComp, cur_s, cur_k, cur_sid, end_pos, require_adj) ef
+   c.last_str_id = cur_sid
+   return cur_s
+ 
++// Built-ins that kinkajou adds for linux-x86_64, see its toolchain/README.md.
++// `umulh` is the high half of the unsigned 128-bit product; `clz` and `ctz` of 0
++// are 64. `mem_map n` is n zeroed bytes of whole pages, or 0; `mem_unmap p n`
++// gives them back to the system.
++fn __u_kj_builtin (c:__UComp, idx) effects(read)
++  if (__u_tok_eq c idx "umulh" 5) != 0; return (2 << 8) | 217; end
++  if (__u_tok_eq c idx "clz" 3) != 0; return (1 << 8) | 218; end
++  if (__u_tok_eq c idx "ctz" 3) != 0; return (1 << 8) | 219; end
++  if (__u_tok_eq c idx "io_pread" 8) != 0; return (4 << 8) | 228; end
++  if (__u_tok_eq c idx "mem_map" 7) != 0; return (1 << 8) | 229; end
++  if (__u_tok_eq c idx "mem_unmap" 9) != 0; return (2 << 8) | 248; end
++  return 0
++
+ fn __u_fixed_builtin (c:__UComp, idx) effects(read)
+   if idx < 0 || idx >= c.tcnt; return 0; end
++  kb = __u_kj_builtin c idx
++  if kb != 0; return kb; end
+   o = idx << 3
+   sl = ptr_read_i64 c.tlen o
+   if sl < 4 || sl > 21 || sl == 5 || sl == 6; return 0; end
+@@ -17041,6 +17056,10 @@ fn __u_builtin_effects (bid) effects(pure)
+   if bid == 212; return 1; end
+   if bid == 213; return 3; end
+   if bid >= 214 && bid <= 216; return 7; end
++  if bid >= 217 && bid <= 219; return 0; end
++  if bid == 228; return 10; end
++  if bid == 229; return 4; end
++  if bid == 248; return 6; end
+   if bid == 230; return 4; end
+   if bid == 231 || bid == 246; return 7; end
+   if bid == 232 || bid == 233 || bid == 235 || bid == 237 || bid == 239 || bid == 241; return 3; end
+diff --git a/lib/compiler/targets.ultra b/lib/compiler/targets.ultra
+index 6e59911..bdbaf03 100644
+--- a/lib/compiler/targets.ultra
++++ b/lib/compiler/targets.ultra
+@@ -62,7 +62,26 @@ fn native_target_suffix (id) effects(read,write,alloc)
+   return out
+ end
+ 
++// The built-ins that kinkajou adds exist for linux-x86_64 only. Anywhere else,
++// refuse: the fallback would be silent zeros.
++fn _lacks_kj_builtins (u:UltraEnv, id) effects(read)
++  if id == 4; return 0; end
++  cv:vec = u.code
++  pc = 0
++  while pc + 3 < (vec_len cv)
++    if cv[pc] == 45
++      bid = cv[pc + 2]
++      if (bid >= 217 && bid <= 219) || bid == 228 || bid == 229 || bid == 248; return 1; end
++    end
++    pc += 4
++  end
++  return 0
++
+ fn native_target_emit_profile_ex (u:UltraEnv, id, profile_id, strip_capsule) effects(read,write,alloc,trap)
++  if (_lacks_kj_builtins u id) != 0
++    bytes_push u.err_buf "this program uses built-ins (umulh, clz, ctz, io_pread, mem_map, mem_unmap) that this target lacks"
++    return 0
++  end
+   if id == 0; return ultra_emit_native_arm64_os_profile u 0 profile_id; end
+   if id == 1; return ultra_emit_macos_x86_64_profile u profile_id; end
+   if id == 2
+diff --git a/lib/compiler/x86_64.ultra b/lib/compiler/x86_64.ultra
+index d43e27f..10f6447 100644
+--- a/lib/compiler/x86_64.ultra
++++ b/lib/compiler/x86_64.ultra
+@@ -10604,6 +10604,34 @@ fn __nx_emit_builtin (nx:__UX64, bid, argc, need_res_flags, arg_slots:i64[], cac
+     x64_mov_ri32 code (X64_RAX) (-1)
+     return 0
+   end
++  if bid >= 217 && bid <= 219
++    // umulh, clz, ctz: only RAX, RCX and RDX are touched.
++    ra = __nx_load_op_ro nx arg_slots[0] (X64_RDX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
++    if bid == 217
++      rb = __nx_load_op_ro nx arg_slots[1] (X64_RCX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
++      if rb == (X64_RAX)
++        x64_mul_r code ra
++      else
++        if ra != (X64_RAX); x64_mov_rr code (X64_RAX) ra; end
++        x64_mul_r code rb
++      end
++      x64_mov_rr code (X64_RAX) (X64_RDX)
++      return 0
++    end
++    if bid == 218
++      // bsr leaves its target alone when the source is 0: 63 - (-1) = 64.
++      x64_mov_ri32 code (X64_RCX) (-1)
++      x64_bsr code (X64_RDX) ra
++      x64_cmovcc code (X64_CC_E) (X64_RDX) (X64_RCX)
++      x64_mov_ri32 code (X64_RAX) 63
++      x64_sub_rr code (X64_RAX) (X64_RDX)
++      return 0
++    end
++    x64_mov_ri32 code (X64_RCX) 64
++    x64_bsf code (X64_RAX) ra
++    x64_cmovcc code (X64_CC_E) (X64_RAX) (X64_RCX)
++    return 0
++  end
+   if bid == 62
+     __nx_load_into nx (X64_RDI) arg_slots[0] cache_slot const_seen const_val const_gen reg_of_slot slot_off
+     if nx.stdout_off != 0
+@@ -10735,6 +10763,43 @@ fn __nx_emit_builtin (nx:__UX64, bid, argc, need_res_flags, arg_slots:i64[], cac
+   end
+   if bid == 45; __nx_emit_call nx (-18); return 0; end
+   if bid == 46; __nx_emit_call nx (-19); return 0; end
++  if bid == 228
++    // pread64(fd, p, n, off): bytes read, 0 at the end, -1 on error.
++    x64_mov_rr code (X64_R10) (X64_RCX)
++    lp_pr = bytes_len code
++    x64_mov_ri32 code (X64_RAX) 17
++    x64_syscall code
++    x64_cmp_ri32 code (X64_RAX) (-4)
++    __nx_patch_rel8 code (__nx_jcc_rel8 code (X64_CC_E)) lp_pr
++    x64_mov_ri32 code (X64_RCX) (-1)
++    x64_cmp_ri32 code (X64_RAX) 0
++    x64_cmovcc code (X64_CC_L) (X64_RAX) (X64_RCX)
++    return 0
++  end
++  if bid == 229
++    // mmap(0, n, READ|WRITE, PRIVATE|ANONYMOUS, -1, 0): 0 instead of an error.
++    x64_mov_rr code (X64_RSI) (X64_RDI)
++    x64_mov_ri32 code (X64_RAX) (X64_SYS_MMAP)
++    x64_mov_ri32 code (X64_RDI) 0
++    x64_mov_ri32 code (X64_RDX) 3
++    x64_mov_ri32 code (X64_R10) 0x22
++    x64_mov_ri32 code (X64_R8) (-1)
++    x64_mov_ri32 code (X64_R9) 0
++    x64_syscall code
++    x64_mov_ri32 code (X64_RCX) 0
++    x64_cmp_ri32 code (X64_RAX) 0
++    x64_cmovcc code (X64_CC_L) (X64_RAX) (X64_RCX)
++    return 0
++  end
++  if bid == 248
++    // munmap(p, n): 0, or -1 on error.
++    x64_mov_ri32 code (X64_RAX) 11
++    x64_syscall code
++    x64_mov_ri32 code (X64_RCX) (-1)
++    x64_cmp_ri32 code (X64_RAX) 0
++    x64_cmovcc code (X64_CC_L) (X64_RAX) (X64_RCX)
++    return 0
++  end
+   if bid == 47; __nx_emit_call nx (-47); return 0; end
+   if bid == 48; __nx_emit_call nx (-26); return 0; end
+   if bid == 49; __nx_emit_call nx (-27); return 0; end
+@@ -11803,7 +11868,7 @@ fn ultra_x64_verify_regalloc (u:UltraEnv, fid, reg_of_slot:i64[], skip_slot:i64[
+     elif sop == 45
+       sbid = cv[scan + 2]
+       is_inl = 0
+-      if sbid == 2 || sbid == 3 || sbid == 9 || sbid == 11 || sbid == 12 || sbid == 17 || sbid == 30 || (sbid >= 31 && sbid <= 36) || (sbid >= 200 && sbid <= 213) || (sbid >= 220 && sbid <= 227) || (sbid >= 234 && sbid <= 245) || (sbid >= 38 && sbid <= 43) || sbid == 51 || (sbid >= 80 && sbid <= 82) || sbid == 87 || sbid == 88 || (sbid >= 92 && sbid <= 94)
++      if sbid == 2 || sbid == 3 || sbid == 9 || sbid == 11 || sbid == 12 || sbid == 17 || sbid == 30 || (sbid >= 31 && sbid <= 36) || (sbid >= 200 && sbid <= 213) || (sbid >= 217 && sbid <= 227) || (sbid >= 234 && sbid <= 245) || (sbid >= 38 && sbid <= 43) || sbid == 51 || (sbid >= 80 && sbid <= 82) || sbid == 87 || sbid == 88 || (sbid >= 92 && sbid <= 94)
+         is_inl = 1
+       end
+       if is_inl == 0
+@@ -12538,7 +12603,7 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) effects(read,write,alloc,trap)
+         s1_flags = s1_flags | 128
+       end
+       is_pure_inl = 0
+-      if sbid == 2 || sbid == 3 || sbid == 9 || sbid == 11 || sbid == 12 || sbid == 17 || sbid == 30 || (sbid >= 31 && sbid <= 36) || (sbid >= 200 && sbid <= 213) || (sbid >= 220 && sbid <= 227) || (sbid >= 234 && sbid <= 245) || (sbid >= 38 && sbid <= 43) || sbid == 51 || (sbid >= 80 && sbid <= 82) || sbid == 87 || sbid == 88 || (sbid >= 92 && sbid <= 94)
++      if sbid == 2 || sbid == 3 || sbid == 9 || sbid == 11 || sbid == 12 || sbid == 17 || sbid == 30 || (sbid >= 31 && sbid <= 36) || (sbid >= 200 && sbid <= 213) || (sbid >= 217 && sbid <= 227) || (sbid >= 234 && sbid <= 245) || (sbid >= 38 && sbid <= 43) || sbid == 51 || (sbid >= 80 && sbid <= 82) || sbid == 87 || sbid == 88 || (sbid >= 92 && sbid <= 94)
+         is_pure_inl = 1
+       end
+       if is_pure_inl == 0
+diff --git a/tests/lang/kj_builtins.ultra b/tests/lang/kj_builtins.ultra
+new file mode 100644
+index 0000000..f703bc3
+--- /dev/null
++++ b/tests/lang/kj_builtins.ultra
+@@ -0,0 +1,49 @@
++// Built-ins that kinkajou adds (linux-x86_64).
++//   ultra test tests/lang/kj_builtins.ultra
++
++test wide_multiply_and_bit_scans
++  assert_eq(umulh(-1, -1), -2)
++  assert_eq(umulh(1 << 40, 1 << 30), 64)
++  x = 0x123456789ABCDEF
++  y = 0xFEDCBA987654321
++  assert_eq(umulh(x, y) + umulh(y, x), 2 * 0x121FA00AD77D74)
++  assert_eq(clz(0), 64)
++  assert_eq(clz(1), 63)
++  assert_eq(clz(-1), 0)
++  assert_eq(ctz(0), 64)
++  assert_eq(ctz(1 << 63), 63)
++  s = 0
++  for i in 0..64; s += clz(1 << i) * 100 + ctz(1 << i); end
++  assert_eq(s, 2016 * 101)
++end
++
++test positioned_reads_leave_the_file_position_alone
++  p = fmt "/tmp/ultra_kj_pread_{clock_ns}.txt"
++  assert_eq(file_write(p, fmt "hello world"), 0)
++  fd = fd_open(p, 0)
++  b = buf_alloc(16)
++  assert_eq(io_pread(fd, b, 5, 6), 5)
++  assert_eq(mem_eq(b, "world", 5), 1)
++  assert_eq(io_read(fd, b, 5), 5)
++  assert_eq(mem_eq(b, "hello", 5), 1)
++  assert_eq(io_pread(fd, b, 5, 11), 0)
++  assert_eq(io_pread(99, b, 5, 0), -1)
++  _ = io_close(fd)
++  _ = path_remove(p)
++end
++
++test mapped_memory_is_zeroed_and_given_back
++  // 200 times 64 MB, touched at both ends, would not fit if it were kept.
++  n = 64 << 20
++  for i in 0..200
++    p = mem_map(n)
++    assert_ne(p, 0)
++    assert_eq(ptr_read_i64(p, 0) + ptr_read_i64(p, n - 8), 0)
++    ptr_write_i64(p, 0, i + 1)
++    ptr_write_i64(p, n - 8, i + 1)
++    assert_eq(ptr_read_i64(p, 0) + ptr_read_i64(p, n - 8), 2 * i + 2)
++    assert_eq(mem_unmap(p, n), 0)
++  end
++  assert_eq(mem_unmap(1, 4096), -1)
++  assert_eq(mem_map(1 << 60), 0)
++end

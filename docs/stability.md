@@ -39,7 +39,7 @@ If something has to go, it works for one more minor version, with a note that sa
 | **Long-lived.** One session runs queries for 24 hours without growing | no: nothing is freed before exit |
 | **Fast enough to rely on.** No query is slower than in the release before, in several code layouts | measured by hand |
 | **Repeatable.** Anyone can build the released files and get the same bytes | yes, from any folder; there is no release yet |
-| **Free to use.** A license for kinkajou, and a compiler with one | kinkajou is under Apache 2.0; the pinned compiler commit is an hour older than UltraLang's MIT license |
+| **Free to use.** A license for kinkajou, and a compiler with one | yes: kinkajou is under Apache 2.0, UltraLang under MIT |
 | **Used.** Three people outside the project rely on it for something that matters to them | no |
 
 ## Rules

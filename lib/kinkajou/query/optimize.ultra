@@ -1,5 +1,5 @@
-# query/optimize: moving filters towards the sources, and dropping columns that
-# nothing uses.
+// query/optimize: moving filters towards the sources, and dropping columns that
+// nothing uses.
 
 use ../base/cell
 use ../base/mem
@@ -7,43 +7,43 @@ use ../core/frame
 use ./ast
 use ./bind
 
-# ---- what refers to what --------------------------------------------------
+// ---- what refers to what --------------------------------------------------
 
-io ex_refs (e: Expr, m: map) effects(read, write, alloc)
+fn ex_refs (e: Expr, m: map) effects(read, write, alloc)
   if e.kind == Ex.Col; map_set_i64(m, e.name, 1); end
   for i in 0..e.args.len; ex_refs(e.args[i], m); end
   0
 
-# Do all names in `m` appear in / avoid the given lists?
-io refs_in_cols (m: map, cols: Vec<Col>) -> i64 effects(read, write, alloc)
+// Do all names in `m` appear in / avoid the given lists?
+fn refs_in_cols (m: map, cols: Vec<Col>) -> i64 effects(read, write, alloc)
   for i in 0..map_len(m)
     if cols_find(cols, str_dup(map_key_ptr(m, i), map_key_len(m, i))) == 0; return 0; end
   end
   1
 
-io refs_hit_items (m: map, items: Vec<Item>) -> i64 effects(read)
+fn refs_hit_items (m: map, items: Vec<Item>) -> i64 effects(read)
   for i in 0..items.len
     if map_has(m, items[i].name); return 1; end
   end
   0
 
-io refs_all_keys (m: map, keys: Vec<Item>) -> i64 effects(read)
+fn refs_all_keys (m: map, keys: Vec<Item>) -> i64 effects(read)
   hits = 0
   for i in 0..keys.len; hits += map_has(m, keys[i].name); end
   hits == map_len(m)
 
-io key_uses (nd: Node, name: bytes) -> i64 effects(read)
+fn key_uses (nd: Node, name: bytes) -> i64 effects(read)
   for j in 0..nd.keys.len
     if str_eq(nd.keys[j].ex.name, name); return 1; end
   end
   0
 
-# ---- filters --------------------------------------------------------------
+// ---- filters --------------------------------------------------------------
 
-# May a filter reading columns `m` run before node `nd` instead of after it?
-# `before` is the schema entering nd. Limits are the barrier that matters:
-# `head 10 | filter p` and `filter p | head 10` are different queries.
-io can_swap (m: map, nd: Node, before: Vec<Col>) -> i64 effects(read, write, alloc)
+// May a filter reading columns `m` run before node `nd` instead of after it?
+// `before` is the schema entering nd. Limits are the barrier that matters:
+// `head 10 | filter p` and `filter p | head 10` are different queries.
+fn can_swap (m: map, nd: Node, before: Vec<Col>) -> i64 effects(read, write, alloc)
   match nd.kind
     Pk.Sort => return 1
     Pk.With => return refs_hit_items(m, nd.items) == 0
@@ -54,16 +54,16 @@ io can_swap (m: map, nd: Node, before: Vec<Col>) -> i64 effects(read, write, all
         if same == 0 && map_has(m, it.name); return 0; end
       end
       return 1
-    # A global aggregate yields one row even for empty input, so never cross it.
+    // A global aggregate yields one row even for empty input, so never cross it.
     Pk.Group => return nd.keys.len > 0 && refs_all_keys(m, nd.keys)
     Pk.Join => return refs_in_cols(m, before)
     _ => return 0
   end
   0
 
-# `a and b` becomes two filters; the second still only sees rows that pass the
-# first, just as `and` would not look at b otherwise.
-io split_and (e: Expr, cols: Vec<Col>, out: Vec<Node>) effects(read, write, alloc)
+// `a and b` becomes two filters; the second still only sees rows that pass the
+// first, just as `and` would not look at b otherwise.
+fn split_and (e: Expr, cols: Vec<Col>, out: Vec<Node>) effects(read, write, alloc)
   if e.kind == Ex.Op && e.op == Op.And
     split_and(e.args[0], cols, out)
     split_and(e.args[1], cols, out)
@@ -75,9 +75,9 @@ io split_and (e: Expr, cols: Vec<Col>, out: Vec<Node>) effects(read, write, allo
   end
   0
 
-# Could evaluating `e` overflow? Such a filter must not be moved ahead of
-# anything that removes rows, or it could fail on rows it was never meant to see.
-io can_fail (e: Expr) -> i64 effects(read)
+// Could evaluating `e` overflow? Such a filter must not be moved ahead of
+// anything that removes rows, or it could fail on rows it was never meant to see.
+fn can_fail (e: Expr) -> i64 effects(read)
   if e.kind == Ex.Op
     op = e.op
     if op <= Op.Mod && e.ty != Ty.Str && e.ty != Ty.Float || op == Op.ToDec || op == Op.If || op == Op.Coalesce; return 1; end
@@ -89,8 +89,8 @@ io can_fail (e: Expr) -> i64 effects(read)
   end
   0
 
-# Move filters as close to the source as their meaning allows.
-io push_filters (pl: Plan) effects(read, write, alloc)
+// Move filters as close to the source as their meaning allows.
+fn push_filters (pl: Plan) effects(read, write, alloc)
   flat: Vec<Node> = vec_new(8)
   for i in 0..pl.nodes.len
     if pl.nodes[i].kind == Pk.Filter; split_and(pl.nodes[i].pred, pl.nodes[i].out, flat); else vec_push(flat, pl.nodes[i]); end
@@ -101,7 +101,7 @@ io push_filters (pl: Plan) effects(read, write, alloc)
       m = map_new
       ex_refs(ns[i].pred, m)
       risky = can_fail(ns[i].pred)
-      # Filters commute, so look past them, but only move to gain ground.
+      // Filters commute, so look past them, but only move to gain ground.
       k = i
       best = i
       while k > 1
@@ -112,13 +112,14 @@ io push_filters (pl: Plan) effects(read, write, alloc)
         end
         k -= 1
       end
-      # What stopped it may be an inner join whose right side owns the columns.
+      // What stopped it may be an inner join whose right side owns the columns.
       up = ns[k - 1]
       if up.kind == Pk.Join && up.how == Jk.Inner && map_len(m) > 0 && risky == 0
-        rc = plan_out(up.right)
+        right: Plan = up.right
+        rc = plan_out(right)
         if refs_in_cols(m, rc) && right_only(m, up, ns[k - 2].out)
           ns[i].out = rc
-          vec_push(up.right.nodes, ns[i])
+          vec_push(right.nodes, ns[i])
           for j in i..ns.len - 1; vec_set(ns, j, ns[j + 1]); end
           vec_pop(ns)
           pl.nodes = ns
@@ -143,36 +144,36 @@ io push_filters (pl: Plan) effects(read, write, alloc)
   end
   0
 
-io right_only (m: map, nd: Node, left: Vec<Col>) -> i64 effects(read, write, alloc)
+fn right_only (m: map, nd: Node, left: Vec<Col>) -> i64 effects(read, write, alloc)
   for i in 0..map_len(m)
     nm = str_dup(map_key_ptr(m, i), map_key_len(m, i))
     if has_name(left, nm) || join_is_key(nd, nm); return 0; end
   end
   1
 
-# ---- columns --------------------------------------------------------------
+// ---- columns --------------------------------------------------------------
 
-io need_items (items: Vec<Item>, need: map) -> Vec<Item> effects(read, write, alloc)
+fn need_items (items: Vec<Item>, need: map) -> Vec<Item> effects(read, write, alloc)
   out: Vec<Item> = vec_new(items.len + 1)
   for i in 0..items.len
     if map_has(need, items[i].name); vec_push(out, items[i]); end
   end
   out
 
-io map_copy (m: map) -> map effects(read, write, alloc)
+fn map_copy (m: map) -> map effects(read, write, alloc)
   r = map_new
   for i in 0..map_len(m); map_set_i64(r, map_key_ptr(m, i), map_key_len(m, i), 1); end
   r
 
-io need_cols (cols: Vec<Col>) -> map effects(read, write, alloc)
+fn need_cols (cols: Vec<Col>) -> map effects(read, write, alloc)
   m = map_new
   for i in 0..cols.len; map_set_i64(m, cols[i].name, 1); end
   m
 
-# Walk backwards, keeping only the columns something downstream reads. Each node
-# remembers the names live after it; what is left at the scan is all that has to
-# be read from the file.
-io drop_unused (pl: Plan, need: map) effects(read, write, alloc)
+// Walk backwards, keeping only the columns something downstream reads. Each node
+// remembers the names live after it; what is left at the scan is all that has to
+// be read from the file.
+fn drop_unused (pl: Plan, need: map) effects(read, write, alloc)
   i = pl.nodes.len - 1
   while i >= 0
     nd = pl.nodes[i]
@@ -184,7 +185,7 @@ io drop_unused (pl: Plan, need: map) effects(read, write, alloc)
         for j in 0..nd.items.len; map_set_i64(need, nd.items[j].name, 1); end
       Pk.With =>
         keep: Vec<Item> = vec_new(nd.items.len + 1)
-        # Backwards, because later items may read earlier ones.
+        // Backwards, because later items may read earlier ones.
         j = nd.items.len - 1
         while j >= 0
           it = nd.items[j]
@@ -215,7 +216,7 @@ io drop_unused (pl: Plan, need: map) effects(read, write, alloc)
             map_set_i64(rn, rc[j].name, 1)
           end
         end
-        # A clash is only renamed while the left column is there to clash with.
+        // A clash is only renamed while the left column is there to clash with.
         for j in 0..rc.len
           if map_has(rn, rc[j].name) && join_is_key(nd, rc[j].name) == 0 && has_name(left, rc[j].name)
             map_set_i64(need, rc[j].name, 1)
@@ -232,7 +233,7 @@ io drop_unused (pl: Plan, need: map) effects(read, write, alloc)
     end
     i -= 1
   end
-  # A `with` whose every column went unused does nothing.
+  // A `with` whose every column went unused does nothing.
   ns: Vec<Node> = vec_new(pl.nodes.len)
   for i in 0..pl.nodes.len
     if pl.nodes[i].kind != Pk.With || pl.nodes[i].items.len > 0; vec_push(ns, pl.nodes[i]); end

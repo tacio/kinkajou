@@ -1,8 +1,8 @@
-# codec/codec: block decompression for Parquet pages and Arrow buffers.
-#
-# Decoders take p[0..n] and write to d[0..cap], returning the size of the output
-# or -1 for corrupt input. They check every length and offset they are given, but
-# copy in steps of eight bytes: both buffers need PAD bytes of slack at the end.
+// codec/codec: block decompression for Parquet pages and Arrow buffers.
+//
+// Decoders take p[0..n] and write to d[0..cap], returning the size of the output
+// or -1 for corrupt input. They check every length and offset they are given, but
+// copy in steps of eight bytes: both buffers need PAD bytes of slack at the end.
 
 use ./inflate
 use ./lz4
@@ -12,12 +12,12 @@ use ./zstd
 
 enum Cz { None, Snappy, Gzip, Lz4, Zstd, Lz4Frame, Hadoop }
 
-# The most that n compressed bytes can stand for. Zstandard goes furthest, with
-# 128 KB in a block of four bytes. Keeps damaged sizes from asking for the moon.
-io max_unpacked (n) -> i64 effects(pure)
+// The most that n compressed bytes can stand for. Zstandard goes furthest, with
+// 128 KB in a block of four bytes. Keeps damaged sizes from asking for the moon.
+fn max_unpacked (n) -> i64 effects(pure)
   n * 32768 + 1024
 
-io decode (z: Codec, kind, p, n, d, cap) -> i64 effects(read, write, alloc, trap)
+fn decode (z: Codec, kind, p, n, d, cap) -> i64 effects(read, write, alloc, trap)
   match kind
     Cz.Snappy => return snappy_dec(p, n, d, cap)
     Cz.Gzip => return gzip_dec(z, p, n, d, cap)

@@ -1,7 +1,7 @@
-# Numbers, string views and the type lattice.
+// Numbers, string views and the type lattice.
 use kinkajou
 
-io scan (s: bytes) -> bytes effects(read, write, alloc, trap)
+fn scan (s: bytes) -> bytes effects(read, write, alloc, trap)
   o = alloc Num
   num_scan(bytes_ptr(s), s.len, o)
   b = bytes_new(64)
@@ -53,14 +53,14 @@ test rounding_is_half_away_from_zero
 end
 
 test long_division_matches_the_fast_path
-  # 10^17 / 7 to 6 digits overflows an i64 numerator.
+  // 10^17 / 7 to 6 digits overflows an i64 numerator.
   assert_eq(dec_div(1000000000000, 7, 6), 142857142857142857)
   assert_eq(dec_div(100000000000000, 700, 6), 142857142857142857)
   assert_eq(dec_div(9000000000000000000, 1, 6), OVF)
 end
 
 test wide_products_are_exact
-  # 123456789.123456789 * 987654321.987654321 at scale 9
+  // 123456789.123456789 * 987654321.987654321 at scale 9
   assert_eq(mul_wide(123456789123456789, 987654321, 9), 121932631234567900)
   assert_eq(mul_wide(-123456789123456789, 987654321, 9), -121932631234567900)
   assert_eq(mul_wide(5, 1, 1), 1)
@@ -69,7 +69,7 @@ test wide_products_are_exact
 end
 
 test wide_sums_divide_exactly
-  # hi:lo pairs are how sums accumulate: v >> 32 and v & 0xFFFFFFFF.
+  // hi:lo pairs are how sums accumulate: v >> 32 and v & 0xFFFFFFFF.
   v = -7
   assert_eq(wide_div(v >> 32, v & 0xFFFFFFFF, 1, 1), -7)
   assert_eq(wide_div(v >> 32, v & 0xFFFFFFFF, 1000000, 2), -3500000)
@@ -84,13 +84,13 @@ test wide_sums_divide_exactly
   assert_eq(wide_div(hi, lo, 1, 5), 4000000000000000000)
 end
 
-io code_at (i) -> i64 effects(pure)
+fn code_at (i) -> i64 effects(pure)
   if i < 3; return i; end
   if i == 3; return 4; end
   ty_code(Ty.Dec, i - 4)
 
 test type_join_is_a_semilattice
-  # Exhaustive: order of discovery must never change the inferred type.
+  // Exhaustive: order of discovery must never change the inferred type.
   for i in 0..14
     a = code_at(i)
     assert_eq(ty_join(a, a), a)

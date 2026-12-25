@@ -2,16 +2,16 @@
 +++ b/lib/kinkajou/core/ctx.ultra
 @@ -11,6 +11,8 @@
    pool: i64
-   # Registered frames by name.
+   // Registered frames by name.
    frames: map
-+  # Business rules, see core/rule; 0 without any.
++  // Business rules, see core/rule; 0 without any.
 +  rules: vec
-   # About the last query: scans started again with wider types, row groups seen,
-   # and row groups read.
+   // About the last query: scans started again with wider types, row groups seen,
+   // and row groups read.
    restarts: i64
 --- a/lib/kinkajou/core/pool.ultra
 +++ b/lib/kinkajou/core/pool.ultra
-@@ -32,7 +32,7 @@
+@@ -33,7 +33,7 @@
    next: i64
  end
  
@@ -22,12 +22,12 @@
    id: i64
 --- a/lib/kinkajou/core/rule.ultra
 +++ b/lib/kinkajou/core/rule.ultra
-@@ -0,0 +1,113 @@
-+# core/rule: business rules, compiled from pure Ultra functions.
-+#
-+# A rule is known by its kernel, which runs it over a batch. The kernel refuses
-+# inputs and results outside the ranges that the function declares. The same
-+# kernel is what engine/rule_check sweeps, so what was checked is what runs.
+@@ -0,0 +1,114 @@
++// core/rule: business rules, compiled from pure Ultra functions.
++//
++// A rule is known by its kernel, which runs it over a batch. The kernel refuses
++// inputs and results outside the ranges that the function declares. The same
++// kernel is what engine/rule_check sweeps, so what was checked is what runs.
 +
 +use ../base/mem
 +use ../base/num
@@ -35,24 +35,25 @@
 +
 +struct Rule
 +  name: bytes
-+  # A sentence, for a function that only says what always has to hold.
++  // A sentence, for a function that only says what always has to hold.
 +  claim: bytes
-+  # Parameters: names, type codes, ranges, and the words of a choice or 0.
++  // Parameters: names, type codes, ranges, and the words of a choice or 0.
 +  names: Vec<bytes>
 +  tys: vec
 +  lo: vec
 +  hi: vec
 +  words: vec
-+  # The result.
++  // The result.
 +  ty: i64
 +  rlo: i64
 +  rhi: i64
-+  # io (a, b, e, d, n) -> i64: d = rule(a, b, e). A lane that is out of range
-+  # becomes OVF, and then the answer is 1.
++  // fn (args, d, n) -> i64: d = rule(...) for n rows. `args` has the address of
++  // each input column. A lane that is out of range becomes OVF, and then the
++  // answer is 1.
 +  kernel: i64
 +end
 +
-+io rule_add (c: Ctx, name: bytes, claim: bytes, kernel, ty, rlo, rhi) -> Rule effects(read, write, alloc)
++fn rule_add (c: Ctx, name: bytes, claim: bytes, kernel, ty, rlo, rhi) -> Rule effects(read, write, alloc)
 +  r = alloc Rule
 +  r.name = name
 +  r.claim = claim
@@ -69,7 +70,7 @@
 +  vec_push(c.rules, r)
 +  r
 +
-+io rule_param (r: Rule, name: bytes, ty, lo, hi, words) effects(read, write, alloc)
++fn rule_param (r: Rule, name: bytes, ty, lo, hi, words) effects(read, write, alloc)
 +  vec_push(r.names, name)
 +  vec_push(r.tys, ty)
 +  vec_push(r.lo, lo)
@@ -77,8 +78,8 @@
 +  vec_push(r.words, words)
 +  0
 +
-+# The rule called `name`, or 0.
-+io rule_find (c: Ctx, name: bytes) -> Rule effects(read)
++// The rule called `name`, or 0.
++fn rule_find (c: Ctx, name: bytes) -> Rule effects(read)
 +  rs = c.rules
 +  if rs == 0; return 0; end
 +  for i in 0..rs.len
@@ -87,8 +88,8 @@
 +  end
 +  0
 +
-+# A value of parameter k the way people write it.
-+io rule_put (b: bytes, r: Rule, k, v) effects(read, write, alloc, trap)
++// A value of parameter k the way people write it.
++fn rule_put (b: bytes, r: Rule, k, v) effects(read, write, alloc, trap)
 +  ws: Vec<bytes> = r.words[k]
 +  if ws != 0
 +    if v >= 0 && v < ws.len; bytes_push(b, ws[v]); else bytes_push(b, "a word that it does not know"); end
@@ -97,8 +98,8 @@
 +  num_put(b, v, r.tys[k] >> 8)
 +  0
 +
-+# Inputs with their names.
-+io rule_case (r: Rule, args: vec) -> bytes effects(read, write, alloc, trap)
++// Inputs with their names.
++fn rule_case (r: Rule, args: vec) -> bytes effects(read, write, alloc, trap)
 +  b = bytes_new(64)
 +  for k in 0..args.len
 +    if k > 0; bytes_push(b, ", "); end
@@ -108,8 +109,8 @@
 +  end
 +  b
 +
-+# What is wrong with a lane that the kernel refused. `args` are its inputs.
-+io rule_blame (r: Rule, args: vec) -> bytes effects(read, write, alloc, trap)
++// What is wrong with a lane that the kernel refused. `args` are its inputs.
++fn rule_blame (r: Rule, args: vec) -> bytes effects(read, write, alloc, trap)
 +  b = fmt "{r.name:s}({(rule_case(r, args)):s})"
 +  for k in 0..args.len
 +    if args[k] < r.lo[k] || args[k] > r.hi[k]
@@ -142,8 +143,8 @@
    end
    i.dst
  
-+# A business rule. Its arguments sit in a, b and c, as far as it has them.
-+io cg_rule (st: Stage, e: Expr) -> Slot effects(read, write, alloc, trap)
++// A business rule. Its arguments sit in a, b and c, as far as it has them.
++fn cg_rule (st: Stage, e: Expr) -> Slot effects(read, write, alloc, trap)
 +  regs = vec_new(3)
 +  for k in 0..e.args.len
 +    a = cg(st, e.args[k])
@@ -153,7 +154,7 @@
 +  i.c = if regs.len > 2 then regs[2] else -1 end
 +  slot_new(e.name, i.dst, e.ty, e.scale, 0)
 +
- io cg (st: Stage, e: Expr) -> Slot effects(read, write, alloc, trap)
+ fn cg (st: Stage, e: Expr) -> Slot effects(read, write, alloc, trap)
    if e.kind == Ex.Lit
      s = slot_new(e.name, new_const(st, e.val), e.ty, e.scale, 0)
 @@ -271,6 +282,7 @@
@@ -166,11 +167,11 @@
    st.lazy = st.lazy + lazy
 --- a/lib/kinkajou/engine/rule_check.ultra
 +++ b/lib/kinkajou/engine/rule_check.ultra
-@@ -0,0 +1,102 @@
-+# engine/rule_check: run a rule over every input it allows.
-+#
-+# Workers claim chunks in order and stop at the first refusal they meet, so the
-+# smallest one in counting order is found whatever the thread count.
+@@ -0,0 +1,106 @@
++// engine/rule_check: run a rule over every input it allows.
++//
++// Workers claim chunks in order and stop at the first refusal they meet, so the
++// smallest one in counting order is found whatever the thread count.
 +
 +use ../base/cell
 +use ../core/pool
@@ -181,13 +182,13 @@
 +struct Sweep
 +  rule: Rule
 +  total: i64
-+  # The least input that any worker found to be refused; a slot for each.
++  // The least input that any worker found to be refused; a slot for each.
 +  bad: vec
 +  stop: i64
 +end
 +
-+# How many inputs a rule has, or -1 when that is beyond 2^62.
-+io rule_inputs (r: Rule) -> i64 effects(read, trap)
++// How many inputs a rule has, or -1 when that is beyond 2^62.
++fn rule_inputs (r: Rule) -> i64 effects(read, trap)
 +  t = 1
 +  for k in 0..r.lo.len
 +    n = r.hi[k] - r.lo[k] + 1
@@ -196,8 +197,8 @@
 +  end
 +  t
 +
-+# Input number x as its arguments; the last parameter counts fastest.
-+io rule_input (r: Rule, x) -> vec effects(read, write, alloc, trap)
++// Input number x as its arguments; the last parameter counts fastest.
++fn rule_input (r: Rule, x) -> vec effects(read, write, alloc, trap)
 +  out = vec_new(3)
 +  for k in 0..r.lo.len; vec_push(out, 0); end
 +  k = r.lo.len - 1
@@ -209,12 +210,16 @@
 +  end
 +  out
 +
-+io job_sweep (w: Worker, s: Sweep) effects(read, write, alloc, io, state, trap)
++fn job_sweep (w: Worker, s: Sweep) effects(read, write, alloc, io, state, trap)
 +  r = s.rule
 +  np = r.lo.len
 +  l0 = buf_alloc(BATCH * 8)
 +  l1 = buf_alloc(BATCH * 8)
 +  l2 = buf_alloc(BATCH * 8)
++  args = buf_alloc(24)
++  ptr_write_i64(args, 0, l0)
++  ptr_write_i64(args, 8, l1)
++  ptr_write_i64(args, 16, l2)
 +  d = buf_alloc(BATCH * 8)
 +  while atomic_load_i64(s, offsetof(Sweep, stop)) == 0
 +    at = claim(w) * CHUNK
@@ -244,7 +249,7 @@
 +          end
 +        end
 +      end
-+      if fn_call(r.kernel, l0, l1, l2, d, n)
++      if call_ind(r.kernel, args, d, n)
 +        i = 0
 +        while ptr_read_i64(d, i << 3) != OVF; i += 1; end
 +        s.bad[w.id] = at + i
@@ -256,8 +261,8 @@
 +  end
 +  0
 +
-+# The first input that the rule refuses, or -1 when it accepts all of them.
-+io rule_sweep (p: Pool, r: Rule, total) -> i64 effects(read, write, alloc, io, state, trap)
++// The first input that the rule refuses, or -1 when it accepts all of them.
++fn rule_sweep (p: Pool, r: Rule, total) -> i64 effects(read, write, alloc, io, state, trap)
 +  s = alloc Sweep
 +  s.rule = r
 +  s.total = total
@@ -290,11 +295,11 @@
  use ./geo_kernels
  use ./kernels
 @@ -49,6 +50,19 @@
-   if w.sink == 0; fn_call(st.open, w, st); end
+   if w.sink == 0; call_ind(st.open, w, st); end
    0
  
-+# A rule refused a value: say which one.
-+io refused (w: Worker, i: Ins, a, b, e, d) effects(read, write, alloc, trap)
++// A rule refused a value: say which one.
++fn refused (w: Worker, i: Ins, a, b, e, d) effects(read, write, alloc, trap)
 +  if w.err != 0; return 0; end
 +  at = 0
 +  while ptr_read_i64(d, at << 3) != OVF; at += 1; end
@@ -306,7 +311,7 @@
 +  w.err = Er.Rule
 +  0
 +
- io overflowed (w: Worker, i: Ins) effects(read, write)
+ fn overflowed (w: Worker, i: Ins) effects(read, write)
    if w.err == 0
      w.err = Er.Overflow
 @@ -84,7 +98,7 @@
@@ -318,17 +323,21 @@
      if v.poison && op != Op.Coalesce
        mem_set(v.mark, 0, n << 3)
        a = k_lift(a, v.a, v.mark, n)
-@@ -156,6 +170,9 @@
+@@ -156,6 +170,13 @@
          k_if(a, b, e, d, n)
          out = nf[i.b] | nf[i.c]
        Op.Len => k_len(a, d, n)
 +      Op.Rule =>
-+        bad = fn_call(i.ex.rule.kernel, a, b, e, d, n)
++        args = arena_alloc(w.tmp, 24)
++        ptr_write_i64(args, 0, a)
++        ptr_write_i64(args, 8, b)
++        ptr_write_i64(args, 16, e)
++        bad = call_ind(i.ex.rule.kernel, args, d, n)
 +        out = 1
        Op.Lower => k_case(w, a, d, n, 'A')
        Op.Upper => k_case(w, a, d, n, 'a')
        Op.Trim => k_trim(w, a, d, n)
-@@ -172,7 +189,7 @@
+@@ -172,7 +193,7 @@
      if bad || v.poison
        if v.poison == 0 || op == Op.Coalesce; mem_set(v.mark, 0, n << 3); end
        if k_settle(d, v.mark, n, bad == 1, op == Op.And || op == Op.Or)
@@ -356,19 +365,19 @@
    write_json(fr, o)
    o.b
 +
-+# ---- business rules (prototype) -------------------------------------------
++// ---- business rules (prototype) -------------------------------------------
 +
-+# Make a rule known to queries by its name; see core/rule. A `claim` instead makes
-+# it a promise that kj_check tests.
-+io kj_rule (c: Ctx, name: bytes, claim: bytes, kernel, ty, scale, rlo, rhi) -> i64 effects(read, write, alloc)
++// Make a rule known to queries by its name; see core/rule. A `claim` instead makes
++// it a promise that kj_check tests.
++fn kj_rule (c: Ctx, name: bytes, claim: bytes, kernel, ty, scale, rlo, rhi) -> i64 effects(read, write, alloc)
 +  rule_add(c, name, claim, kernel, ty_code(ty, scale), rlo, rhi)
 +
-+io kj_rule_param (r: Rule, name: bytes, ty, scale, lo, hi, words) effects(read, write, alloc)
++fn kj_rule_param (r: Rule, name: bytes, ty, scale, lo, hi, words) effects(read, write, alloc)
 +  rule_param(r, name, ty_code(ty, scale), lo, hi, words)
 +
-+# Run every rule and every promise over all inputs they allow, and report on it.
-+# Returns 1 when all hold. Inputs beyond `most` are too many to try.
-+io kj_check (c: Ctx, b: bytes, most) -> i64 effects(read, write, alloc, io, state, trap)
++// Run every rule and every promise over all inputs they allow, and report on it.
++// Returns 1 when all hold. Inputs beyond `most` are too many to try.
++fn kj_check (c: Ctx, b: bytes, most) -> i64 effects(read, write, alloc, io, state, trap)
 +  ok = 1
 +  rs = c.rules
 +  for i in 0..rs.len
@@ -393,8 +402,8 @@
 +  end
 +  ok
 +
-+# The frame as CSV on standard output.
-+io kj_print (c: Ctx, fr: Frame) -> i64 effects(read, write, alloc, io, state, trap)
++// The frame as CSV on standard output.
++fn kj_print (c: Ctx, fr: Frame) -> i64 effects(read, write, alloc, io, state, trap)
 +  write_as(c, fr, out_new(c, 1), Of.Csv, 0)
 --- a/lib/kinkajou/query/ast.ultra
 +++ b/lib/kinkajou/query/ast.ultra
@@ -405,37 +414,37 @@
 +use ../core/rule
  use ../core/source
  
- # ---- expressions ----------------------------------------------------------
+ // ---- expressions ----------------------------------------------------------
 @@ -24,7 +25,9 @@
    Within, GeoContains, Meets, Dist, DistM, Near,
-   # Only the stage compiler emits these: conversions, typed comparisons, control.
+   // Only the stage compiler emits these: conversions, typed comparisons, control.
    Up, Down, FromF, FArith, FNeg, DateTime, TimeDate, Part,
 -  CmpInt, CmpStr, CmpFlt, Parse, Concat, Filter, Probe
 +  CmpInt, CmpStr, CmpFlt, Parse, Concat, Filter, Probe,
-+  # A business rule; Expr.rule says which.
++  // A business rule; Expr.rule says which.
 +  Rule
  }
  
  enum Ag { Count, Sum, Mean, Min, Max, First, Last, Nunique, Median }
 @@ -40,6 +43,9 @@
-   # A number literal as a float, before rounding to a decimal.
+   // A number literal as a float, before rounding to a decimal.
    fval: i64
    crs: bytes
 +  rule: Rule
-+  # How it was written, when that is not how it runs.
++  // How it was written, when that is not how it runs.
 +  orig: Expr
  end
  
- io ex_new (kind, op) -> Expr effects(write, alloc)
-@@ -207,6 +213,7 @@
+ fn ex_new (kind, op) -> Expr effects(write, alloc)
+@@ -208,6 +214,7 @@
    ""
  
- io ex_put (b: bytes, e: Expr, nested) effects(read, write, alloc, trap)
+ fn ex_put (b: bytes, e: Expr, nested) effects(read, write, alloc, trap)
 +  if e.orig != 0; return ex_put(b, e.orig, nested); end
    if e.kind == Ex.Col
      bytes_push(b, e.name)
      return 0
-@@ -243,7 +250,7 @@
+@@ -244,7 +251,7 @@
      ex_put(b, e.args[0], 1)
      return 0
    end
@@ -464,26 +473,26 @@
 +use ../core/rule
  use ./ast
  
- # ---- lexer ----------------------------------------------------------------
+ // ---- lexer ----------------------------------------------------------------
 @@ -262,6 +263,51 @@
    end
    expect(l, Tk.RParen, fmt "')'")
  
-+io ex_int (l: Lex, v) -> Expr effects(write, alloc)
++fn ex_int (l: Lex, v) -> Expr effects(write, alloc)
 +  e = ex_new(Ex.Lit, 0)
 +  e.ty = Ty.Int
 +  e.val = v
 +  e.fval = i2f(v)
 +  e
 +
-+io ex_if (cond: Expr, yes: Expr, no: Expr) -> Expr effects(read, write, alloc)
++fn ex_if (cond: Expr, yes: Expr, no: Expr) -> Expr effects(read, write, alloc)
 +  e = ex_op(Op.If, cond, yes)
 +  vec_push(e.args, no)
 +  e
 +
-+# Text as the number that a rule knows it by. Null stays null, and a word that is
-+# not in the list becomes a number that the rule refuses.
-+io word_number (l: Lex, x: Expr, words: Vec<bytes>) -> Expr effects(read, write, alloc)
++// Text as the number that a rule knows it by. Null stays null, and a word that is
++// not in the list becomes a number that the rule refuses.
++fn word_number (l: Lex, x: Expr, words: Vec<bytes>) -> Expr effects(read, write, alloc)
 +  e = ex_int(l, words.len)
 +  j = words.len - 1
 +  while j >= 0
@@ -500,7 +509,7 @@
 +  e.orig = x
 +  e
 +
-+io parse_rule (l: Lex, r: Rule) -> Expr effects(read, write, alloc, trap)
++fn parse_rule (l: Lex, r: Rule) -> Expr effects(read, write, alloc, trap)
 +  e = ex_new(Ex.Op, Op.Rule)
 +  e.rule = r
 +  parse_args(l, e)
@@ -514,7 +523,7 @@
 +  end
 +  e
 +
- io parse_call (l: Lex, p, n) -> Expr effects(read, write, alloc, trap)
+ fn parse_call (l: Lex, p, n) -> Expr effects(read, write, alloc, trap)
    name = str_dup(p, n)
    ag = ag_lookup(p, n)
 @@ -278,6 +324,8 @@
@@ -540,8 +549,8 @@
    end
    1
  
-+# Arguments have to be exact, and are never rounded to fit.
-+io type_rule (c: Ctx, e: Expr) -> i64 effects(read, write, alloc, trap)
++// Arguments have to be exact, and are never rounded to fit.
++fn type_rule (c: Ctx, e: Expr) -> i64 effects(read, write, alloc, trap)
 +  r = e.rule
 +  for k in 0..e.args.len
 +    a = e.args[k]
@@ -551,6 +560,6 @@
 +  end
 +  set_ty(e, r.ty & 255, r.ty >> 8)
 +
- io ag_type (c: Ctx, e: Expr) -> i64 effects(read, write, alloc, trap)
+ fn ag_type (c: Ctx, e: Expr) -> i64 effects(read, write, alloc, trap)
    e.crs = 0
    if e.op == Ag.Count || e.op == Ag.Nunique; return set_ty(e, Ty.Int, 0); end

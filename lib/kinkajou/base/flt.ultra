@@ -1,11 +1,13 @@
-# base/flt: IEEE doubles, carried as their i64 bit pattern.
-#
-# The arithmetic itself is the compiler's fadd, fmul and so on. This file has what
-# hardware does not: exact conversion to and from decimal text, trigonometry,
-# and an order that treats NaN like any other value.
-#
-# Two patterns are never stored, because the engine uses them as markers: -0.0
-# (NUL) becomes 0.0, and so does the smallest negative subnormal (OVF).
+// base/flt: IEEE doubles, carried as their i64 bit pattern.
+//
+// Ultra has an f64, but a cell is an i64 whatever it holds, so floats stay in that
+// form and fadd, fmul and so on turn them into an f64 and back. That costs
+// nothing: they are inlined. The rest of this file is what hardware does not have:
+// exact conversion to and from decimal text, trigonometry, and an order that treats
+// NaN like any other value.
+//
+// Two patterns are never stored, because the engine uses them as markers: -0.0
+// (NUL) becomes 0.0, and so does the smallest negative subnormal (OVF).
 
 use ./cell
 use ./num
@@ -18,7 +20,7 @@ const F_TWO = 0x4000000000000000
 const F_HALF = 0x3FE0000000000000
 const F_2P53 = 1 << 53
 
-# pi/180, 2/pi, and pi/2 split so that n * PIO2_HI is exact for small n
+// pi/180, 2/pi, and pi/2 split so that n * PIO2_HI is exact for small n
 const F_RAD = 0x3F91DF46A2529D39
 const F_2OPI = 0x3FE45F306DC9C883
 const PIO2_HI = 0x3FF921FB54400000
@@ -30,31 +32,68 @@ const COS_C = [0x3FA555555555554C, 0xBF56C16C16C15177, 0x3EFA01A019CB1590, 0xBE9
 const ASIN_P = [0x3FC5555555555555, 0xBFD4D61203EB6F7D, 0x3FC9C1550E884455, 0xBFA48228B5688F3B, 0x3F49EFE07501B288, 0x3F023DE10DFDF709]
 const ASIN_Q = [0xC0033A271C8A2D4B, 0x40002AE59C598AC8, 0xBFE6066C1B8D0159, 0x3FB3B8C5B12E9282]
 
-# ---- canonical form and order ---------------------------------------------
+// ---- arithmetic -----------------------------------------------------------
 
-io f_neg (x) -> i64 effects(pure)
+fn fadd (a, b) -> i64 effects(pure)
+  f64_bits(f64_from_bits(a) + f64_from_bits(b))
+
+fn fsub (a, b) -> i64 effects(pure)
+  f64_bits(f64_from_bits(a) - f64_from_bits(b))
+
+fn fmul (a, b) -> i64 effects(pure)
+  f64_bits(f64_from_bits(a) * f64_from_bits(b))
+
+fn fdiv (a, b) -> i64 effects(pure)
+  f64_bits(f64_from_bits(a) / f64_from_bits(b))
+
+fn fsqrt (a) -> i64 effects(pure)
+  f64_bits(sqrt(f64_from_bits(a)))
+
+// Comparisons are 0 when either side is NaN.
+fn flt (a, b) -> i64 effects(pure)
+  f64_from_bits(a) < f64_from_bits(b)
+
+fn fle (a, b) -> i64 effects(pure)
+  f64_from_bits(a) <= f64_from_bits(b)
+
+fn feq (a, b) -> i64 effects(pure)
+  f64_from_bits(a) == f64_from_bits(b)
+
+fn i2f (v) -> i64 effects(pure)
+  f64_bits(f64_from_i64(v))
+
+// Rounds towards zero. Too large becomes the largest i64, and NaN 0.
+fn f2i (a) -> i64 effects(pure)
+  i64_from_f64(f64_from_bits(a))
+
+fn f32to64 (v) -> i64 effects(pure)
+  f64_bits(f64_from_f32(f32_from_bits(v)))
+
+// ---- canonical form and order ---------------------------------------------
+
+fn f_neg (x) -> i64 effects(pure)
   if x == 0; return 0; end
   x ^ NUL
 
-# One bit pattern per value: a single NaN, no -0.0, no marker lookalikes.
-io f_norm (x) -> i64 effects(pure)
+// One bit pattern per value: a single NaN, no -0.0, no marker lookalikes.
+fn f_norm (x) -> i64 effects(pure)
   if ult(x - NUL, 2); return 0; end
   if (x & F_ABS) > F_INF; return F_NAN; end
   x
 
-# Signed integer order of the result is the order of the values, NaN last.
-io f_key (x) -> i64 effects(pure)
+// Signed integer order of the result is the order of the values, NaN last.
+fn f_key (x) -> i64 effects(pure)
   if x == NUL; return NUL; end
   x ^ ((x >> 63) & F_ABS)
 
-io f_min (a, b) -> i64 effects(pure)
+fn f_min (a, b) -> i64 effects(pure)
   if flt(b, a) then b else a end
 
-io f_max (a, b) -> i64 effects(pure)
+fn f_max (a, b) -> i64 effects(pure)
   if flt(a, b) then b else a end
 
-# x mod y with the sign of y, computed exactly; NaN when that means nothing.
-io f_mod (x, y) -> i64 effects(trap)
+// x mod y with the sign of y, computed exactly; NaN when that means nothing.
+fn f_mod (x, y) -> i64 effects(trap)
   a = x & F_ABS
   b = y & F_ABS
   if a >= F_INF || b > F_INF || b == 0; return F_NAN; end
@@ -74,7 +113,7 @@ io f_mod (x, y) -> i64 effects(trap)
       ea -= k
     end
     if ma == 0; return 0; end
-    # ma * 2^(eb - 1075), put back into its own binade.
+    // ma * 2^(eb - 1075), put back into its own binade.
     while ma < 1 << 52 && eb > 1
       ma = ma << 1
       eb -= 1
@@ -86,17 +125,17 @@ io f_mod (x, y) -> i64 effects(trap)
   if (r ^ y) < 0; r = fadd(r, y); end
   f_norm(r)
 
-# ---- powers of ten --------------------------------------------------------
+// ---- powers of ten --------------------------------------------------------
 
-# The top 128 bits of 10^k for k in -342..324, truncated for k >= 0 and rounded up
-# below (never exact there). Built once from exact big integers: 10^k going up,
-# and 2^1344 / 10^k going down.
+// The top 128 bits of 10^k for k in -342..324, truncated for k >= 0 and rounded up
+// below (never exact there). Built once from exact big integers: 10^k going up,
+// and 2^1344 / 10^k going down.
 const P10_MIN = -342
 const P10_N = 667
 const LIMBS = 48
 
-# Top 128 bits of the 32-bit limbs in `b`, written at t[k].
-io p10_put (b, t, k) effects(read, write)
+// Top 128 bits of the 32-bit limbs in `b`, written at t[k].
+fn p10_put (b, t, k) effects(read, write)
   i = LIMBS - 1
   while ptr_read_i64(b, i << 3) == 0; i -= 1; end
   x = (ptr_read_i64(b, i << 3) << 32) | ptr_read_i64(b, (i - 1) << 3)
@@ -111,10 +150,10 @@ io p10_put (b, t, k) effects(read, write)
   ptr_write_i64(t, ((k - P10_MIN) << 4) + 8, y + (k < 0))
   0
 
-io p10_new () -> i64 effects(read, write, alloc, trap)
+fn p10_new () -> i64 effects(read, write, alloc, trap)
   t = buf_alloc(P10_N * 16)
   b = buf_alloc(LIMBS * 8)
-  # Five zero limbs below the value, so there is always something to shift in.
+  // Five zero limbs below the value, so there is always something to shift in.
   ptr_write_i64(b, 5 << 3, 1)
   for k in 0..325
     p10_put(b, t, k)
@@ -140,11 +179,11 @@ io p10_new () -> i64 effects(read, write, alloc, trap)
   end
   t
 
-# ---- text -> float --------------------------------------------------------
+// ---- text -> float --------------------------------------------------------
 
-# w * 10^q correctly rounded, for 0 <= w < 10^19 (Eisel and Lemire's algorithm,
-# in the form shown to need no fallback).
-io f_make (t, w, q) -> i64 effects(read)
+// w * 10^q correctly rounded, for 0 <= w < 10^19 (Eisel and Lemire's algorithm,
+// in the form shown to need no fallback).
+fn f_make (t, w, q) -> i64 effects(read)
   if w == 0 || q < P10_MIN; return 0; end
   if q > 308; return F_INF; end
   if ult(w, F_2P53) && q >= -22 && q <= 22
@@ -182,8 +221,8 @@ io f_make (t, w, q) -> i64 effects(read)
   if e >= 0x7FF; return F_INF; end
   (e << 52) | (m & 0xFFFFFFFFFFFFF)
 
-# Parse p[0..n] as a float; NUL when it is not one.
-io f_parse (t, p, n) -> i64 effects(read, write, alloc, trap)
+// Parse p[0..n] as a float; NUL when it is not one.
+fn f_parse (t, p, n) -> i64 effects(read, write, alloc, trap)
   i = 0
   neg = 0
   if n > 0
@@ -214,7 +253,7 @@ io f_parse (t, p, n) -> i64 effects(read, write, alloc, trap)
         if w != 0; sig += 1; end
         frac += dot
       else
-        # Past 19 digits only the magnitude matters, plus "slightly more".
+        // Past 19 digits only the magnitude matters, plus "slightly more".
         drop += 1 - dot
         if d != 0; sig = 20; end
       end
@@ -246,19 +285,19 @@ io f_parse (t, p, n) -> i64 effects(read, write, alloc, trap)
   if i != n; return NUL; end
   q = ex - frac + drop
   r = f_make(t, w, q)
-  # With more digits than fit, the answer lies between w and w + 1. They round
-  # to the same float unless the text sits next to a halfway point.
+  // With more digits than fit, the answer lies between w and w + 1. They round
+  // to the same float unless the text sits next to a halfway point.
   if sig == 20 && f_make(t, w + 1, q) != r; r = f_exact(p, n, r); end
   if neg && r != 0; r = r ^ NUL; end
   r
 
-# Settle a halfway case for good: compare the digits of p[0..n] with the exact
-# midpoint between r and its upper neighbour, as big integers.
-io f_exact (p, n, r) -> i64 effects(read, write, alloc, trap)
+// Settle a halfway case for good: compare the digits of p[0..n] with the exact
+// midpoint between r and its upper neighbour, as big integers.
+fn f_exact (p, n, r) -> i64 effects(read, write, alloc, trap)
   size = n / 9 + 400
   a = buf_alloc(size * 8)
   b = buf_alloc(size * 8)
-  # value = digits * 10^x;  midpoint = (2m + 1) * 2^y
+  // value = digits * 10^x;  midpoint = (2m + 1) * 2^y
   x = 0
   dot = 0
   i = 0
@@ -295,8 +334,8 @@ io f_exact (p, n, r) -> i64 effects(read, write, alloc, trap)
   if c > 0 || c == 0 && (r & 1); r += 1; end
   r
 
-# a = a * k + c, over n limbs of 32 bits; returns how many there are now.
-io big_mul (a, n, k, c) -> i64 effects(read, write)
+// a = a * k + c, over n limbs of 32 bits; returns how many there are now.
+fn big_mul (a, n, k, c) -> i64 effects(read, write)
   for i in 0..n
     v = ptr_read_i64(a, i << 3) * k + c
     ptr_write_i64(a, i << 3, v & 0xFFFFFFFF)
@@ -306,8 +345,8 @@ io big_mul (a, n, k, c) -> i64 effects(read, write)
   ptr_write_i64(a, n << 3, c)
   n + 1
 
-# a = a * base^e for e > 0.
-io big_scale (a, n, base, e) -> i64 effects(read, write)
+// a = a * base^e for e > 0.
+fn big_scale (a, n, base, e) -> i64 effects(read, write)
   step = if base == 10 then 9 else 30 end
   k = if base == 10 then 1000000000 else 1 << 30 end
   while e >= step
@@ -320,19 +359,19 @@ io big_scale (a, n, base, e) -> i64 effects(read, write)
   end
   n
 
-# v / 10^scale, correctly rounded.
-io f_from_dec (t, v, scale) -> i64 effects(read)
+// v / 10^scale, correctly rounded.
+fn f_from_dec (t, v, scale) -> i64 effects(read)
   a = abs(v)
   if a < F_2P53 && scale <= 22; return fdiv(i2f(v), P10F[scale]); end
   r = f_make(t, a, -scale)
   if v < 0 then r ^ NUL else r end
 
-# ---- float -> decimal -----------------------------------------------------
+// ---- float -> decimal -----------------------------------------------------
 
-# x * 10^scale as an integer. mode 0 rounds half away from zero, 1 truncates, 2
-# floors, 3 takes the ceiling; all of them exactly. NaN and infinities give NUL,
-# results past MAXV give OVF.
-io f_to_dec (x, scale, mode) -> i64 effects(pure)
+// x * 10^scale as an integer. mode 0 rounds half away from zero, 1 truncates, 2
+// floors, 3 takes the ceiling; all of them exactly. NaN and infinities give NUL,
+// results past MAXV give OVF.
+fn f_to_dec (x, scale, mode) -> i64 effects(pure)
   e = (x >> 52) & 0x7FF
   if e == 0x7FF; return NUL; end
   m = x & 0xFFFFFFFFFFFFF
@@ -372,11 +411,11 @@ io f_to_dec (x, scale, mode) -> i64 effects(pure)
   if ugt(q, MAXV); return OVF; end
   if x < 0 then -q else q end
 
-# ---- float -> text --------------------------------------------------------
+// ---- float -> text --------------------------------------------------------
 
-# The shortest digits that read back as x (x > 0, finite), by Giulietti's
-# Schubfach. Returns them; the power of ten goes to o.exp.
-io f_digits (t, x, o: Num) -> i64 effects(read, write, trap)
+// The shortest digits that read back as x (x > 0, finite), by Giulietti's
+// Schubfach. Returns them; the power of ten goes to o.exp.
+fn f_digits (t, x, o: Num) -> i64 effects(read, write, trap)
   be = ushr(x, 52)
   f = x & 0xFFFFFFFFFFFFF
   if be != 0
@@ -398,7 +437,7 @@ io f_digits (t, x, o: Num) -> i64 effects(read, write, trap)
   h = q + ((-k * 1741647) >> 19) + 1
   at = (-k - P10_MIN) << 4
   g1 = ptr_read_i64(t, at)
-  # Rounded up, except where 10^-k is exact.
+  // Rounded up, except where 10^-k is exact.
   g0 = ptr_read_i64(t, at + 8) + (k < -55)
   vl = f_odd(g1, g0, (4 * c - 2 + near) << h)
   vb = f_odd(g1, g0, (4 * c) << h)
@@ -422,15 +461,15 @@ io f_digits (t, x, o: Num) -> i64 effects(read, write, trap)
   mid = 4 * s + 2
   s + (vb > mid || vb == mid && (s & 1))
 
-# The high word of g * c / 2^64, with its low bit set when anything was cut off.
-io f_odd (g1, g0, c) -> i64 effects(pure)
+// The high word of g * c / 2^64, with its low bit set when anything was cut off.
+fn f_odd (g1, g0, c) -> i64 effects(pure)
   x = umulh(g0, c)
   y = g1 * c + x
   z = umulh(g1, c) + ult(y, x)
   z | ugt(y, 1)
 
-# As Python prints it: 0.1, 3.0, 1e-07, 1.5e+300.
-io f_put (b: bytes, t, x, o: Num) effects(read, write, alloc, trap)
+// As Python prints it: 0.1, 3.0, 1e-07, 1.5e+300.
+fn f_put (b: bytes, t, x, o: Num) effects(read, write, alloc, trap)
   if (x & F_ABS) >= F_INF
     if x == F_NAN; bytes_push(b, "NaN"); elif x < 0; bytes_push(b, "-inf"); else bytes_push(b, "inf"); end
     return 0
@@ -478,8 +517,8 @@ io f_put (b: bytes, t, x, o: Num) effects(read, write, alloc, trap)
   end
   0
 
-# v in exactly k digits.
-io f_pad (b: bytes, v, k) effects(read, write, alloc, trap)
+// v in exactly k digits.
+fn f_pad (b: bytes, v, k) effects(read, write, alloc, trap)
   while k > 18
     bytes_push_u8(b, '0')
     k -= 1
@@ -490,10 +529,10 @@ io f_pad (b: bytes, v, k) effects(read, write, alloc, trap)
   end
   0
 
-# ---- trigonometry (after fdlibm) ------------------------------------------
+// ---- trigonometry (after fdlibm) ------------------------------------------
 
-# sin(x + quarter * pi/2) for |x| up to a few turns.
-io f_sin4 (x, quarter) -> i64 effects(pure)
+// sin(x + quarter * pi/2) for |x| up to a few turns.
+fn f_sin4 (x, quarter) -> i64 effects(pure)
   y = fmul(x, F_2OPI)
   n = f2i(fadd(y, if x < 0 then F_HALF ^ NUL else F_HALF end))
   if n != 0
@@ -516,14 +555,14 @@ io f_sin4 (x, quarter) -> i64 effects(pure)
   end
   if n & 2 then r ^ NUL else r end
 
-io f_sin (x) -> i64 effects(pure)
+fn f_sin (x) -> i64 effects(pure)
   f_sin4(x, 0)
 
-io f_cos (x) -> i64 effects(pure)
+fn f_cos (x) -> i64 effects(pure)
   f_sin4(x, 1)
 
-# asin(x) for 0 <= x <= 1.
-io f_asin (x) -> i64 effects(pure)
+// asin(x) for 0 <= x <= 1.
+fn f_asin (x) -> i64 effects(pure)
   if fle(F_ONE, x); return F_PIO2; end
   if flt(x, F_HALF)
     z = fmul(x, x)
@@ -531,7 +570,7 @@ io f_asin (x) -> i64 effects(pure)
   end
   z = fmul(fsub(F_ONE, x), F_HALF)
   s = fsqrt(z)
-  # sqrt(z) in two pieces, so that nothing is lost next to pi/2.
+  // sqrt(z) in two pieces, so that nothing is lost next to pi/2.
   f = s & (-1 << 32)
   c = fdiv(fsub(z, fmul(f, f)), fadd(s, f))
   r = asin_r(z)
@@ -542,7 +581,7 @@ io f_asin (x) -> i64 effects(pure)
 const F_PIO4 = 0x3FE921FB54442D18
 const ASIN_LO = 0x3C91A62633145C07
 
-io asin_r (z) -> i64 effects(pure)
+fn asin_r (z) -> i64 effects(pure)
   p = ASIN_P[5]
   for i in 0..5; p = fadd(ASIN_P[4 - i], fmul(z, p)); end
   q = ASIN_Q[3]

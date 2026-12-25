@@ -1,5 +1,5 @@
-# engine/join: hash join. The right side is built once into a chained table; the
-# left side streams through it, so a large fact table is never materialized.
+// engine/join: hash join. The right side is built once into a chained table; the
+// left side streams through it, so a large fact table is never materialized.
 
 use ../base/cell
 use ../base/mem
@@ -12,29 +12,29 @@ use ./kernels
 use ./program
 use ./stage
 
-# ---- what all joins share --------------------------------------------------
+// ---- what all joins share --------------------------------------------------
 
 struct Join
   how: i64
-  # Registers for pairs of rows: the left one in the batch, and the right one in
-  # its frame, or -1 for none. Semi and anti joins only use the first.
+  // Registers for pairs of rows: the left one in the batch, and the right one in
+  // its frame, or -1 for none. Semi and anti joins only use the first.
   rl: i64
   rr: i64
-  # Columns to gather for the pairs: registers to registers for the left side,
-  # cells to registers for the right one.
+  // Columns to gather for the pairs: registers to registers for the left side,
+  // cells to registers for the right one.
   lsrc: vec
   ldst: vec
   rsrc: vec
   rdst: vec
-  # Registers that a semi or anti join keeps.
+  // Registers that a semi or anti join keeps.
   live: vec
-  # The right side in a form that can be searched. It belongs to `probe`.
+  // The right side in a form that can be searched. It belongs to `probe`.
   side: i64
 end
 
-# Emit the probe of a join whose right side is ready: `probe` is what Op.Probe
-# refers to, and finds a Join in the instruction.
-io join_emit (st: Stage, nd: Node, probe, side) -> i64 effects(read, write, alloc)
+// Emit the probe of a join whose right side is ready: `probe` is what Op.Probe
+// refers to, and finds a Join in the instruction.
+fn join_emit (st: Stage, nd: Node, probe, side) -> i64 effects(read, write, alloc)
   fr = nd.rframe
   j = alloc Join
   j.how = nd.how
@@ -73,8 +73,8 @@ io join_emit (st: Stage, nd: Node, probe, side) -> i64 effects(read, write, allo
   st.env = env
   1
 
-# Gather m matched pairs into fresh registers and run the rest of the program.
-io join_flush (w: Worker, st: Stage, pc, j: Join, m) effects(read, write, alloc, io, state, trap)
+// Gather m matched pairs into fresh registers and run the rest of the program.
+fn join_flush (w: Worker, st: Stage, pc, j: Join, m) effects(read, write, alloc, io, state, trap)
   regs = w.regs
   nf = w.nf
   l = regs[j.rl]
@@ -94,18 +94,18 @@ io join_flush (w: Worker, st: Stage, pc, j: Join, m) effects(read, write, alloc,
   end
   stage_run(w, st, pc + 1, m)
 
-# Keep the m rows that a semi or anti join picked, and run the rest of the program.
-io join_keep (w: Worker, st: Stage, pc, j: Join, m) effects(read, write, alloc, io, state, trap)
+// Keep the m rows that a semi or anti join picked, and run the rest of the program.
+fn join_keep (w: Worker, st: Stage, pc, j: Join, m) effects(read, write, alloc, io, state, trap)
   if m == 0; return 0; end
   regs = w.regs
   l = regs[j.rl]
   for c in 0..j.live.len; k_gather(regs[j.live[c]], l, regs[j.live[c]], m); end
   stage_run(w, st, pc + 1, m)
 
-# ---- the hash table --------------------------------------------------------
+// ---- the hash table --------------------------------------------------------
 
-# The right side: rows chained by the slot of their hash. `lkeys` are registers,
-# `rkeys` cells; `rh` is the register for the hashes of a batch.
+// The right side: rows chained by the slot of their hash. `lkeys` are registers,
+// `rkeys` cells; `rh` is the register for the hashes of a batch.
 struct HashT
   nk: i64
   n: i64
@@ -120,7 +120,7 @@ struct HashT
   parts: i64
 end
 
-io job_join_hash (w: Worker, h: HashT) effects(read, write, io)
+fn job_join_hash (w: Worker, h: HashT) effects(read, write, io)
   while 1
     lo = claim(w) * 16384
     if lo >= h.n; break; end
@@ -130,7 +130,7 @@ io job_join_hash (w: Worker, h: HashT) effects(read, write, io)
     for c in 0..h.nk
       k = h.rkeys[c] + (lo << 3)
       hash_col(k, hs, n, h.tys[c])
-      # Null keys never match; mark their rows so the build skips them.
+      // Null keys never match; mark their rows so the build skips them.
       for i in 0..n
         if ptr_read_i64(k, i << 3) == NUL; ptr_write_i64(h.next, (lo + i) << 3, -1); end
       end
@@ -138,9 +138,9 @@ io job_join_hash (w: Worker, h: HashT) effects(read, write, io)
   end
   0
 
-# Each task links the rows that fall in its own range of slots. Going backwards
-# leaves every chain in row order.
-io job_join_build (w: Worker, h: HashT) effects(read, write, io, trap)
+// Each task links the rows that fall in its own range of slots. Going backwards
+// leaves every chain in row order.
+fn job_join_build (w: Worker, h: HashT) effects(read, write, io, trap)
   size = h.mask + 1
   while 1
     q = claim(w)
@@ -159,7 +159,7 @@ io job_join_build (w: Worker, h: HashT) effects(read, write, io, trap)
   end
   0
 
-io join_build (p: Pool, h: HashT) effects(read, write, alloc, io, state, trap)
+fn join_build (p: Pool, h: HashT) effects(read, write, alloc, io, state, trap)
   size = 1024
   while size < h.n * 2; size = size * 2; end
   h.mask = size - 1
@@ -172,9 +172,9 @@ io join_build (p: Pool, h: HashT) effects(read, write, alloc, io, state, trap)
   par_run(p, fn_ref(job_join_build), h, solo)
   0
 
-# Compile a join on equal keys: build the table of the right side and emit the
-# probe. The right side has run already.
-io join_add (st: Stage, nd: Node) -> i64 effects(read, write, alloc, io, state, trap)
+// Compile a join on equal keys: build the table of the right side and emit the
+// probe. The right side has run already.
+fn join_add (st: Stage, nd: Node) -> i64 effects(read, write, alloc, io, state, trap)
   c = st.c
   fr = nd.rframe
   h = alloc HashT
@@ -189,7 +189,7 @@ io join_add (st: Stage, nd: Node) -> i64 effects(read, write, alloc, io, state, 
     data = r.data
     lk = l.reg
     if (l.ty == Ty.Float) != (r.ty == Ty.Float)
-      # A float matches a number of the same value.
+      // A float matches a number of the same value.
       lk = cg_as(st, l, Ty.Float, 0, 0)
       if r.ty != Ty.Float && r.ty != Ty.Nil
         data = buf_alloc(fr.n * 8 + 8)
@@ -211,7 +211,7 @@ io join_add (st: Stage, nd: Node) -> i64 effects(read, write, alloc, io, state, 
   h.rh = new_reg(st)
   join_emit(st, nd, fn_ref(join_probe), h)
 
-io join_same (h: HashT, regs: vec, i, r) -> i64 effects(read)
+fn join_same (h: HashT, regs: vec, i, r) -> i64 effects(read)
   for c in 0..h.nk
     x = ptr_read_i64(regs[h.lkeys[c]], i << 3)
     y = ptr_read_i64(h.rkeys[c], r << 3)
@@ -222,7 +222,7 @@ io join_same (h: HashT, regs: vec, i, r) -> i64 effects(read)
   end
   1
 
-io join_probe (w: Worker, st: Stage, pc, n) effects(read, write, alloc, io, state, trap)
+fn join_probe (w: Worker, st: Stage, pc, n) effects(read, write, alloc, io, state, trap)
   j: Join = st.prog[pc].join
   t: HashT = j.side
   regs = w.regs

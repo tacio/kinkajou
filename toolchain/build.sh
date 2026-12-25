@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
 # Build kinkajou's UltraLang compiler into .toolchain/ from its published seed.
 #
-# It is a pinned upstream commit plus the patches next to this script, which add
-# the hardware intrinsics and function references that kinkajou needs (see README.md
-# there). The v0.83.0 seed compiler is fetched, its hash checked, and the patched
+# It is release v0.89 plus the patches next to this script, which add the few
+# things that kinkajou needs and Ultra lacks (see README.md there). The seed
+# compiler of that release is fetched, its hash checked, and the patched
 # source bootstrapped:
 # seed -> stage 1 -> stage 2 -> stage 3, where 2 and 3 must be identical.
 # Takes a few seconds plus the downloads. Linux x86-64 only.
 set -euo pipefail
 
-COMMIT=8227b6907b41e47336323302890b3ca00aec77e3
-SEED_URL=https://github.com/leostera/ultralang/releases/download/v0.83.0/ultrac-linux-x86_64
-SEED_SHA=9ca8a02eb040202811ccba2cbb112cee3261f823265a2fc129e5600a5120b87b
+# v0.89
+COMMIT=553ab6b6b8377c9fa7207c6c4964e490e5421a76
+SEED_URL=https://github.com/leostera/ultralang/releases/download/v0.89/ultrac-linux-x86_64
+SEED_SHA=60edb988762d5ce5f499a69a4a4f7a5f448957fdaf15080a10d3436a3d6bc2a5
 
 [ "$(uname -sm)" = "Linux x86_64" ] || { echo "this script supports Linux x86-64 only" >&2; exit 1; }
 
@@ -57,8 +58,8 @@ cd "$work/src"
 cmp "$work/s2" "$work/s3" || { echo "bootstrap did not reach a fixed point" >&2; exit 1; }
 "$work/s3" build --native examples/ultra --lib-dir lib -o "$work/ultra" >/dev/null
 
-"$work/ultra" test tests/lang/hw_intrinsics.ultra >/dev/null
-"$work/ultra" test tests/lang/fn_refs.ultra >/dev/null
+"$work/ultra" test tests/lang/kj_builtins.ultra --lib-dir lib >/dev/null
+"$work/ultra" test tests/lang/fn_refs_any_effect.ultra --lib-dir lib >/dev/null
 mv -f "$work/ultra" "$tc/ultra"
 rm -f "$tc/commit"
 echo "$version" > "$tc/version"

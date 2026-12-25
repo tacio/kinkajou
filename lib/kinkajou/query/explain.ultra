@@ -1,11 +1,11 @@
-# query/explain: a plan as text.
+// query/explain: a plan as text.
 
 use ../base/cell
 use ../base/mem
 use ../core/frame
 use ./ast
 
-io put_items (b: bytes, items: Vec<Item>) effects(read, write, alloc, trap)
+fn put_items (b: bytes, items: Vec<Item>) effects(read, write, alloc, trap)
   for i in 0..items.len
     it = items[i]
     if i > 0; bytes_push(b, ", "); end
@@ -17,7 +17,7 @@ io put_items (b: bytes, items: Vec<Item>) effects(read, write, alloc, trap)
   end
   0
 
-io put_schema (b: bytes, cols: Vec<Col>) effects(read, write, alloc)
+fn put_schema (b: bytes, cols: Vec<Col>) effects(read, write, alloc)
   for i in 0..cols.len
     if i > 0; bytes_push(b, ", "); end
     bytes_push(b, cols[i].name)
@@ -26,7 +26,7 @@ io put_schema (b: bytes, cols: Vec<Col>) effects(read, write, alloc)
   end
   0
 
-io plan_explain (b: bytes, pl: Plan, depth) effects(read, write, alloc, trap)
+fn plan_explain (b: bytes, pl: Plan, depth) effects(read, write, alloc, trap)
   for i in 0..pl.nodes.len
     nd = pl.nodes[i]
     for j in 0..depth; bytes_push(b, "  "); end

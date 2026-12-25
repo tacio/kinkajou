@@ -1,56 +1,56 @@
-# core/source: a file being read, whatever its format.
+// core/source: a file being read, whatever its format.
 
 struct Src
   path: bytes
   names: Vec<bytes>
-  # Column types as codes, see ty_code, and coordinate systems of geometries.
+  // Column types as codes, see ty_code, and coordinate systems of geometries.
   tys: vec
   crs: Vec<bytes>
-  # `tys` may start out as a guess; set once every row has been looked at.
+  // `tys` may start out as a guess; set once every row has been looked at.
   known: i64
   size: i64
-  # A file is read through `fd`, standard input from memory.
+  // A file is read through `fd`, standard input from memory.
   fd: i64
   mem: bytes
-  # The format: its own data, and references to two functions.
-  #
-  #   scan   io (c: Ctx, s: Src, st: Stage, tests: Vec<Expr>)
-  #          Run the stage over all rows, on all workers. Rows that fail one of
-  #          the tests may be left out. Problems go to `fail`, `w.err`, or, when
-  #          a value does not fit its column's type, to `w.need` and `dirty`.
-  #   learn  io (c: Ctx, s: Src) -> i64
-  #          Put the type of every value into `w.need`; 0 when that fails. Only
-  #          needed by formats that leave `known` unset.
+  // The format: its own data, and references to two functions.
+  //
+  //   scan   fn (c: Ctx, s: Src, st: Stage, tests: Vec<Expr>)
+  //          Run the stage over all rows, on all workers. Rows that fail one of
+  //          the tests may be left out. Problems go to `fail`, `w.err`, or, when
+  //          a value does not fit its column's type, to `w.need` and `dirty`.
+  //   learn  fn (c: Ctx, s: Src) -> i64
+  //          Put the type of every value into `w.need`; 0 when that fails. Only
+  //          needed by formats that leave `known` unset.
   file: i64
   scan: i64
   learn: i64
-  # Raised when a value did not fit its column's type: read again, wider.
+  // Raised when a value did not fit its column's type: read again, wider.
   dirty: i64
 end
 
-io src_new (path: bytes) -> Src effects(write, alloc)
+fn src_new (path: bytes) -> Src effects(write, alloc)
   s = alloc Src
   s.path = path
   s.names = vec_new(32)
   s.tys = vec_new(32)
   s
 
-io src_dirty (s: Src) -> i64 effects(read, io)
+fn src_dirty (s: Src) -> i64 effects(read, io)
   atomic_load_i64(s, offsetof(Src, dirty))
 
-io src_set_dirty (s: Src, v) effects(write, io)
+fn src_set_dirty (s: Src, v) effects(write, io)
   atomic_store_i64(s, offsetof(Src, dirty), v)
   0
 
-# Column number of `name`, or -1.
-io src_field (s: Src, name: bytes) -> i64 effects(read)
+// Column number of `name`, or -1.
+fn src_field (s: Src, name: bytes) -> i64 effects(read)
   for i in 0..s.names.len
     if str_eq(s.names[i], name); return i; end
   end
   -1
 
-# Read exactly n bytes at `off`. Returns 0 when they are not there.
-io src_pread (s: Src, d, n, off) -> i64 effects(read, write, io)
+// Read exactly n bytes at `off`. Returns 0 when they are not there.
+fn src_pread (s: Src, d, n, off) -> i64 effects(read, write, io)
   if s.mem != 0
     if off < 0 || off + n > s.mem.len; return 0; end
     mem_copy(d, bytes_ptr(s.mem) + off, n)
