@@ -1,0 +1,236 @@
+diff --git a/lib/compiler/ir.ultra b/lib/compiler/ir.ultra
+index b2dc1dd..3a1d18a 100644
+--- a/lib/compiler/ir.ultra
++++ b/lib/compiler/ir.ultra
+@@ -4704,7 +4704,9 @@ fn __u_apply_postfix (c:__UComp, cur_s, cur_k, cur_sid, end_pos, require_adj) ef
+ // Built-ins that kinkajou adds for linux-x86_64, see its toolchain/README.md.
+ // `umulh` is the high half of the unsigned 128-bit product; `clz` and `ctz` of 0
+ // are 64. `mem_map n` is n zeroed bytes of whole pages, or 0; `mem_unmap p n`
+-// gives them back to the system.
++// gives them back to the system. `call_ind(try_ref, f, a, b, c)` is `f(a, b, c)`, or
++// v as soon as something in it calls `try_quit v`, which returns 0 when nothing on
++// this thread is being tried.
+ fn __u_kj_builtin (c:__UComp, idx) effects(read)
+   if (__u_tok_eq c idx "umulh" 5) != 0; return (2 << 8) | 217; end
+   if (__u_tok_eq c idx "clz" 3) != 0; return (1 << 8) | 218; end
+@@ -4712,6 +4714,8 @@ fn __u_kj_builtin (c:__UComp, idx) effects(read)
+   if (__u_tok_eq c idx "io_pread" 8) != 0; return (4 << 8) | 228; end
+   if (__u_tok_eq c idx "mem_map" 7) != 0; return (1 << 8) | 229; end
+   if (__u_tok_eq c idx "mem_unmap" 9) != 0; return (2 << 8) | 248; end
++  if (__u_tok_eq c idx "try_ref" 7) != 0; return 249; end
++  if (__u_tok_eq c idx "try_quit" 8) != 0; return (1 << 8) | 199; end
+   return 0
+ 
+ fn __u_fixed_builtin (c:__UComp, idx) effects(read)
+@@ -17060,6 +17064,8 @@ fn __u_builtin_effects (bid) effects(pure)
+   if bid == 228; return 10; end
+   if bid == 229; return 4; end
+   if bid == 248; return 6; end
++  if bid == 249; return 0; end
++  if bid == 199; return 32; end
+   if bid == 230; return 4; end
+   if bid == 231 || bid == 246; return 7; end
+   if bid == 232 || bid == 233 || bid == 235 || bid == 237 || bid == 239 || bid == 241; return 3; end
+diff --git a/lib/compiler/targets.ultra b/lib/compiler/targets.ultra
+index bdbaf03..4d86019 100644
+--- a/lib/compiler/targets.ultra
++++ b/lib/compiler/targets.ultra
+@@ -71,7 +71,7 @@ fn _lacks_kj_builtins (u:UltraEnv, id) effects(read)
+   while pc + 3 < (vec_len cv)
+     if cv[pc] == 45
+       bid = cv[pc + 2]
+-      if (bid >= 217 && bid <= 219) || bid == 228 || bid == 229 || bid == 248; return 1; end
++      if (bid >= 217 && bid <= 219) || bid == 228 || bid == 229 || bid == 248 || bid == 249 || bid == 199; return 1; end
+     end
+     pc += 4
+   end
+@@ -79,7 +79,7 @@ fn _lacks_kj_builtins (u:UltraEnv, id) effects(read)
+ 
+ fn native_target_emit_profile_ex (u:UltraEnv, id, profile_id, strip_capsule) effects(read,write,alloc,trap)
+   if (_lacks_kj_builtins u id) != 0
+-    bytes_push u.err_buf "this program uses built-ins (umulh, clz, ctz, io_pread, mem_map, mem_unmap) that this target lacks"
++    bytes_push u.err_buf "this program uses built-ins (umulh, clz, ctz, io_pread, mem_map, mem_unmap, try_ref, try_quit) that this target lacks"
+     return 0
+   end
+   if id == 0; return ultra_emit_native_arm64_os_profile u 0 profile_id; end
+diff --git a/lib/compiler/x86_64.ultra b/lib/compiler/x86_64.ultra
+index 10f6447..6d5149d 100644
+--- a/lib/compiler/x86_64.ultra
++++ b/lib/compiler/x86_64.ultra
+@@ -10800,6 +10800,54 @@ fn __nx_emit_builtin (nx:__UX64, bid, argc, need_res_flags, arg_slots:i64[], cac
+     x64_cmovcc code (X64_CC_L) (X64_RAX) (X64_RCX)
+     return 0
+   end
++  if bid == 249
++    // The address of a function (f, a, b, c) that calls f(a, b, c). It leaves its
++    // stack pointer in the thread's slot after active_alloc, for try_quit; the one
++    // of the try around it waits on the stack.
++    try_off = nx.active_alloc_off + 8
++    at_ref = x64_lea_rip_rel32 code (X64_RAX) 0
++    over = x64_jmp_rel32 code 0
++    x64_patch_rel32 code at_ref (bytes_len code)
++    x64_push_r code (X64_RBP)
++    x64_push_r code (X64_RBX)
++    x64_push_r code (X64_R12)
++    x64_push_r code (X64_R13)
++    x64_push_r code (X64_R14)
++    x64_push_r code (X64_R15)
++    x64_load_i64 code (X64_RAX) (X64_R15) try_off
++    x64_push_r code (X64_RAX)
++    x64_store_i64 code (X64_R15) try_off (X64_RSP)
++    x64_mov_rr code (X64_RAX) (X64_RDI)
++    x64_mov_rr code (X64_RDI) (X64_RSI)
++    x64_mov_rr code (X64_RSI) (X64_RDX)
++    x64_mov_rr code (X64_RDX) (X64_RCX)
++    x64_call_r code (X64_RAX)
++    x64_pop_r code (X64_RCX)
++    x64_store_i64 code (X64_R15) try_off (X64_RCX)
++    x64_pop_r code (X64_R15)
++    x64_pop_r code (X64_R14)
++    x64_pop_r code (X64_R13)
++    x64_pop_r code (X64_R12)
++    x64_pop_r code (X64_RBX)
++    x64_pop_r code (X64_RBP)
++    x64_ret code
++    x64_patch_rel32 code over (bytes_len code)
++    return 0
++  end
++  if bid == 199
++    // Return from the call in there once more: its return address is still right
++    // below the stack pointer that it left.
++    x64_load_i64 code (X64_RCX) (X64_R15) (nx.active_alloc_off + 8)
++    x64_xor_rr code (X64_RAX) (X64_RAX)
++    x64_test_rr code (X64_RCX) (X64_RCX)
++    j_none = __nx_jcc_rel8 code (X64_CC_E)
++    x64_mov_rr code (X64_RAX) (X64_RDI)
++    x64_mov_rr code (X64_RSP) (X64_RCX)
++    x64_sub_ri32 code (X64_RSP) 8
++    x64_ret code
++    __nx_patch_rel8 code j_none (bytes_len code)
++    return 0
++  end
+   if bid == 47; __nx_emit_call nx (-47); return 0; end
+   if bid == 48; __nx_emit_call nx (-26); return 0; end
+   if bid == 49; __nx_emit_call nx (-27); return 0; end
+diff --git a/tests/lang/kj_try.ultra b/tests/lang/kj_try.ultra
+new file mode 100644
+index 0000000..207bb73
+--- /dev/null
++++ b/tests/lang/kj_try.ultra
+@@ -0,0 +1,116 @@
++// Calls that can be quit from anywhere inside them (linux-x86_64).
++//   ultra test tests/lang/kj_try.ultra
++
++struct Log3 (depth, seen, sum)
++
++fn down (n, v, l: Log3) -> i64 effects(read, write, alloc, io, state, trap)
++  l.depth = l.depth + 1
++  if n == 0; return try_quit(v); end
++  // Something to keep across the call, so that registers are in use.
++  a = n * 3 + v
++  r = down(n - 1, v, l)
++  l.seen = l.seen + 1
++  r + a
++
++fn add3 (a, b, c) effects(read, write, alloc, io, state, trap)
++  a + b * 10 + c * 100
++
++fn nested (n, v, l: Log3) -> i64 effects(read, write, alloc, io, state, trap)
++  r = call_ind(try_ref, fn_ref(down), n, v, l)
++  // The inner try is over, so this one goes to the outer.
++  if v & 1; try_quit(r + 1); end
++  r + 2
++
++test a_call_that_nobody_quits_is_just_a_call
++  assert_eq(call_ind(try_ref, fn_ref(add3), 1, 2, 3), 321)
++  // Outside of a try there is nothing to quit.
++  assert_eq(try_quit(7), 0)
++end
++
++test quitting_leaves_every_frame_in_between
++  l = alloc Log3
++  assert_eq(call_ind(try_ref, fn_ref(down), 1000, 77, l), 77)
++  assert_eq(l.depth, 1001)
++  assert_eq(l.seen, 0)
++  assert_eq(try_quit(7), 0)
++end
++
++test tries_nest
++  l = alloc Log3
++  assert_eq(call_ind(try_ref, fn_ref(nested), 10, 4, l), 6)
++  assert_eq(call_ind(try_ref, fn_ref(nested), 10, 5, l), 6)
++  assert_eq(l.seen, 0)
++  assert_eq(try_quit(7), 0)
++end
++
++test the_caller_keeps_its_variables
++  l = alloc Log3
++  a = 3
++  b = 5
++  c = 7
++  d = 11
++  e = 13
++  x = 1.5
++  total = 0
++  for i in 0..100000
++    r = call_ind(try_ref, fn_ref(down), i & 7, i, l)
++    total += r + a - b + c - d + e
++    x = x + 0.5
++  end
++  assert_eq(total, 99999 * 50000 + 100000 * 7)
++  assert_eq(a * b * c * d * e, 15015)
++  assert(x == 50001.5)
++end
++
++fn worker3 (l: Log3) -> i64 effects(read, write, alloc, io, state, trap)
++  for i in 0..20000
++    l.sum = l.sum + call_ind(try_ref, fn_ref(down), i & 15, 1, l)
++  end
++  0
++
++test every_thread_has_its_own
++  ls: Vec<Log3> = vec_new(8)
++  ts = vec_new(8)
++  for i in 0..8; vec_push(ls, alloc Log3); end
++  for i in 0..8; vec_push(ts, thread_spawn(worker3, ls[i])); end
++  for i in 0..8; thread_join(ts[i]); end
++  for i in 0..8; assert_eq(ls[i].sum, 20000); end
++end
++
++// An allocator that gives up, called by the runtime from inside a vec.
++struct Miser (alloc_fn, free_fn, mark_fn, reset_fn, ctx, left)
++
++fn miser_take (m: Miser, n, align) -> i64 effects(read, write, alloc, io, state, trap)
++  if n > m.left; try_quit(-1); end
++  m.left = m.left - n
++  buf_alloc(n)
++
++fn miser_give (m: Miser, p, n) -> i64 effects(pure)
++  0
++
++fn hoard (n, b, c) -> i64 effects(read, write, alloc, io, state, trap)
++  v = vec_new(1)
++  for i in 0..n; vec_push(v, i); end
++  v.len
++
++fn hoard_with (m: Miser, n) -> i64 effects(read, write, alloc, io, state, trap)
++  old = alloc_set(m)
++  r = call_ind(try_ref, fn_ref(hoard), n, 0, 0)
++  alloc_set(old)
++  r
++
++test an_allocator_can_quit
++  for i in 0..100
++    m = alloc Miser
++    m.alloc_fn = fn_ref(miser_take)
++    m.free_fn = fn_ref(miser_give)
++    m.ctx = m
++    m.left = 100000
++    assert_eq(hoard_with(m, 1000), 1000)
++    assert_eq(hoard_with(m, 100000), -1)
++    // The default allocator is in charge again.
++    v = vec_new(1)
++    for k in 0..1000; vec_push(v, k); end
++    assert_eq(v[999], 999)
++  end
++end

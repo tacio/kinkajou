@@ -86,6 +86,10 @@ except `exit`, `end`, `if`, `match` and `use`.
   whose containers are shared needs a lock.
 - **A container made without one grows in whatever is active at that moment**, and dangles when that is dropped. What
   outlives a query has to be made in a heap of its own; see `lib/kinkajou/base/heap.ultra`.
+- While the runtime calls an allocator, none is active: `alloc_get` is 0 in there, and what it allocates comes from the default.
+- `try_quit(v)` leaves everything between it and the `call_ind(try_ref, ...)` as it is: a lock stays locked, a file open. So
+  record a descriptor where the cleanup finds it before allocating again, and do not use `file_read` for large files inside
+  a query: it opens the file before it asks for memory.
 - Memory from `mem_map` is untouched. A page that is read before it is written costs two page faults, which made
   grouping by a hash table 20 % slower: touch such memory at once, as `slots_new` does.
 - `thread_join` returns the result of the thread and unmaps its heap: `bytes`, structs and vectors made there are gone.

@@ -6,7 +6,7 @@ express, not to save a few lines.
 ## Where a builtin lives
 
 Everything is in the source tree under `lib/compiler`. The patches in `toolchain/` are the best examples:
-`0001` adds plain built-ins, `0002` changes how effects are checked.
+`0001` adds plain built-ins, `0002` changes how effects are checked, `0003` adds a non-local return.
 
 | file | what to add |
 |---|---|
@@ -15,11 +15,14 @@ Everything is in the source tree under `lib/compiler`. The patches in `toolchain
 | `targets.ultra` | the new id in `native_target_supports`, so that other targets refuse it. Without that they silently yield 0 |
 | `tests/lang/*.ultra` | a test; `toolchain/build.sh` has to run it |
 
-Our ids are 217 to 219, 228, 229 and 248. Search for the next one before taking it; upstream took several of our old
+Our ids are 199, 217 to 219, 228, 229, 248 and 249. Search for the next one before taking it; upstream took several of our old
 ones. A new builtin also needs its effects in `__u_builtin_effects`; without that it asks for all six.
 
 The compiler's own source is compiled by the published seed, which has none of our builtins. So the compiler must not use
 them itself.
+
+`r15` points to the state of the thread in memory; `active_alloc_off` is where its allocator is, and the eight bytes after
+that are ours, for `try_quit`. `rbx rbp r12 r13 r14` belong to the caller, as in C.
 
 ## Workflow
 
@@ -29,7 +32,7 @@ mkdir $W/src && git -C $C/src.git archive $(sed -n 's/^COMMIT=//p' toolchain/bui
 cd $W/src && git init -q && git add -A && git -c user.name=x -c user.email=x@x commit -qm base
 for p in $R/toolchain/*.patch; do git apply $p; git add -A; git -c user.name=x -c user.email=x@x commit -qm "$(basename $p)"; done
 # ... edit, then
-git diff > $R/toolchain/0003-what-it-adds.patch    # tests included: git add -N them first
+git diff > $R/toolchain/0004-what-it-adds.patch    # tests included: git add -N them first
 cd $R && toolchain/build.sh      # seed -> stage 1 -> 2 -> 3; stages 2 and 3 must be identical
 ```
 
@@ -42,7 +45,8 @@ its fixed point and the tests pass. Then:
 
 ## Moving to a newer commit
 
-We are on v0.89, commit `553ab6b`, and moved there on 2026-12-25. To move again, change `COMMIT` in `build.sh`, and the seed
+We are on v0.89, commit `553ab6b`, and moved there on 2026-12-25. `toolchain/README.md` says what we found when we last looked at
+a newer one, and what the move will take. To move again, change `COMMIT` in `build.sh`, and the seed
 with its hash (`SHA256SUMS` of the release). Prefer a tagged version. First try it in a scratch folder:
 
 1. Does it bootstrap? Build stages 1 to 3 without our patches and compare 2 and 3. For a day in December 2026 nothing did.

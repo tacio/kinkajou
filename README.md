@@ -36,7 +36,7 @@ Cacilhas  null
 ## Build
 
 Linux x86-64. kinkajou needs a few things that Ultra does not offer, such as reading a file at a
-position, so it comes with two [small compiler patches](toolchain/README.md). `make` first bootstraps a
+position, so it comes with three [small compiler patches](toolchain/README.md). `make` first bootstraps a
 pinned and patched compiler into `.toolchain/` (it needs `curl` and `git`, checks the seed's SHA-256
 and that the bootstrap reaches a fixed point).
 
@@ -340,9 +340,8 @@ checked on every input they allow, and programs that can prove which rules they 
 ## About UltraLang
 
 Ultra is young and moves fast, which is why the compiler commit is pinned. It already ships `ultracsv` and
-`ultrasql` among its examples; kinkajou shares no code with them. Its repository got the MIT license on 2026-12-24,
-an hour after the commit that kinkajou is pinned to. Later ones do not work on Linux x86-64 yet; see
-[toolchain/README.md](toolchain/README.md).
+`ultrasql` among its examples; kinkajou shares no code with them. When to move to a newer version is discussed in
+[toolchain/README.md](toolchain/README.md#moving-on).
 
 What writing kinkajou taught us about the language, good and bad, is in [docs/ultra-notes.md](docs/ultra-notes.md).
 

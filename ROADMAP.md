@@ -36,7 +36,7 @@ about it is in [docs/ultra-notes.md](docs/ultra-notes.md).
 
 ### 0.3 Solid ground
 
-- [x] Move to a current UltraLang: v0.89, with native floats, function references and a license. Two small
+- [x] Move to a current UltraLang: v0.89, with native floats, function references and a license. Three small
       [patches](toolchain/README.md) are left.
 - [x] Give memory back after every query, and close its files. A session stays as large as the frames it keeps.
 - [ ] Running out of memory fails the query, and a limit can be set. Today it ends the program, with a message. For `kj`
@@ -53,6 +53,9 @@ about it is in [docs/ultra-notes.md](docs/ultra-notes.md).
 
 ### 0.5 Rules
 
+- [ ] First move to the next release of UltraLang. Since v0.89 its compiler refuses a function whose result may leave its
+      declared range, without trying any input. That is a part of what this milestone needs, see the
+      [notes](docs/ultra-notes.md#a-direction-to-suggest).
 - [ ] A rule is a pure Ultra function in a file of its own. The same compiled code is checked and run on the data.
 - [ ] `kj check` tries every allowed input against the promises in the file, such as *a larger sale never earns less*, and
       the worked examples, such as *gold, 800.00 gives 120*. It reports the smallest input that breaks one.

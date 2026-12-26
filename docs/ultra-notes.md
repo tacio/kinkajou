@@ -5,7 +5,7 @@ anyone who builds something with it. Each entry says what we saw, how to see it,
 language; that is why this is long.
 
 Checked on 2026-12-25 on Linux x86-64 with v0.89, commit `553ab6b`, which kinkajou uses with
-[two patches](../toolchain/README.md). Ultra changes by the hour, so check again before quoting anything: `facts.py` of the
+[three patches](../toolchain/README.md). Ultra changes by the hour, so check again before quoting anything: `facts.py` of the
 skill can run against another compiler, see [Keeping this up to date](#keeping-this-up-to-date).
 
 ## What works well
@@ -28,11 +28,25 @@ We moved from a commit of 2026-12-24 to v0.89 of the next day. Better for us:
 
 - **Mistakes are now errors** that cost us hours before: a literal or a slice passed as `bytes`, an unknown type, a function
   named like a built-in, quotes inside the hole of a string, an index out of range in a `vec`.
-- **Native floats, `call_ind`, `bswap`.** Our patches went from 300 lines to 130.
+- **Native floats, `call_ind`, `bswap`.** Our patches went from 300 lines to 130, before we added the third.
 - **The binary shrank** from 751 to 473 KB, at the same speed.
 - **`ultra tidy --only legacy-syntax`** rewrote 70 files without a mistake.
 - **`alloc_set`** made it possible to give memory back, see [below](#allocators).
 - The compiler builds itself again on Linux x86-64. The commits we tried between `1fb31ad` and `17bf75b` did not.
+
+### And since then
+
+We looked at `8aa3749` of 2026-12-26, 312 commits later, without moving to it. Some of what this page asks for is there:
+
+- **The declared range of a result is checked when compiling.** Our commission rule passes, and with a rate of 151 instead of
+  150 it is refused: "return interval outside declared range [50,151]". So is a constant argument out of range. The
+  analysis looks at intervals only, so it also refuses `fn f (x: 0..100) -> 0..2500` with `x * (100 - x)`, which is correct.
+  An argument that is known only at run time is not checked.
+- One error names every function whose effects have to change, and what to write there. That settles the second point under
+  [Declaring effects](#declaring-effects).
+- `"{x}"` prints an `f64`, `==` compares text, and a struct is refused where an `i64` is declared.
+
+Still as below: `call_ind` with too few arguments, `b[i]` out of range, `sleep_us`, and what references may do.
 
 ## Mistakes that pass in silence
 
@@ -65,6 +79,13 @@ of Ultra, and next to nothing in the engine itself, speaks for the design. What 
   behind. A program that runs for long needs its own allocator from the start, and the documentation should say so.
 - **There is nothing to build one on.** An allocator needs memory from the system, and a way to return it. We had to add
   `mem_map` and `mem_unmap` to the compiler.
+- **An allocator cannot say no.** Nobody checks for a null from `alloc`, and there are no exceptions, so all it can do is end
+  the program. For a library that is too much. We added a call that can be quit from inside, about 60 lines for x86-64:
+  `call_ind(try_ref, f, a, b, c)` returns early once anything in it calls `try_quit(v)`. To the caller it is an ordinary
+  call, so the optimizer needs no changes. With an arena that is dropped afterwards, that is all the error handling that
+  running out of memory needs: in the engine we only had to change a loop that waits for a lock, and a `file_read`.
+- `file_read` opens the file before it allocates, so an allocator that does not return leaves it open. The other order would
+  be safe.
 - An allocator that is shared by threads needs a lock, and since containers grow where they were made, sharing happens
   without anyone asking for it. One sentence in the specification would help.
 
@@ -109,6 +130,7 @@ prove that it is the one that was checked.*
 | read at a position | threads that share a file | our patch |
 | high half of a product, `clz`, `ctz` | exact decimals, decompression | our patch |
 | memory from the system, and back | allocators, see above | our patch |
+| a way out of a deep call | running out of memory in a library, see above | our patch |
 | a futex, or a sleep | idle threads wait on an empty poll. `sleep_us` is in the specification, but does not compile | no |
 | fast search for short text | separators, `contains` | `mem_find` with two bytes is 16 times slower than `mem_find_u8` |
 | printing an `f64` | `"{x}"` shows the bits as a whole number, and there is no hint for floats | no |

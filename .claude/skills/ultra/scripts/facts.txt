@@ -419,6 +419,36 @@ fn main ()
   println "{mem_map(1 << 60)}"
   exit(0)
 
+=== a_call_can_be_quit_from_inside
+out 7 0
+fn inner (n, v)
+  if n == 0; return try_quit(v); end
+  inner(n - 1, v) + 1
+
+fn main ()
+  a = call_ind(try_ref, fn_ref(inner), 5, 7)
+  println "{a} {try_quit(9)}"
+  exit(0)
+
+=== an_allocator_runs_without_an_active_one
+out 1 0
+struct A (alloc_fn, free_fn, mark_fn, reset_fn, ctx, seen)
+
+fn take (a: A, n, align) -> i64
+  a.seen = alloc_get
+  buf_alloc(n)
+
+fn main ()
+  a = alloc A
+  a.alloc_fn = fn_ref(take)
+  a.ctx = a
+  a.seen = 5
+  old = alloc_set(a)
+  p = buf_alloc(100)
+  alloc_set(old)
+  println "{p != 0} {a.seen}"
+  exit(0)
+
 === floats
 out 1 1 0 0 -3
 fn main ()
