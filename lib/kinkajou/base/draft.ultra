@@ -1,0 +1,175 @@
+// base/draft: files that appear complete or not at all.
+//
+// What is written goes to a draft: a file in the folder of the target that has no name yet, so
+// that the system throws it away when the program dies, however that happens. When it is
+// complete it is flushed to disk, gets a name of its own, and is renamed to the target, which
+// replaces an old file in one step. Where the file system has no files without a name, the
+// draft has that name from the start, and stays behind if the program is killed.
+//
+//   why = draft_open(d, path)  ...  why = draft_done(d)  ...  draft_drop(d)
+//
+// Pipes, terminals and the like cannot be replaced, and are written to directly.
+
+use ./mem
+
+struct Draft
+  // Where it goes, with links followed, and its name until then.
+  path: bytes
+  temp: bytes
+  // -1 while it is not open.
+  fd: i64
+  // Whether there is something at `temp`, and whether there is no draft at all.
+  named: i64
+  direct: i64
+end
+
+// System calls. Stat, Mode and Owner take an open file.
+enum Sys { Write = 1, Open = 2, Stat = 5, Pid = 39, Flush = 74, ReadLink = 89, Mode = 91, Owner = 93, LinkAt = 265 }
+
+// Flags of Open: for writing, a new file, emptied first, and without a name.
+const O_WRITE = 1
+const O_NEW = 0xC0
+const O_EMPTY = 0x200
+const O_UNNAMED = 0x410000
+
+fn draft_new () -> Draft effects(write, alloc)
+  d = alloc Draft
+  d.fd = -1
+  d
+
+// Start to write `path`. Returns 0, or why that is not possible.
+fn draft_open (d: Draft, path: bytes) -> bytes effects(read, write, alloc, io, state, trap)
+  real = link_end(path)
+  size = path_stat(real)
+  d.direct = size < -1
+  if d.direct
+    d.fd = sys_open(real, O_WRITE | O_EMPTY)
+    return if d.fd < 0 then sys_error(d.fd) else 0 end
+  end
+  was = buf_alloc(STAT_SIZE)
+  if size >= 0
+    // Replacing a file takes no right to write to it, but protecting one should help.
+    fd = sys_open(real, O_WRITE)
+    if fd < 0; return sys_error(fd); end
+    sys_call(Sys.Stat, fd, was, 0, 0, 0)
+    io_close(fd)
+  end
+  dir = folder_of(real)
+  pid = sys_call(Sys.Pid, 0, 0, 0, 0, 0)
+  d.path = real
+  d.temp = fmt "{dir:s}.kj-{pid}-{clock_ns}.tmp"
+  // Only /proc can give a name to a file that has none.
+  fd = draft_file(d, dir, path_stat("/proc/self/fd") == -2)
+  if fd < 0
+    why = sys_error(fd)
+    return if size >= 0 then fmt "its folder takes no new file, {why:s}" else why end
+  end
+  if size >= 0; draft_like(d, was); end
+  0
+
+// Make the file, without a name if that is wanted and possible. Returns it, or an error.
+fn draft_file (d: Draft, dir: bytes, unnamed) -> i64 effects(read, write, alloc, io, state, trap)
+  if unnamed; d.fd = sys_open(if dir.len > 0 then dir else fmt "." end, O_WRITE | O_UNNAMED); end
+  if d.fd < 0
+    d.fd = sys_open(d.temp, O_WRITE | O_NEW)
+    d.named = d.fd >= 0
+  end
+  d.fd
+
+// Give the draft the owner and the permissions of the file that it will replace.
+fn draft_like (d: Draft, was) effects(read, write, alloc, io, state, trap)
+  mode = ptr_read_i32(was, 24) & 0x1FF
+  uid = ptr_read_i32(was, 28)
+  gid = ptr_read_i32(was, 32)
+  // Only root can give files away. What another group could do, ours must not inherit.
+  if sys_call(Sys.Owner, d.fd, uid, gid, 0, 0) < 0 && sys_call(Sys.Owner, d.fd, -1, gid, 0, 0) < 0; mode = mode & 0x1C7; end
+  sys_call(Sys.Mode, d.fd, mode, 0, 0, 0)
+  0
+
+// Why something could not be written. `io_write` does not say, but the system does when it is
+// asked to add one more byte. Ends in a draft only, which is of no use any more.
+fn draft_why (d: Draft) -> bytes effects(read, write, alloc, io, state, trap)
+  r = if d.direct then 0 else sys_call(Sys.Write, d.fd, path_z(fmt "."), 1, 0, 0) end
+  if r < 0 then sys_error(r) else fmt "not everything was taken" end
+
+// Everything is written: let the file appear. Returns 0, or why it cannot.
+fn draft_done (d: Draft) -> bytes effects(read, write, alloc, io, state, trap)
+  if d.direct == 0
+    // Without this, a power cut could leave the new name with nothing in it.
+    r = sys_call(Sys.Flush, d.fd, 0, 0, 0, 0)
+    if r < 0; return sys_error(r); end
+    if d.named == 0
+      // linkat(AT_FDCWD, from, AT_FDCWD, to, AT_SYMLINK_FOLLOW)
+      r = sys_call(Sys.LinkAt, -100, path_z(fmt "/proc/self/fd/{d.fd}"), -100, path_z(d.temp), 0x400)
+      if r < 0; return sys_error(r); end
+      d.named = 1
+    end
+    if path_rename(d.temp, d.path) != 0; return fmt "it cannot be replaced"; end
+    d.named = 0
+  end
+  draft_drop(d)
+  0
+
+// Forget what has not appeared yet. Takes no memory.
+fn draft_drop (d: Draft) effects(read, write, alloc, io)
+  if d.fd >= 0; io_close(d.fd); end
+  if d.named; _ = path_remove(d.temp); end
+  d.fd = -1
+  d.named = 0
+  0
+
+// ---- paths ----------------------------------------------------------------
+
+// Where a path leads, so that a link to a file stays one. What is behind links in /proc, such
+// as /dev/stdout, is open already and may have no name: then this is the path itself.
+fn link_end (path: bytes) -> bytes effects(read, write, alloc, io, state, trap)
+  p = path
+  to = buf_alloc(PATH_SIZE)
+  for i in 0..40
+    n = sys_call(Sys.ReadLink, path_z(p), to, PATH_SIZE, 0, 0)
+    if n < 0; return p; end
+    if begins(p, fmt "/proc/") || begins(p, fmt "/dev/fd/"); return path; end
+    q = if ptr_read_u8(to, 0) == '/' then bytes_new(n) else folder_of(p) end
+    bytes_push(q, to, n)
+    p = q
+  end
+  path
+
+fn begins (s: bytes, z: bytes) -> i64 effects(read)
+  s.len >= z.len && mem_eq(bytes_ptr(s), bytes_ptr(z), z.len)
+
+// The part of a path up to the last slash, with it. A copy.
+fn folder_of (path: bytes) -> bytes effects(read, write, alloc)
+  n = path.len
+  while n > 0 && path[n - 1] != '/'; n -= 1; end
+  str_dup(bytes_ptr(path), n)
+
+// ---- the system -----------------------------------------------------------
+
+const PATH_SIZE = 4096
+const STAT_SIZE = 144
+
+// A path as the system wants it: an address, with a zero at the end.
+fn path_z (path: bytes) -> i64 effects(read, write, alloc)
+  b = bytes_new(path.len + 1)
+  bytes_push(b, path)
+  bytes_push_u8(b, 0)
+  bytes_ptr(b)
+
+// The open file, or an error as a negative number. A new file has permissions 0644, less
+// what the umask takes away.
+fn sys_open (path: bytes, flags) -> i64 effects(read, write, alloc, io, state, trap)
+  sys_call(Sys.Open, path_z(path), flags, 0x1A4, 0, 0)
+
+fn sys_error (e) -> bytes effects(read, write, alloc)
+  match -e
+    1 | 13 => fmt "permission denied"
+    2 => fmt "there is no such folder"
+    5 => fmt "the disk does not work"
+    21 => fmt "it is a folder"
+    27 => fmt "the file is too large"
+    28 | 122 => fmt "the disk is full"
+    30 => fmt "the file system is read-only"
+    40 => fmt "its links go round in circles"
+    _ => fmt "system error {-e}"
+  end

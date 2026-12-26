@@ -98,9 +98,10 @@ except `exit`, `end`, `if`, `match` and `use`.
 
 - `fd_open(path, 1)` neither creates the file nor empties it. The second argument goes to the system as it is, so
   `0x241` does both, with permissions 0644.
+- A file that somebody may need complete is written with `base/draft`, not in its place.
 - `path_stat` does not follow links: a link is -3, like a pipe or a device. A folder is -2, and nothing there is -1.
 - `io_write`, `fd_open` and the `path_*` functions do not say why they failed. `sys_call(nr, a, b, c, d, e)`, which is ours, returns
-  the error as a negative number. It wants paths with a zero at the end.
+  the error as a negative number. It wants paths with a zero at the end: `path_z` in `base/draft`.
 - `arg_ptr(0)` is the first argument, not the program.
 - `sleep_us` is in the spec and does not compile. There is no futex. kinkajou sleeps in an empty poll, see `idle` in
   `lib/kinkajou/core/pool.ultra`.

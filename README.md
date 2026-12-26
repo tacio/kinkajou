@@ -75,6 +75,12 @@ A query is a source and a pipeline of verbs.
 Output is a table, `--csv`, `--json` (JSON lines), `--arrow` (a stream, for pipes) or `-o FILE`, where the
 name decides the format. `--explain` prints the optimized plan. See `kj --help` for the rest.
 
+The file of `-o` appears when it is complete, or not at all. Until then an old one stays as it was, also when kj is
+killed or the disk is full, and whoever reads it sees the old version or the new one. That takes room for both in the
+same folder, and time to flush the new one to disk: 0.3 to 0.5 seconds for 100 MB on an SSD. Links are followed; the
+permissions and the group stay, and the owner if the system allows it. Hard links and access lists do not. Pipes and
+devices, such as `/dev/stdout`, are written to directly.
+
 ```console
 $ kj --explain 'trips.csv | join zones.csv on city | with t = fare + tip | filter rate > 1 and fare > 50 | group zone agg s = sum(t)'
 scan trips.csv  [3 of 7 columns: city str, fare dec(2), tip dec(2)]
@@ -224,7 +230,7 @@ this table. `lib.ultra` on top of them is the public API, and the command line i
 
 | layer | | modules |
 |---|---|---|
-| `base` | what a cell is, and what can be done with one | `cell` types and limits, `view` text, `num` decimals with 128-bit multiply and divide, `flt` floats, their text and trigonometry, `when` the calendar, `json`, `mem`, `heap` memory that is given back at once |
+| `base` | what a cell is, and what can be done with one | `cell` types and limits, `view` text, `num` decimals with 128-bit multiply and divide, `flt` floats, their text and trigonometry, `when` the calendar, `json`, `mem`, `heap` memory that is given back at once, `draft` files that appear when they are complete |
 | `codec` | decompression | `snappy` (both ways), `lz4`, `inflate`, `zstd` |
 | `geo` | geometries | `wkb` WKB, WKT and GeoJSON, `shape` decoded edges and exact orientation, `relate` predicates, `measure` |
 | `core` | what the layers below share | `ctx` the session and its error, `pool` threads, `run` the memory of a query, `frame` tables in memory, `source` a file being read |
@@ -266,7 +272,7 @@ a 16-bit length, pointing into the read buffer until something has to keep them.
 
 - `tests/fuzz.py` generates random CSVs and pipelines and compares kinkajou byte for byte with a naive
   reference interpreter in Python, with block sizes down to one byte and 1 to 12 threads. A third of the cases have a
-  limit on memory. In the last full run 16,748 cases gave a result, without a mismatch, and 2,928 ran out of memory.
+  limit on memory. In the last full run 16,780 cases gave a result, without a mismatch, and 2,912 ran out of memory.
 - `tests/format_fuzz.py` writes random tables with PyArrow, Polars and DuckDB in random encodings, codecs and page
   layouts and compares what kinkajou reads; then the other way round, with kinkajou writing and the others reading.
   Filters on Parquet, where row groups are skipped, are compared with the same filters on Arrow, where none are.
@@ -276,6 +282,8 @@ a 16-bit length, pointing into the read buffer until something has to keep them.
   security audit: do not feed kinkajou hostile files where that matters.
 - `tests/*.ultra` are unit and end-to-end tests. `memory_test` raises the limit on memory in small steps until a query
   runs: below that it has to fail with the right message, and either way nothing may be left behind.
+- `tests/save_test.py` stops kinkajou at chosen bytes of the output in every format, and kills it at random moments. The
+  old file has to be there, or the complete new one.
 - `models` has the protocol by which the thread pool hands out jobs, and the one by which it stops when a worker runs out of
   memory. `ultra check` goes through every interleaving. It checks the design, not the compiled code.
 

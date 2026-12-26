@@ -20,6 +20,12 @@ fn open_files () -> i64 effects(read, write, alloc, io)
 fn temp (ext: bytes) -> bytes effects(read, write, alloc, io)
   fmt "/tmp/kinkajou_session_{clock_ns}{ext:s}"
 
+// Whether a draft of this process has a name in the folder.
+fn drafts (dir: bytes) -> i64 effects(read, write, alloc, io, state, trap)
+  b = dir_list(dir)
+  name = fmt ".kj-{sys_call(Sys.Pid, 0, 0, 0, 0, 0)}-"
+  mem_find(bytes_ptr(b), b.len, bytes_ptr(name), name.len) >= 0
+
 fn run (c: Ctx, q: bytes) -> Frame effects(read, write, alloc, io, state, trap)
   fr = kj_query(c, q)
   if fr == 0; println "{q:s}: {c.err:s}"; end

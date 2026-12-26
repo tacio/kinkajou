@@ -22,6 +22,7 @@
 //   format  reading and writing files
 
 use ./base/cell
+use ./base/draft
 use ./base/flt
 use ./base/heap
 use ./base/num
@@ -51,6 +52,7 @@ fn kj_new (threads) -> Ctx effects(read, write, alloc, io, trap)
   c.quota = alloc Quota
   c.over = bytes_new(64)
   c.to = alloc Target
+  c.draft = draft_new()
   c.err = bytes_new(128)
   c.note = bytes_new(128)
   c.null_tok = bytes_new(16)
@@ -164,30 +166,28 @@ fn kj_put (c: Ctx, b: bytes, fr: Frame, row, col) effects(read, write, alloc, tr
   0
 
 // Write the frame to a file, in the format that its name asks for: .parquet,
-// .arrow, .arrows, .geojson, .geojsonl, .json, or else CSV. Returns 0 on error.
+// .arrow, .arrows, .geojson, .geojsonl, .json, or else CSV. Returns 0 on error. The file
+// appears when it is complete; until then, and after an error, an old one stays as it is.
 fn kj_save (c: Ctx, fr: Frame, path: bytes) -> i64 effects(read, write, alloc, io, state, trap)
   kj_save_as(c, fr, path, format_of(path))
 
 fn kj_save_as (c: Ctx, fr: Frame, path: bytes, mode) -> i64 effects(read, write, alloc, io, state, trap)
   to = c.to
   to.path = path
-  to.fd = -1
   to.mode = mode
   to.rows = 0
   ok = run_try(c, fn_ref(do_save), fr, to)
-  if to.fd >= 0; io_close(to.fd); end
   run_end(c)
   ok
 
 fn do_save (c: Ctx, fr: Frame, to: Target) -> i64 effects(read, write, alloc, io, state, trap)
   path = to.path
   if write_check(c, fr, to.mode) == 0; return 0; end
-  // Opening for writing neither creates a file nor empties it. Pipes and devices
-  // have no size and are left alone. If this fails, so does opening it.
-  if path_stat(path) != 0; _ = file_write(path, fmt ""); end
-  to.fd = fd_open(path, 1)
-  if to.fd < 0; return fail(c, fmt "cannot write {path:s}"); end
-  if write_as(c, fr, out_new(c, to.fd), to.mode, 0) == 0; return fail(c, fmt "writing {path:s} failed"); end
+  d = c.draft
+  why = draft_open(d, path)
+  if why != 0; return fail(c, fmt "cannot write {path:s}: {why:s}"); end
+  why = if write_as(c, fr, out_new(c, d.fd), to.mode, 0) then draft_done(d) else draft_why(d) end
+  if why != 0; return fail(c, fmt "writing {path:s} failed: {why:s}"); end
   1
 
 // Write the frame to an open file, in one of the formats `Of`. A table has at most

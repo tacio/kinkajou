@@ -29,13 +29,13 @@ If something has to go, it works for one more minor version, with a note that sa
 
 | needed | today |
 |---|---|
-| **Right.** One million fuzz cases against the reference without a mismatch, on the commit that is released | 16,748, and 2,928 more that ran out of memory on purpose |
+| **Right.** One million fuzz cases against the reference without a mismatch, on the commit that is released | 16,780, and 2,912 more that ran out of memory on purpose |
 | **Right.** The same answer on any number of threads, sums of floats included | the last digit of a sum of floats may differ in rare cases |
 | **Robust.** One million damaged files of each format give an error or a result, never a crash | about 15,000 for all formats together |
 | **Robust.** A fuzzer guided by coverage has run on every decoder, so that hostile files can be allowed | no; do not feed it files from people you do not trust |
 | **Out of memory** is an error with a message, and a limit can be set | yes: the query fails, and the session goes on. `make test` makes queries over all formats run out about 2,600 times, at limits from almost nothing upwards, and checks that no memory or file is left behind. Two exceptions: a program that cannot even start a session ends, and without a limit Linux may kill a program before it is refused any memory |
-| **A full disk** is an error | yes, exit code 1 |
-| **Killed halfway**, a query leaves the old output file or a complete new one | no: `-o` empties the file first |
+| **A full disk** is an error | yes, with exit code 1, and the old output file stays |
+| **Killed halfway**, a query leaves the old output file or a complete new one | yes: `make test` stops it at chosen bytes of the output in every format, and 60 times at random. Where the file system has no files without a name, such as NFS and some overlays, a hidden `.kj-*.tmp` may stay behind. Flushed before it is renamed, so a power cut should do no harm either, but that is not tested |
 | **Long-lived.** One session runs queries for 24 hours without growing | 8,800 queries in one session, over all formats and with errors among them: 1.5 MB before and after, and no file left open. `make test` repeats a part of it. Not yet run for 24 hours |
 | **Fast enough to rely on.** No query is slower than in the release before, in several code layouts | measured by hand |
 | **Repeatable.** Anyone can build the released files and get the same bytes | yes, from any folder; there is no release yet |

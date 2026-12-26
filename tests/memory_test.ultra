@@ -87,6 +87,7 @@ end
 
 fn sweep_saving (c: Ctx, fr: Frame, ext: bytes) effects(read, write, alloc, io, state, trap)
   out = temp(ext)
+  assert_eq(file_write(out, fmt "old"), 0)
   held = c.quota.held
   fds = open_files()
   failures = 0
@@ -97,6 +98,8 @@ fn sweep_saving (c: Ctx, fr: Frame, ext: bytes) effects(read, write, alloc, io, 
     if kj_save(c, fr, out); ok += 1
     else
       failures += 1
+      // What was there still is, and nothing is next to it.
+      if ok == 0; assert(str_eq(file_read(out), "old")); end
       assert_eq(mem_find(bytes_ptr(c.err), c.err.len, "out of memory", 13), 0)
     end
     assert_eq(c.quota.held, held)
@@ -104,6 +107,7 @@ fn sweep_saving (c: Ctx, fr: Frame, ext: bytes) effects(read, write, alloc, io, 
     room += room >> 4
   end
   assert(failures > 0)
+  assert_eq(drafts(fmt "/tmp"), 0)
   kj_limit(c, 0)
   _ = path_remove(out)
   0

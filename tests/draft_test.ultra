@@ -1,0 +1,168 @@
+// Files that appear complete or not at all. How `kj` behaves when it is killed is in save_test.py.
+use kinkajou
+use kinkajou/base/draft
+use ./common/session
+
+fn holds (path: bytes, text: bytes) -> i64 effects(read, write, alloc, io)
+  b = file_read(path)
+  b != 0 && str_eq(b, text)
+
+fn put (d: Draft, text: bytes) effects(read, io, trap)
+  assert_eq(io_write(d.fd, text), text.len)
+  0
+
+// The permissions of a file, or -1.
+fn mode_of (path: bytes) -> i64 effects(read, write, alloc, io, state, trap)
+  fd = sys_open(path, 0)
+  if fd < 0; return -1; end
+  b = buf_alloc(STAT_SIZE)
+  sys_call(Sys.Stat, fd, b, 0, 0, 0)
+  io_close(fd)
+  ptr_read_i32(b, 24) & 0x1FF
+
+fn folder () -> bytes effects(read, write, alloc, io)
+  dir = temp(fmt "_dir")
+  _ = dir_create(dir)
+  dir
+
+fn count (dir: bytes) -> i64 effects(read, write, alloc, io)
+  b = dir_list(dir)
+  if b == 0; return 0; end
+  mem_count_u8(bytes_ptr(b), b.len, '\n')
+
+test a_new_file_appears_when_it_is_done
+  dir = folder()
+  path = fmt "{dir:s}/new.csv"
+  d = draft_new()
+  fds = open_files()
+  assert_eq(draft_open(d, path), 0)
+  put(d, fmt "hello")
+  assert_eq(count(dir), 0)
+  assert_eq(draft_done(d), 0)
+  assert(holds(path, fmt "hello"))
+  assert_eq(count(dir), 1)
+  // Dropping it now changes nothing.
+  draft_drop(d)
+  assert(holds(path, fmt "hello"))
+  assert_eq(open_files(), fds)
+  _ = path_remove(path)
+  _ = path_remove(dir)
+end
+
+test an_old_file_stays_until_then
+  dir = folder()
+  path = fmt "{dir:s}/x.csv"
+  _ = file_write(path, fmt "old")
+  sys_call(90, path_z(path), 0x180, 0, 0, 0)
+  d = draft_new()
+  fds = open_files()
+  for i in 0..3
+    assert_eq(draft_open(d, path), 0)
+    put(d, fmt "half")
+    assert(holds(path, fmt "old"))
+    draft_drop(d)
+    assert(holds(path, fmt "old"))
+  end
+  assert_eq(draft_open(d, path), 0)
+  put(d, fmt "new")
+  // Nobody else may read it while it is being written either.
+  b = buf_alloc(STAT_SIZE)
+  sys_call(Sys.Stat, d.fd, b, 0, 0, 0)
+  assert_eq(ptr_read_i32(b, 24) & 0x1FF, 0x180)
+  assert_eq(draft_done(d), 0)
+  assert(holds(path, fmt "new"))
+  assert_eq(mode_of(path), 0x180)
+  assert_eq(count(dir), 1)
+  assert_eq(open_files(), fds)
+  _ = path_remove(path)
+  _ = path_remove(dir)
+end
+
+test drafts_with_a_name_where_there_is_no_other_way
+  dir = folder()
+  path = fmt "{dir:s}/x.csv"
+  _ = file_write(path, fmt "old")
+  d = draft_new()
+  fds = open_files()
+  for i in 0..2
+    d.path = path
+    d.temp = fmt "{dir:s}/draft{i}"
+    assert(draft_file(d, fmt "{dir:s}/", 0) >= 0)
+    assert_eq(d.named, 1)
+    put(d, fmt "new")
+    assert_eq(count(dir), 2)
+    assert(holds(path, fmt "old"))
+    if i == 0; draft_drop(d); else assert_eq(draft_done(d), 0); end
+    assert_eq(count(dir), 1)
+  end
+  assert(holds(path, fmt "new"))
+  // A name that is taken is not reused.
+  d.temp = path
+  assert_eq(draft_file(d, fmt "{dir:s}/", 0), -17)
+  draft_drop(d)
+  assert(holds(path, fmt "new"))
+  assert_eq(open_files(), fds)
+  _ = path_remove(path)
+  _ = path_remove(dir)
+end
+
+test failures_say_why
+  dir = folder()
+  d = draft_new()
+  fds = open_files()
+  assert(str_eq(draft_open(d, dir), "it is a folder"))
+  assert(str_eq(draft_open(d, fmt "{dir:s}/no/x"), "there is no such folder"))
+  // Something gets in the way at the last moment: a folder with that name.
+  path = fmt "{dir:s}/x"
+  assert_eq(draft_open(d, path), 0)
+  put(d, fmt "new")
+  _ = dir_create(path)
+  assert(str_eq(draft_done(d), "it cannot be replaced"))
+  draft_drop(d)
+  assert_eq(count(dir), 1)
+  assert_eq(open_files(), fds)
+  _ = path_remove(path)
+  _ = path_remove(dir)
+end
+
+test links_are_followed
+  dir = folder()
+  _ = dir_create(fmt "{dir:s}/a")
+  _ = dir_create(fmt "{dir:s}/b")
+  // symlink(to, from)
+  assert_eq(sys_call(88, path_z(fmt "../b/x"), path_z(fmt "{dir:s}/a/one"), 0, 0, 0), 0)
+  assert_eq(sys_call(88, path_z(fmt "{dir:s}/a/one"), path_z(fmt "{dir:s}/two"), 0, 0, 0), 0)
+  assert_eq(sys_call(88, path_z(fmt "round"), path_z(fmt "{dir:s}/round"), 0, 0, 0), 0)
+  assert(str_eq(link_end(fmt "{dir:s}/two"), fmt "{dir:s}/a/../b/x"))
+  assert(str_eq(link_end(fmt "{dir:s}/round"), fmt "{dir:s}/round"))
+  assert(str_eq(link_end(fmt "/dev/stdout"), "/dev/stdout"))
+  assert(str_eq(link_end(fmt "x"), "x"))
+  d = draft_new()
+  // First the file that the links lead to does not exist, then it does.
+  for i in 0..2
+    text = fmt "text {i}"
+    assert_eq(draft_open(d, fmt "{dir:s}/two"), 0)
+    put(d, text)
+    assert_eq(draft_done(d), 0)
+    assert(holds(fmt "{dir:s}/b/x", text))
+  end
+  // They are still links.
+  assert_eq(path_stat(fmt "{dir:s}/a/one"), -3)
+  assert_eq(path_stat(fmt "{dir:s}/two"), -3)
+  assert(str_eq(draft_open(d, fmt "{dir:s}/round"), "its links go round in circles"))
+  draft_drop(d)
+  _ = path_remove(fmt "{dir:s}/two")
+  _ = path_remove(fmt "{dir:s}/round")
+  _ = path_remove(fmt "{dir:s}/a/one")
+  _ = path_remove(fmt "{dir:s}/b/x")
+  _ = path_remove(fmt "{dir:s}/a")
+  _ = path_remove(fmt "{dir:s}/b")
+  assert_eq(path_remove(dir), 0)
+end
+
+test folders_of_paths
+  assert(str_eq(folder_of(fmt "x"), ""))
+  assert(str_eq(folder_of(fmt "/x"), "/"))
+  assert(str_eq(folder_of(fmt "a/b/x"), "a/b/"))
+  assert(str_eq(folder_of(fmt "a/"), "a/"))
+end

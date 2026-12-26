@@ -1,12 +1,12 @@
 // core/ctx: a session, and its sticky error.
 
+use ../base/draft
 use ../base/heap
 use ../base/num
 
-// A file to write, for the call that is doing it.
+// Where to write a frame, for the call that is doing it: to a path or an open file.
 struct Target
   path: bytes
-  // -1 while it is not open.
   fd: i64
   // The format, one of `Of`, and how many rows of it to show.
   mode: i64
@@ -37,6 +37,8 @@ struct Ctx
   // The heap of a result that is being copied, which is nobody's until it is done.
   spare: Heap
   to: Target
+  // The file that is being written.
+  draft: Draft
   // About the last query: scans started again with wider types, row groups seen,
   // and row groups read.
   restarts: i64

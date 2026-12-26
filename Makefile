@@ -11,11 +11,11 @@ $(ULTRA): toolchain/build.sh $(wildcard toolchain/*.patch)
 	@touch $@
 
 # The parts of `test`, `fuzz` and `formats` do not depend on each other: use make -j.
-UNIT := num_test heap_test kinkajou_test formats_test session_test memory_test
+UNIT := num_test heap_test draft_test kinkajou_test formats_test session_test memory_test
 SHARDS := 1 2 3 4 5 6 7 8 9 10
 
-.PHONY: test modules model $(UNIT) fuzz-quick fuzz $(SHARDS:%=fuzz-%) formats format-fuzz geo-fuzz bench clean
-test: modules model $(UNIT) fuzz-quick
+.PHONY: test modules model $(UNIT) fuzz-quick fuzz $(SHARDS:%=fuzz-%) save-test formats format-fuzz geo-fuzz bench clean
+test: modules model $(UNIT) fuzz-quick save-test
 
 # Layers, imports, and every module on its own.
 modules: $(ULTRA)
@@ -30,6 +30,10 @@ $(UNIT): kj
 
 fuzz-quick: kj
 	tests/fuzz.py ./kj --cases 300
+
+# Output files, when kj is killed or the disk is full.
+save-test: kj
+	tests/save_test.py ./kj
 
 fuzz: $(SHARDS:%=fuzz-%)
 $(SHARDS:%=fuzz-%): kj

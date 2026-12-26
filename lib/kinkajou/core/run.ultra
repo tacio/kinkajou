@@ -8,6 +8,7 @@
 // Everything that a query does happens inside `run_try`, which also ends it when it runs
 // out of memory, wherever that is.
 
+use ../base/draft
 use ../base/heap
 use ../base/mem
 use ./ctx
@@ -49,7 +50,8 @@ fn run_enter (c: Ctx, a, b) -> i64 effects(read, write, alloc, io, trap)
   c.srcs = vec_new(4)
   0
 
-// Close the files, and give back all memory that no result has taken over.
+// Close the files, drop one that is not complete, and give back all memory that no result has
+// taken over.
 fn run_end (c: Ctx) effects(read, write, alloc, io, trap)
   p: Pool = c.pool
   if c.srcs != 0
@@ -59,6 +61,7 @@ fn run_end (c: Ctx) effects(read, write, alloc, io, trap)
     end
   end
   c.srcs = 0
+  draft_drop(c.draft)
   heap_drop(c.spare)
   c.spare = 0
   for i in 0..p.workers.len

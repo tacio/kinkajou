@@ -41,7 +41,8 @@ about it is in [docs/ultra-notes.md](docs/ultra-notes.md).
 - [x] Give memory back after every query, and close its files. A session stays as large as the frames it keeps.
 - [x] Running out of memory fails the query, and a limit can be set: `kj --memory 2G`, or `kj_limit` in the library. The
       session goes on as if the query had never been asked.
-- [ ] Output files appear complete or not at all. Today `-o` empties the old file before writing.
+- [x] Output files appear complete or not at all, whether kinkajou is killed or the disk is full. Links and
+      permissions stay.
 
 ### 0.4 Public
 
