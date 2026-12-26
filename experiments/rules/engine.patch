@@ -1,6 +1,8 @@
+diff --git a/lib/kinkajou/core/ctx.ultra b/lib/kinkajou/core/ctx.ultra
+index 9c8a928..b0da1e7 100644
 --- a/lib/kinkajou/core/ctx.ultra
 +++ b/lib/kinkajou/core/ctx.ultra
-@@ -16,6 +16,8 @@
+@@ -30,6 +30,8 @@ struct Ctx
    pool: i64
    // Registered frames by name.
    frames: map
@@ -9,10 +11,12 @@
    // During a query: the files it has opened, and whether it reads a registered
    // frame. See core/run.
    srcs: vec
+diff --git a/lib/kinkajou/core/pool.ultra b/lib/kinkajou/core/pool.ultra
+index 06a5490..182968e 100644
 --- a/lib/kinkajou/core/pool.ultra
 +++ b/lib/kinkajou/core/pool.ultra
-@@ -34,7 +34,7 @@
-   next: i64
+@@ -40,7 +40,7 @@ struct Pool
+   stop: i64
  end
  
 -enum Er { None, Quote, Overflow, Globe }
@@ -20,7 +24,10 @@
  
  struct Worker
    id: i64
---- a/lib/kinkajou/core/rule.ultra
+diff --git a/lib/kinkajou/core/rule.ultra b/lib/kinkajou/core/rule.ultra
+new file mode 100644
+index 0000000..fc183c8
+--- /dev/null
 +++ b/lib/kinkajou/core/rule.ultra
 @@ -0,0 +1,114 @@
 +// core/rule: business rules, compiled from pure Ultra functions.
@@ -137,9 +144,11 @@
 +  bytes_push(b, " to ")
 +  num_put(b, r.rhi, r.ty >> 8)
 +  b
+diff --git a/lib/kinkajou/engine/program.ultra b/lib/kinkajou/engine/program.ultra
+index 01ff3e8..07f4ff5 100644
 --- a/lib/kinkajou/engine/program.ultra
 +++ b/lib/kinkajou/engine/program.ultra
-@@ -263,6 +263,17 @@
+@@ -263,6 +263,17 @@ fn cg_geo2 (st: Stage, e: Expr, a: Slot, b: Slot) -> i64 effects(read, write, al
    end
    i.dst
  
@@ -157,7 +166,7 @@
  fn cg (st: Stage, e: Expr) -> Slot effects(read, write, alloc, trap)
    if e.kind == Ex.Lit
      s = slot_new(e.name, new_const(st, e.val), e.ty, e.scale, 0)
-@@ -271,6 +282,7 @@
+@@ -271,6 +282,7 @@ fn cg (st: Stage, e: Expr) -> Slot effects(read, write, alloc, trap)
    end
    if e.kind == Ex.Col; return env_find(st.env, e.name); end
    op = e.op
@@ -165,7 +174,10 @@
    a = cg(st, e.args[0])
    lazy = op == Op.If || op == Op.Coalesce || op == Op.And || op == Op.Or
    st.lazy = st.lazy + lazy
---- a/lib/kinkajou/engine/rule_check.ultra
+diff --git a/lib/kinkajou/engine/rule_check.ultra b/lib/kinkajou/engine/rule_check.ultra
+new file mode 100644
+index 0000000..d0a5655
+--- /dev/null
 +++ b/lib/kinkajou/engine/rule_check.ultra
 @@ -0,0 +1,106 @@
 +// engine/rule_check: run a rule over every input it allows.
@@ -274,9 +286,11 @@
 +    if s.bad[i] >= 0 && (best < 0 || s.bad[i] < best); best = s.bad[i]; end
 +  end
 +  best
+diff --git a/lib/kinkajou/engine/run.ultra b/lib/kinkajou/engine/run.ultra
+index 7a573bd..d5bf8bb 100644
 --- a/lib/kinkajou/engine/run.ultra
 +++ b/lib/kinkajou/engine/run.ultra
-@@ -112,6 +112,7 @@
+@@ -112,6 +112,7 @@ fn stage_errors (c: Ctx, p: Pool, nd: Node, st: Stage) -> i64 effects(read, writ
        return fail(c, fmt "number out of range in `{t:s}`")
      end
      if w.err == Er.Globe; return globe_error(c, w.err_ex); end
@@ -284,6 +298,8 @@
    end
    1
  
+diff --git a/lib/kinkajou/engine/stage.ultra b/lib/kinkajou/engine/stage.ultra
+index ffdfa26..1eaf165 100644
 --- a/lib/kinkajou/engine/stage.ultra
 +++ b/lib/kinkajou/engine/stage.ultra
 @@ -3,6 +3,7 @@
@@ -294,7 +310,7 @@
  use ../query/ast
  use ./geo_kernels
  use ./kernels
-@@ -49,6 +50,19 @@
+@@ -49,6 +50,19 @@ fn stage_enter (w: Worker, st: Stage) effects(read, write, alloc, io, state, tra
    if w.sink == 0; call_ind(st.open, w, st); end
    0
  
@@ -314,7 +330,7 @@
  fn overflowed (w: Worker, i: Ins) effects(read, write)
    if w.err == 0
      w.err = Er.Overflow
-@@ -84,7 +98,7 @@
+@@ -84,7 +98,7 @@ fn stage_run (w: Worker, st: Stage, pc, n) effects(read, write, alloc, io, state
      a = regs[i.a]
      b = regs[i.b]
      d = regs[i.dst]
@@ -323,7 +339,7 @@
      if v.poison && op != Op.Coalesce
        mem_set(v.mark, 0, n << 3)
        a = k_lift(a, v.a, v.mark, n)
-@@ -156,6 +170,13 @@
+@@ -156,6 +170,13 @@ fn stage_run (w: Worker, st: Stage, pc, n) effects(read, write, alloc, io, state
          k_if(a, b, e, d, n)
          out = nf[i.b] | nf[i.c]
        Op.Len => k_len(a, d, n)
@@ -337,7 +353,7 @@
        Op.Lower => k_case(w, a, d, n, 'A')
        Op.Upper => k_case(w, a, d, n, 'a')
        Op.Trim => k_trim(w, a, d, n)
-@@ -172,7 +193,7 @@
+@@ -172,7 +193,7 @@ fn stage_run (w: Worker, st: Stage, pc, n) effects(read, write, alloc, io, state
      if bad || v.poison
        if v.poison == 0 || op == Op.Coalesce; mem_set(v.mark, 0, n << 3); end
        if k_settle(d, v.mark, n, bad == 1, op == Op.And || op == Op.Or)
@@ -346,9 +362,11 @@
        end
      end
      nf[i.dst] = out
+diff --git a/lib/kinkajou/lib.ultra b/lib/kinkajou/lib.ultra
+index 17cc080..efa1251 100644
 --- a/lib/kinkajou/lib.ultra
 +++ b/lib/kinkajou/lib.ultra
-@@ -28,11 +28,13 @@
+@@ -28,11 +28,13 @@ use ./base/num
  use ./core/ctx
  use ./core/frame
  use ./core/pool
@@ -362,10 +380,10 @@
  use ./engine/run
  use ./format/open
  use ./format/out
-@@ -191,3 +193,46 @@
+@@ -218,3 +220,52 @@ fn do_text (c: Ctx, fr: Frame, mode) -> bytes effects(read, write, alloc, io, tr
    o = out_new(c, -1)
-   write_json(fr, o)
-   run_text(c, old, o.b)
+   if mode == Of.Csv; write_csv(fr, o); else write_json(fr, o); end
+   o.b
 +
 +// ---- business rules (prototype) -------------------------------------------
 +
@@ -392,11 +410,14 @@
 +      continue
 +    end
 +    t0 = clock_ns
-+    old = run_begin(c)
-+    x = rule_sweep(c.pool, r, total)
-+    run_end(c, old)
++    // Above 0, so that it cannot be taken for an error.
++    x = run_try(c, fn_ref(do_sweep), r, total) - 2
++    run_end(c)
 +    ms = (clock_ns - t0) / 1000000
-+    if x < 0
++    if x == -2
++      bytes_push(b, fmt "FAILED   {what:s}: {c.err:s}\n")
++      ok = 0
++    elif x < 0
 +      bytes_push(b, fmt "holds    {what:s}: all {total} inputs, {ms} ms\n")
 +    else
 +      t = if r.claim != 0 then rule_case(r, rule_input(r, x)) else rule_blame(r, rule_input(r, x)) end
@@ -406,12 +427,17 @@
 +  end
 +  ok
 +
++fn do_sweep (c: Ctx, r: Rule, total) -> i64 effects(read, write, alloc, io, state, trap)
++  rule_sweep(c.pool, r, total) + 2
++
 +// The frame as CSV on standard output.
 +fn kj_print (c: Ctx, fr: Frame) -> i64 effects(read, write, alloc, io, state, trap)
 +  kj_write(c, fr, 1, Of.Csv, 0)
+diff --git a/lib/kinkajou/query/ast.ultra b/lib/kinkajou/query/ast.ultra
+index 6420ee0..01f618b 100644
 --- a/lib/kinkajou/query/ast.ultra
 +++ b/lib/kinkajou/query/ast.ultra
-@@ -4,6 +4,7 @@
+@@ -4,6 +4,7 @@ use ../base/cell
  use ../base/mem
  use ../base/num
  use ../core/frame
@@ -419,7 +445,7 @@
  use ../core/source
  
  // ---- expressions ----------------------------------------------------------
-@@ -24,7 +25,9 @@
+@@ -24,7 +25,9 @@ enum Op {
    Within, GeoContains, Meets, Dist, DistM, Near,
    // Only the stage compiler emits these: conversions, typed comparisons, control.
    Up, Down, FromF, FArith, FNeg, DateTime, TimeDate, Part,
@@ -430,7 +456,7 @@
  }
  
  enum Ag { Count, Sum, Mean, Min, Max, First, Last, Nunique, Median }
-@@ -40,6 +43,9 @@
+@@ -40,6 +43,9 @@ struct Expr
    // A number literal as a float, before rounding to a decimal.
    fval: i64
    crs: bytes
@@ -440,7 +466,7 @@
  end
  
  fn ex_new (kind, op) -> Expr effects(write, alloc)
-@@ -208,6 +214,7 @@
+@@ -208,6 +214,7 @@ fn ag_text (op) -> i64 effects(read)
    ""
  
  fn ex_put (b: bytes, e: Expr, nested) effects(read, write, alloc, trap)
@@ -448,7 +474,7 @@
    if e.kind == Ex.Col
      bytes_push(b, e.name)
      return 0
-@@ -244,7 +251,7 @@
+@@ -244,7 +251,7 @@ fn ex_put (b: bytes, e: Expr, nested) effects(read, write, alloc, trap)
      ex_put(b, e.args[0], 1)
      return 0
    end
@@ -457,9 +483,11 @@
    bytes_push_u8(b, '(')
    for i in 0..e.args.len
      if i > 0; bytes_push(b, ", "); end
+diff --git a/lib/kinkajou/query/optimize.ultra b/lib/kinkajou/query/optimize.ultra
+index 559d880..af0d464 100644
 --- a/lib/kinkajou/query/optimize.ultra
 +++ b/lib/kinkajou/query/optimize.ultra
-@@ -82,7 +82,7 @@
+@@ -82,7 +82,7 @@ fn can_fail (e: Expr) -> i64 effects(read)
      op = e.op
      if op <= Op.Mod && e.ty != Ty.Str && e.ty != Ty.Float || op == Op.ToDec || op == Op.If || op == Op.Coalesce; return 1; end
      if op >= Op.Round && op <= Op.ToInt && e.args[0].ty == Ty.Float; return 1; end
@@ -468,9 +496,11 @@
    end
    for i in 0..e.args.len
      if can_fail(e.args[i]); return 1; end
+diff --git a/lib/kinkajou/query/parse.ultra b/lib/kinkajou/query/parse.ultra
+index 87dbaa8..9301870 100644
 --- a/lib/kinkajou/query/parse.ultra
 +++ b/lib/kinkajou/query/parse.ultra
-@@ -10,6 +10,7 @@
+@@ -10,6 +10,7 @@ use ../base/mem
  use ../base/num
  use ../base/view
  use ../core/ctx
@@ -478,7 +508,7 @@
  use ./ast
  
  // ---- lexer ----------------------------------------------------------------
-@@ -262,6 +263,51 @@
+@@ -262,6 +263,51 @@ fn parse_args (l: Lex, e: Expr) effects(read, write, alloc, trap)
    end
    expect(l, Tk.RParen, fmt "')'")
  
@@ -530,7 +560,7 @@
  fn parse_call (l: Lex, p, n) -> Expr effects(read, write, alloc, trap)
    name = str_dup(p, n)
    ag = ag_lookup(p, n)
-@@ -278,6 +324,8 @@
+@@ -278,6 +324,8 @@ fn parse_call (l: Lex, p, n) -> Expr effects(read, write, alloc, trap)
      end
      return e
    end
@@ -539,9 +569,11 @@
    f = fn_lookup(p, n)
    if f < 0
      fail(l.c, fmt "unknown function {name:s}()")
+diff --git a/lib/kinkajou/query/types.ultra b/lib/kinkajou/query/types.ultra
+index 514f3b4..bfbc796 100644
 --- a/lib/kinkajou/query/types.ultra
 +++ b/lib/kinkajou/query/types.ultra
-@@ -290,6 +290,7 @@
+@@ -290,6 +290,7 @@ fn ex_type (c: Ctx, e: Expr, cols: Vec<Col>) -> i64 effects(read, write, alloc,
      if ex_type(c, e.args[i], cols) == 0; return 0; end
    end
    if e.kind == Ex.Agg; return ag_type(c, e); end
@@ -549,7 +581,7 @@
    a = e.args[0]
    b = if e.args.len > 1 then e.args[1] else a end
    e.scale = 0
-@@ -345,6 +346,17 @@
+@@ -345,6 +346,17 @@ fn ex_type (c: Ctx, e: Expr, cols: Vec<Col>) -> i64 effects(read, write, alloc,
    end
    1
  

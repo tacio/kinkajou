@@ -4,7 +4,8 @@
 The reference interpreter below follows README.md, not kinkajou's source: it works
 on rows of exact Fractions instead of columns of scaled integers, and on Python's
 floats and dates. Output must match byte for byte, at random block sizes and
-thread counts.
+thread counts. A third of the cases run under a limit on memory, and may fail for that
+reason only.
 
     tests/fuzz.py path/to/kj [--cases N] [--seed S]
 """
@@ -707,7 +708,7 @@ def main():
     a = ap.parse_args()
     kj = os.path.abspath(a.kj)
     base = a.seed if a.seed is not None else random.randrange(10**9)
-    ran = overflow = restarts = 0
+    ran = overflow = restarts = short = 0
     verbs = {}
     with tempfile.TemporaryDirectory() as tmp:
         for case in range(a.cases):
@@ -740,11 +741,16 @@ def main():
                 opts += ["--block", str(R.choice([1, 13, 64, 301, 5000]))]
             # Sniffing the separator is a heuristic; the fuzzer always means commas.
             opts += ["--sep", ","]
+            if R.random() < 0.33:
+                opts += ["--memory", f"{int(2 ** R.uniform(8, 15))}K"]
             try:
                 r = subprocess.run([kj, *opts, query], capture_output=True, timeout=30)
                 got, err, rc = r.stdout, r.stderr.decode(), r.returncode
             except subprocess.TimeoutExpired:
                 got, err, rc = b"", "TIMEOUT", -1
+            if rc == 1 and "--memory" in opts and err.startswith("kj: out of memory: the limit is") and not got:
+                short += 1
+                continue
             if want is None and (rc == 0 or rc == 1 and ("out of range" in err or "too large" in err)):
                 continue
             if want is None:
@@ -773,7 +779,7 @@ def main():
             for text in q[1:]:
                 v = text.split()[0]
                 verbs[v] = verbs.get(v, 0) + 1
-    print(f"ok: {ran} cases from seed {base} ({restarts} hit a schema restart, {overflow} more overflowed cleanly)")
+    print(f"ok: {ran} cases from seed {base} ({restarts} hit a schema restart, {overflow} more overflowed cleanly, {short} ran out of memory)")
     print("    " + ", ".join(f"{k} {v}" for k, v in sorted(verbs.items(), key=lambda x: -x[1])))
     return 0
 

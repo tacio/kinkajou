@@ -179,6 +179,11 @@ A frame is yours until `kj_free`. Everything else that a query used is given bac
 queries for as long as the program lives. Texts from `kj_text` and the like are made with your program's allocator, and
 Ultra's own never frees; in a long loop, clear one `bytes` and let `kj_put` fill it.
 
+`kj_limit(kj, 2 << 30)` lets the session hold at most 2 GB: what the running query needs, together with the frames that you
+keep. A query that needs more fails like any other, with "out of memory" in `kj.err`, and the next one can run. So does
+one that the system refuses memory. On the command line it is `--memory 2G`. What counts is the memory that was reserved,
+usually 10 to 60 % more than ends up being used, and for small queries on Parquet up to twice as much or a little over.
+
 `kj_register(kj, name, df)` makes a result available to later queries as `@name`, also after `kj_free`, until the name
 is given to another frame, or to 0 for none. `kj_save(kj, df, path)` writes it in the format the name asks for.
 [examples/top_cities.ultra](examples/top_cities.ultra) is a complete program.
@@ -234,7 +239,8 @@ this table. `lib.ultra` on top of them is the public API, and the command line i
 - **Sorting** merges runs sorted per worker with merge-path splitting. `sort | head K` is a streaming top-K.
 - **Joins** build the right side once, as a hash table or an R-tree; the left side streams through it.
 - **Memory** of a query comes from one heap per worker, and the heaps are dropped when it ends. A small result is copied
-  out of them first; a large one keeps them.
+  out of them first; a large one keeps them. When there is none left, the worker drops what it is doing, from however
+  deep inside it is, the others stop at their next task, and the query ends with an error.
 
 ### Adding to it
 
@@ -259,8 +265,8 @@ a 16-bit length, pointing into the read buffer until something has to keep them.
 ## Testing
 
 - `tests/fuzz.py` generates random CSVs and pipelines and compares kinkajou byte for byte with a naive
-  reference interpreter in Python, with block sizes down to one byte and 1 to 12 threads. The last
-  full run, 19,611 cases, had no mismatches.
+  reference interpreter in Python, with block sizes down to one byte and 1 to 12 threads. A third of the cases have a
+  limit on memory. In the last full run 16,748 cases gave a result, without a mismatch, and 2,928 ran out of memory.
 - `tests/format_fuzz.py` writes random tables with PyArrow, Polars and DuckDB in random encodings, codecs and page
   layouts and compares what kinkajou reads; then the other way round, with kinkajou writing and the others reading.
   Filters on Parquet, where row groups are skipped, are compared with the same filters on Arrow, where none are.
@@ -268,9 +274,10 @@ a 16-bit length, pointing into the read buffer until something has to keep them.
   overlap and degenerate. Where the two disagree, exact rational arithmetic decides; so far always for kinkajou.
 - About 15,000 files with random damage gave an error or a result, never a crash. That is a test of robustness, not a
   security audit: do not feed kinkajou hostile files where that matters.
-- `tests/*.ultra` are unit and end-to-end tests.
-- `models/pool.ultra` is a model of the thread pool's hand-off protocol, checked over every
-  interleaving with `ultra check`. It checks the design, not the compiled code.
+- `tests/*.ultra` are unit and end-to-end tests. `memory_test` raises the limit on memory in small steps until a query
+  runs: below that it has to fail with the right message, and either way nothing may be left behind.
+- `models` has the protocol by which the thread pool hands out jobs, and the one by which it stops when a worker runs out of
+  memory. `ultra check` goes through every interleaving. It checks the design, not the compiled code.
 
 ## Benchmarks
 
@@ -327,7 +334,7 @@ The header of [bench/run.py](bench/run.py) says how to reproduce this.
 - No lists or maps, no conversion between coordinate systems, no buffers, unions or intersections of shapes, and of
   GeoArrow's own layouts only points.
 - Everything after a `sort`, `group` or the right side of a `join` lives in memory, and nothing spills to
-  disk. When memory runs out, the program ends with a message.
+  disk. When memory runs out, the query fails.
 - No regular expressions, window functions, pivots or standard deviation.
 - `len`, `slice`, `lower` and `upper` work on bytes and ASCII letters.
 - Built and tested on Linux x86-64 only.

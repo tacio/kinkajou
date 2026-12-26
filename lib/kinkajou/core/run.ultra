@@ -4,6 +4,9 @@
 // a heap of its own, and at the end the heaps are dropped. Only the result stays,
 // until `kj_free`. It is copied when it is small next to what the query used, or
 // when it may point into a registered frame; otherwise it keeps the heaps.
+//
+// Everything that a query does happens inside `run_try`, which also ends it when it runs
+// out of memory, wherever that is.
 
 use ../base/heap
 use ../base/mem
@@ -22,23 +25,42 @@ end
 // How many times the size of the result a query may hold on to.
 const KEEP = 4
 
-// Start using the memory of a new query. Returns what `run_end` needs.
-fn run_begin (c: Ctx) -> i64 effects(read, write, alloc, io, trap)
+// Run f(c, x, y) with the memory of a new query. Returns what it returns, or 0 after an
+// error. That may still live in this memory, until `run_end`, which has to follow.
+fn run_try (c: Ctx, f, x, y) -> i64 effects(read, write, alloc, io, state, trap)
   p: Pool = c.pool
-  old = worker_enter(worker_at(p, 0))
-  c.srcs = vec_new(4)
+  bytes_clear(c.err)
+  c.quota.over = 0
   c.shares = 0
-  old
+  atomic_store_i64(p, offsetof(Pool, stop), 0)
+  r = guarded(fn_ref(run_enter), c, 0, 0)
+  if r != OOM
+    old = alloc_set(worker_at(p, 0).heap)
+    r = guarded(f, c, x, y)
+    alloc_set(old)
+  end
+  if r != OOM; return r; end
+  fail_memory(c)
+  0
+
+fn run_enter (c: Ctx, a, b) -> i64 effects(read, write, alloc, io, trap)
+  p: Pool = c.pool
+  worker_enter(worker_at(p, 0))
+  c.srcs = vec_new(4)
+  0
 
 // Close the files, and give back all memory that no result has taken over.
-fn run_end (c: Ctx, old) effects(read, write, alloc, io, trap)
+fn run_end (c: Ctx) effects(read, write, alloc, io, trap)
   p: Pool = c.pool
-  for i in 0..c.srcs.len
-    s: Src = c.srcs[i]
-    if s.fd >= 0; io_close(s.fd); end
+  if c.srcs != 0
+    for i in 0..c.srcs.len
+      s: Src = c.srcs[i]
+      if s.fd >= 0; io_close(s.fd); end
+    end
   end
   c.srcs = 0
-  alloc_set(old)
+  heap_drop(c.spare)
+  c.spare = 0
   for i in 0..p.workers.len
     w = worker_at(p, i)
     h = w.heap
@@ -55,17 +77,23 @@ fn run_result (c: Ctx, fr: Frame) -> Frame effects(read, write, alloc, io, trap)
     h = worker_at(p, i).heap
     if h != 0; held += h.held; end
   end
-  if c.shares || frame_size(fr, held / KEEP) <= held / KEEP
-    h = heap_new()
+  // A copy must fit next to the original for a moment.
+  most = held / KEEP
+  if c.quota.limit > 0; most = min(most, (c.quota.limit - c.quota.held) / 2); end
+  if c.shares || frame_size(fr, most) <= most
+    h = heap_new(c.quota)
+    c.spare = h
     old = alloc_set(h)
     out = frame_copy(fr)
-    m = mem_new
+    m = mem_new(1)
     vec_push(m.heaps, h)
     out.mem = m
     alloc_set(old)
+    c.spare = 0
     return out
   end
-  m = mem_new
+  // From here on nothing may fail: a heap has to belong to somebody.
+  m = mem_new(p.workers.len)
   for i in 0..p.workers.len
     w = worker_at(p, i)
     if w.heap != 0; vec_push(m.heaps, w.heap); end
@@ -74,10 +102,11 @@ fn run_result (c: Ctx, fr: Frame) -> Frame effects(read, write, alloc, io, trap)
   fr.mem = m
   fr
 
-fn mem_new () -> Mem effects(write, alloc)
+// With room for n heaps.
+fn mem_new (n) -> Mem effects(write, alloc)
   m = alloc Mem
   m.refs = 1
-  m.heaps = vec_new(16)
+  m.heaps = vec_new(n)
   m
 
 fn mem_retain (m: Mem) effects(read, write)
@@ -93,10 +122,8 @@ fn mem_release (m: Mem) effects(read, write, alloc, io, trap)
   heap_drop(hs[0])
 
 // End a run whose result is text, or 0. The text goes to the caller.
-fn run_text (c: Ctx, old, b: bytes) -> bytes effects(read, write, alloc, io, trap)
-  mine = alloc_set(old)
+fn run_text (c: Ctx, b: bytes) -> bytes effects(read, write, alloc, io, trap)
   out: bytes = 0
   if b != 0; out = str_dup(bytes_ptr(b), b.len); end
-  alloc_set(mine)
-  run_end(c, old)
+  run_end(c)
   out

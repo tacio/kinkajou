@@ -3,9 +3,23 @@
 use ../base/heap
 use ../base/num
 
+// A file to write, for the call that is doing it.
+struct Target
+  path: bytes
+  // -1 while it is not open.
+  fd: i64
+  // The format, one of `Of`, and how many rows of it to show.
+  mode: i64
+  rows: i64
+end
+
 struct Ctx
   // Where everything lives that outlasts a query.
   heap: Heap
+  // What queries and the frames they made may hold together, and the error when that
+  // is not enough. It is written in advance, since it is needed when memory is short.
+  quota: Quota
+  over: bytes
   err: bytes
   note: bytes
   // How to read CSV: the separator, 0 to detect it, and what else means null.
@@ -20,6 +34,9 @@ struct Ctx
   // frame. See core/run.
   srcs: vec
   shares: i64
+  // The heap of a result that is being copied, which is nobody's until it is done.
+  spare: Heap
+  to: Target
   // About the last query: scans started again with wider types, row groups seen,
   // and row groups read.
   restarts: i64
@@ -35,6 +52,13 @@ end
 // Record the first error; later ones are usually consequences of it. Returns 0.
 fn fail (c: Ctx, msg: bytes) -> i64 effects(read, write, alloc)
   if c.err.len == 0; bytes_push(c.err, msg); end
+  0
+
+// The error when memory ran out. Takes no memory itself. It replaces the one that is
+// there, which may have been about types that were only guessed, see plan_rebind.
+fn fail_memory (c: Ctx) effects(read, write, alloc)
+  bytes_clear(c.err)
+  if c.quota.over; bytes_push(c.err, c.over); else bytes_push(c.err, "out of memory"); end
   0
 
 fn failed (c: Ctx) -> i64 effects(read)

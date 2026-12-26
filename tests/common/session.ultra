@@ -1,0 +1,53 @@
+// What the tests of long sessions share.
+use kinkajou
+
+// The number that follows `key` in /proc/self/status.
+fn status (key: bytes) -> i64 effects(read, write, alloc, io)
+  b = file_read("/proc/self/status")
+  at = mem_find(bytes_ptr(b), b.len, bytes_ptr(key), key.len) + key.len
+  while b[at] < '0' || b[at] > '9'; at += 1; end
+  n = 0
+  while b[at] >= '0' && b[at] <= '9'
+    n = n * 10 + b[at] - '0'
+    at += 1
+  end
+  n
+
+fn open_files () -> i64 effects(read, write, alloc, io)
+  b = dir_list("/proc/self/fd")
+  mem_count_u8(bytes_ptr(b), b.len, '\n')
+
+fn temp (ext: bytes) -> bytes effects(read, write, alloc, io)
+  fmt "/tmp/kinkajou_session_{clock_ns}{ext:s}"
+
+fn run (c: Ctx, q: bytes) -> Frame effects(read, write, alloc, io, state, trap)
+  fr = kj_query(c, q)
+  if fr == 0; println "{q:s}: {c.err:s}"; end
+  assert(fr != 0)
+  fr
+
+// The same table in every format, and registered as @last. x repeats, id does not.
+fn files (c: Ctx, n) -> Vec<bytes> effects(read, write, alloc, io, state, trap)
+  b = bytes_new(1 << 20)
+  bytes_push(b, "id,name,x\n")
+  for i in 0..n; bytes_push(b, fmt "{i},name {(i * 7919) % 101},{(i * 31) % 1000}.{i % 10}\n"); end
+  dir: Vec<bytes> = vec_new(8)
+  csv = temp(fmt ".csv")
+  assert_eq(file_write(csv, b), 0)
+  vec_push(dir, csv)
+  fr = run(c, csv)
+  ge = run(c, fmt "{csv:s} | with g = point(x, id)")
+  exts: Vec<bytes> = vec_new(4)
+  vec_push(exts, fmt ".parquet")
+  vec_push(exts, fmt ".arrow")
+  vec_push(exts, fmt ".arrows")
+  vec_push(exts, fmt ".geojson")
+  for i in 0..exts.len
+    p = temp(exts[i])
+    assert_eq(kj_save(c, if i == 3 then ge else fr end, p), 1)
+    vec_push(dir, p)
+  end
+  kj_register(c, fmt "last", fr)
+  kj_free(fr)
+  kj_free(ge)
+  dir

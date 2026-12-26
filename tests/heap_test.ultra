@@ -17,7 +17,7 @@ fn grow (v) -> i64 effects(read, write, alloc)
   fill(v, 300000)
 
 test blocks_are_zeroed_and_do_not_overlap
-  h = heap_new()
+  h = heap_new(0)
   old = alloc_set(h)
   ps = vec_new(64)
   for r in 0..4
@@ -47,7 +47,7 @@ test blocks_are_zeroed_and_do_not_overlap
 end
 
 test what_a_container_has_outgrown_goes_back_at_once
-  h = heap_new()
+  h = heap_new(0)
   old = alloc_set(h)
   v = vec_new(16)
   fill(v, 4000000)
@@ -61,7 +61,7 @@ end
 test memory_does_not_pile_up
   // 60 GB in total
   for r in 0..2000
-    h = heap_new()
+    h = heap_new(0)
     old = alloc_set(h)
     p = buf_alloc(30 << 20)
     ptr_write_i64(p, 0, r)
@@ -73,7 +73,7 @@ test memory_does_not_pile_up
 end
 
 test threads_can_grow_the_containers_of_one_heap
-  h = heap_new()
+  h = heap_new(0)
   old = alloc_set(h)
   vs: Vec<vec> = vec_new(8)
   ts = vec_new(8)

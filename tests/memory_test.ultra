@@ -1,0 +1,190 @@
+// Running out of memory, at every point where that can happen.
+//   ultra test tests/memory_test.ultra
+use kinkajou
+use kinkajou/base/heap
+use ./common/session
+
+// How a query ends under a limit: with the right answer or with an error that says
+// why, and either way with nothing left behind.
+fn attempt (c: Ctx, q: bytes, want, fds) -> i64 effects(read, write, alloc, io, state, trap)
+  held = c.quota.held
+  fr = kj_query(c, q)
+  t: bytes = 0
+  if fr != 0
+    t = kj_csv(c, fr)
+    kj_free(fr)
+  end
+  if c.quota.held != held || open_files() != fds
+    println "{q:s} at {c.quota.limit}: held {held} -> {c.quota.held}, files {fds} -> {open_files()}"
+    assert(0)
+  end
+  if t == 0
+    if mem_find(bytes_ptr(c.err), c.err.len, "out of memory: the limit is", 27) != 0; println "{q:s} at {c.quota.limit}: {c.err:s}"; end
+    assert_eq(mem_find(bytes_ptr(c.err), c.err.len, "out of memory: the limit is", 27), 0)
+    return 0
+  end
+  if mem_hash(bytes_ptr(t), t.len) != want; println "{q:s} at {c.quota.limit}: wrong result"; end
+  assert_eq(mem_hash(bytes_ptr(t), t.len), want)
+  1
+
+// Raise the limit in small steps until the query runs. Returns how often it did not.
+fn sweep (c: Ctx, q: bytes, step) -> i64 effects(read, write, alloc, io, state, trap)
+  kj_limit(c, 0)
+  fr = run(c, q)
+  t = kj_csv(c, fr)
+  kj_free(fr)
+  want = mem_hash(bytes_ptr(t), t.len)
+  fds = open_files()
+  failures = 0
+  room = 100 << 10
+  ok = 0
+  // Threads take turns differently every time, so once is not enough.
+  while ok < 3
+    kj_limit(c, c.quota.held + room)
+    if attempt(c, q, want, fds); ok += 1; else failures += 1; end
+    room += room / step
+  end
+  kj_limit(c, 0)
+  attempt(c, q, want, fds)
+  failures
+
+fn sweep_all (threads, block, n, step) effects(read, write, alloc, io, state, trap)
+  c = kj_new(threads)
+  if block > 0; kj_stress(c, block); end
+  h = heap_new(0)
+  old = alloc_set(h)
+  dir = files(c, n)
+  failures = 0
+  for i in 0..dir.len
+    p = dir[i]
+    qs: Vec<bytes> = vec_new(8)
+    vec_push(qs, fmt "{p:s} | filter id % 3 == 0 | select id, name")
+    vec_push(qs, fmt "{p:s} | group name agg n = count(), s = sum(x), m = median(x), u = n_unique(id) | sort name")
+    vec_push(qs, fmt "{p:s} | sort name desc, id | head 5")
+    vec_push(qs, fmt "{p:s} | sort name desc, id")
+    vec_push(qs, fmt "{p:s} | join (@last | select id, y = x) on id | with t = upper(name) | tail 7")
+    vec_push(qs, fmt "@last | join ({p:s} | distinct name, x) on name, x")
+    for j in 0..qs.len; failures += sweep(c, qs[j], step); end
+    _ = path_remove(p)
+  end
+  println "{failures} failures at {threads} threads"
+  assert(failures > 200)
+  alloc_set(old)
+  heap_drop(h)
+  0
+
+test with_one_thread
+  sweep_all(1, 0, 8000, 8)
+end
+
+test with_three_and_tiny_blocks
+  sweep_all(3, 5000, 3000, 8)
+end
+
+test with_all
+  sweep_all(0, 0, 12000, 5)
+end
+
+fn sweep_saving (c: Ctx, fr: Frame, ext: bytes) effects(read, write, alloc, io, state, trap)
+  out = temp(ext)
+  held = c.quota.held
+  fds = open_files()
+  failures = 0
+  room = 100 << 10
+  ok = 0
+  while ok < 2
+    kj_limit(c, held + room)
+    if kj_save(c, fr, out); ok += 1
+    else
+      failures += 1
+      assert_eq(mem_find(bytes_ptr(c.err), c.err.len, "out of memory", 13), 0)
+    end
+    assert_eq(c.quota.held, held)
+    assert_eq(open_files(), fds)
+    room += room >> 4
+  end
+  assert(failures > 0)
+  kj_limit(c, 0)
+  _ = path_remove(out)
+  0
+
+test saving
+  c = kj_new(0)
+  h = heap_new(0)
+  old = alloc_set(h)
+  dir = files(c, 30000)
+  fr = run(c, fmt "@last")
+  sweep_saving(c, fr, fmt ".csv")
+  sweep_saving(c, fr, fmt ".json")
+  sweep_saving(c, fr, fmt ".arrow")
+  sweep_saving(c, fr, fmt ".parquet")
+  sweep_saving(c, run(c, fmt "{dir[4]:s}"), fmt ".geojson")
+  for i in 0..dir.len; _ = path_remove(dir[i]); end
+  alloc_set(old)
+  heap_drop(h)
+end
+
+test frames_that_are_kept_count
+  c = kj_new(2)
+  h = heap_new(0)
+  old = alloc_set(h)
+  dir = files(c, 30000)
+  q = fmt "{dir[0]:s} | with y = x * 2"
+  kj_limit(c, 60 << 20)
+  // Whoever keeps every result runs out at some point, and can go on after that.
+  kept: Vec<Frame> = vec_new(64)
+  fr = run(c, q)
+  while fr != 0 && kept.len < 1000
+    vec_push(kept, fr)
+    fr = kj_query(c, q)
+  end
+  assert(kept.len > 5 && kept.len < 1000)
+  assert(str_eq(c.err, "out of memory: the limit is 60 MB"))
+  assert(c.quota.held <= 60 << 20)
+  assert_eq(kj_int(kept[0], 29999, 0), 29999)
+  for i in 0..kept.len; kj_free(kept[i]); end
+  kj_free(run(c, q))
+  for i in 0..dir.len; _ = path_remove(dir[i]); end
+  alloc_set(old)
+  heap_drop(h)
+end
+
+test a_wrong_guess_is_not_to_blame
+  // The type of b is int in the sample and text further down, so `contains` looks wrong
+  // until the whole file has been read. That is when memory runs out here.
+  h = heap_new(0)
+  old = alloc_set(h)
+  b = bytes_new(1 << 20)
+  bytes_push(b, "a,b\n")
+  for i in 0..60000; bytes_push(b, fmt "{i},{i}\n"); end
+  bytes_push(b, "1,x\n")
+  path = temp(fmt ".csv")
+  assert_eq(file_write(path, b), 0)
+  c = kj_new(4)
+  failures = sweep(c, fmt "{path:s} | filter contains(b, \"9\") | agg n = count()", 20)
+  assert(failures > 5)
+  _ = path_remove(path)
+  alloc_set(old)
+  heap_drop(h)
+end
+
+// Not even the limit is needed: 2^60 bytes are too many for any system.
+fn greedy (c: Ctx, x, y) -> i64 effects(read, write, alloc, io, state, trap)
+  buf_alloc(1 << 60)
+
+fn minus_one (x, y, z) -> i64 effects(pure)
+  -1
+
+test the_system_can_refuse_too
+  h = heap_new(0)
+  old = alloc_set(h)
+  for i in 0..10; assert_eq(guarded(fn_ref(greedy), 0, 0, 0), OOM); end
+  assert_eq(guarded(fn_ref(minus_one), 0, 0, 0), -1)
+  // The allocator is the same as before, and works.
+  assert_eq(alloc_get, h)
+  v = vec_new(1)
+  for i in 0..100000; vec_push(v, i); end
+  assert_eq(v[99999], 99999)
+  alloc_set(old)
+  heap_drop(h)
+end

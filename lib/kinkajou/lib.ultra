@@ -43,10 +43,14 @@ use ./format/write
 // one per CPU. Between queries it holds only the registered frames, so it can live
 // as long as the program.
 fn kj_new (threads) -> Ctx effects(read, write, alloc, io, trap)
-  h = heap_new()
+  // No quota: this heap is small, and an error has to fit when the others are full.
+  h = heap_new(0)
   old = alloc_set(h)
   c = alloc Ctx
   c.heap = h
+  c.quota = alloc Quota
+  c.over = bytes_new(64)
+  c.to = alloc Target
   c.err = bytes_new(128)
   c.note = bytes_new(128)
   c.null_tok = bytes_new(16)
@@ -57,6 +61,20 @@ fn kj_new (threads) -> Ctx effects(read, write, alloc, io, trap)
   c.pool = pool_new(c)
   alloc_set(old)
   c
+
+// Let the session hold at most n bytes: what a running query needs, together with the
+// frames that are kept from earlier ones. A query that needs more fails, and leaves the
+// session as it was. 0 is no limit, which is how a session starts.
+fn kj_limit (c: Ctx, n) effects(read, write, alloc, trap)
+  c.quota.limit = max(0, n)
+  bytes_clear(c.over)
+  mb = n >> 20
+  if mb > 0
+    bytes_push(c.over, fmt "out of memory: the limit is {mb} MB")
+  else
+    bytes_push(c.over, fmt "out of memory: the limit is {n >> 10} KB")
+  end
+  0
 
 // Testing aid: read tiny blocks and take every parallel path, however small the
 // input, so that boundary and merge bugs show up on small cases. Odd sizes also
@@ -71,7 +89,6 @@ fn kj_stress (c: Ctx, block) effects(read, write, trap)
 
 // Parse, bind and optimize a query. Returns 0 on error.
 fn plan_of (c: Ctx, q: bytes) -> Plan effects(read, write, alloc, io, state, trap)
-  bytes_clear(c.err)
   bytes_clear(c.note)
   c.restarts = 0
   c.groups = 0
@@ -85,26 +102,28 @@ fn plan_of (c: Ctx, q: bytes) -> Plan effects(read, write, alloc, io, state, tra
 
 // How a query would be run, as text with a line per step. Returns 0 on error.
 fn kj_explain (c: Ctx, q: bytes) -> bytes effects(read, write, alloc, io, state, trap)
-  old = run_begin(c)
+  run_text(c, run_try(c, fn_ref(do_explain), q, 0))
+
+fn do_explain (c: Ctx, q: bytes, y) -> bytes effects(read, write, alloc, io, state, trap)
   pl = plan_of(c, q)
-  b: bytes = 0
-  if pl != 0
-    b = bytes_new(1024)
-    plan_explain(b, pl, 0)
-  end
-  run_text(c, old, b)
+  if pl == 0; return 0; end
+  b = bytes_new(1024)
+  plan_explain(b, pl, 0)
+  b
 
 // Run a query. Returns 0 on error, with the message in c.err. The frame is the
 // caller's, until `kj_free`.
 fn kj_query (c: Ctx, q: bytes) -> Frame effects(read, write, alloc, io, state, trap)
-  old = run_begin(c)
-  fr: Frame = 0
+  fr: Frame = run_try(c, fn_ref(do_query), q, 0)
+  run_end(c)
+  fr
+
+fn do_query (c: Ctx, q: bytes, y) -> Frame effects(read, write, alloc, io, state, trap)
   pl = plan_of(c, q)
-  if pl != 0; fr = exec_plan(c, pl, pl); end
-  out: Frame = 0
-  if failed(c) == 0; out = run_result(c, frame_pick(fr, pl.order, 0, fr.n)); end
-  run_end(c, old)
-  out
+  if pl == 0; return 0; end
+  fr = exec_plan(c, pl, pl)
+  if failed(c); return 0; end
+  run_result(c, frame_pick(fr, pl.order, 0, fr.n))
 
 // Give back the memory of a frame, which must not be used after this. If it is
 // registered, queries can go on using it by its name.
@@ -150,44 +169,52 @@ fn kj_save (c: Ctx, fr: Frame, path: bytes) -> i64 effects(read, write, alloc, i
   kj_save_as(c, fr, path, format_of(path))
 
 fn kj_save_as (c: Ctx, fr: Frame, path: bytes, mode) -> i64 effects(read, write, alloc, io, state, trap)
-  bytes_clear(c.err)
-  old = run_begin(c)
-  ok = save(c, fr, path, mode)
-  run_end(c, old)
+  to = c.to
+  to.path = path
+  to.fd = -1
+  to.mode = mode
+  to.rows = 0
+  ok = run_try(c, fn_ref(do_save), fr, to)
+  if to.fd >= 0; io_close(to.fd); end
+  run_end(c)
   ok
 
-fn save (c: Ctx, fr: Frame, path: bytes, mode) -> i64 effects(read, write, alloc, io, state, trap)
-  if write_check(c, fr, mode) == 0; return 0; end
+fn do_save (c: Ctx, fr: Frame, to: Target) -> i64 effects(read, write, alloc, io, state, trap)
+  path = to.path
+  if write_check(c, fr, to.mode) == 0; return 0; end
   // Opening for writing neither creates a file nor empties it. Pipes and devices
   // have no size and are left alone. If this fails, so does opening it.
   if path_stat(path) != 0; _ = file_write(path, fmt ""); end
-  fd = fd_open(path, 1)
-  if fd < 0; return fail(c, fmt "cannot write {path:s}"); end
-  ok = write_as(c, fr, out_new(c, fd), mode, 0)
-  io_close(fd)
-  if ok == 0; return fail(c, fmt "writing {path:s} failed"); end
+  to.fd = fd_open(path, 1)
+  if to.fd < 0; return fail(c, fmt "cannot write {path:s}"); end
+  if write_as(c, fr, out_new(c, to.fd), to.mode, 0) == 0; return fail(c, fmt "writing {path:s} failed"); end
   1
 
 // Write the frame to an open file, in one of the formats `Of`. A table has at most
 // `rows` rows, or all of them for 0. Returns 0 on error.
 fn kj_write (c: Ctx, fr: Frame, fd, mode, rows) -> i64 effects(read, write, alloc, io, state, trap)
-  bytes_clear(c.err)
-  old = run_begin(c)
-  ok = write_check(c, fr, mode)
-  if ok && write_as(c, fr, out_new(c, fd), mode, rows) == 0; ok = fail(c, fmt "write failed"); end
-  run_end(c, old)
+  to = c.to
+  to.fd = fd
+  to.mode = mode
+  to.rows = rows
+  ok = run_try(c, fn_ref(do_write), fr, to)
+  run_end(c)
   ok
 
-// The frame as CSV text.
-fn kj_csv (c: Ctx, fr: Frame) -> bytes effects(read, write, alloc, io, trap)
-  old = run_begin(c)
-  o = out_new(c, -1)
-  write_csv(fr, o)
-  run_text(c, old, o.b)
+fn do_write (c: Ctx, fr: Frame, to: Target) -> i64 effects(read, write, alloc, io, state, trap)
+  if write_check(c, fr, to.mode) == 0; return 0; end
+  if write_as(c, fr, out_new(c, to.fd), to.mode, to.rows) == 0; return fail(c, fmt "write failed"); end
+  1
 
-// The frame as JSON lines.
-fn kj_json (c: Ctx, fr: Frame) -> bytes effects(read, write, alloc, io, trap)
-  old = run_begin(c)
+// The frame as CSV text. Returns 0 when memory runs out.
+fn kj_csv (c: Ctx, fr: Frame) -> bytes effects(read, write, alloc, io, state, trap)
+  run_text(c, run_try(c, fn_ref(do_text), fr, Of.Csv))
+
+// The frame as JSON lines. Returns 0 when memory runs out.
+fn kj_json (c: Ctx, fr: Frame) -> bytes effects(read, write, alloc, io, state, trap)
+  run_text(c, run_try(c, fn_ref(do_text), fr, Of.Json))
+
+fn do_text (c: Ctx, fr: Frame, mode) -> bytes effects(read, write, alloc, io, trap)
   o = out_new(c, -1)
-  write_json(fr, o)
-  run_text(c, old, o.b)
+  if mode == Of.Csv; write_csv(fr, o); else write_json(fr, o); end
+  o.b

@@ -108,7 +108,15 @@ fn csv_next (b: Block, s: Csv) -> i64 effects(read, write, alloc, io)
   w = b.w
   spins = 0
   while atomic_cas_i64(s, offsetof(Csv, lock), 0, 1) != 0
-    while atomic_load_i64(s, offsetof(Csv, lock)) != 0; spins = idle(w, spins); end
+    while atomic_load_i64(s, offsetof(Csv, lock)) != 0
+      // Whoever has the lock may have run out of memory, and never gives it back.
+      if stopped(w.pool); return 0; end
+      spins = idle(w, spins)
+    end
+  end
+  if stopped(w.pool)
+    atomic_store_i64(s, offsetof(Csv, lock), 0)
+    return 0
   end
   if s.eof
     atomic_store_i64(s, offsetof(Csv, lock), 0)

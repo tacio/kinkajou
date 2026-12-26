@@ -39,8 +39,8 @@ about it is in [docs/ultra-notes.md](docs/ultra-notes.md).
 - [x] Move to a current UltraLang: v0.89, with native floats, function references and a license. Three small
       [patches](toolchain/README.md) are left.
 - [x] Give memory back after every query, and close its files. A session stays as large as the frames it keeps.
-- [ ] Running out of memory fails the query, and a limit can be set. Today it ends the program, with a message. For `kj`
-      that is the same, for a program that uses the library it is not.
+- [x] Running out of memory fails the query, and a limit can be set: `kj --memory 2G`, or `kj_limit` in the library. The
+      session goes on as if the query had never been asked.
 - [ ] Output files appear complete or not at all. Today `-o` empties the old file before writing.
 
 ### 0.4 Public

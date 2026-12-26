@@ -4,6 +4,11 @@
 // heap of their own, which core/run takes away when the query is done. A job is
 // published by bumping `epoch`; every worker runs it exactly once and bumps `done`. The
 // protocol is model-checked in models/pool.ultra.
+//
+// A worker that runs out of memory quits its job and raises `stop`. The others leave at
+// the next task they claim, and par_run quits as well, once all of them are done. So
+// nobody sees what is half finished. A loop that waits for another worker has to
+// look at `stop`, since that one may be gone.
 
 use ../base/heap
 use ../base/mem
@@ -32,6 +37,7 @@ struct Pool
   epoch: i64
   done: i64
   next: i64
+  stop: i64
 end
 
 enum Er { None, Quote, Overflow, Globe }
@@ -94,7 +100,7 @@ fn worker_start (w: Worker) effects(read, write, alloc, io)
 // Every worker does this on its own thread, so hot fields never share a cache line.
 fn worker_enter (w: Worker) -> i64 effects(read, write, alloc, io, trap)
   if w.heap != 0; return alloc_set(w.heap); end
-  w.heap = heap_new()
+  w.heap = heap_new(w.ctx.quota)
   old = alloc_set(w.heap)
   w.regs = vec_new(64)
   w.nf = vec_new(64)
@@ -135,11 +141,20 @@ fn worker_leave (w: Worker) effects(write)
   w.writer = 0
   0
 
+// Whether a worker has run out of memory, so that all the others can stop too.
+fn stopped (p: Pool) -> i64 effects(read, io)
+  atomic_load_i64(p, offsetof(Pool, stop))
+
 // Run a job on this thread, as worker w.
 fn job_run (w: Worker, job, arg) effects(read, write, alloc, io, state, trap)
-  old = worker_enter(w)
+  if guarded(fn_ref(job_enter), w, job, arg) == OOM
+    atomic_store_i64(w.pool, offsetof(Pool, stop), 1)
+  end
+  0
+
+fn job_enter (w: Worker, job, arg) -> i64 effects(read, write, alloc, io, state, trap)
+  worker_enter(w)
   call_ind(job, w, arg)
-  alloc_set(old)
   0
 
 const SPINS = 20000
@@ -201,8 +216,14 @@ fn pool_start (p: Pool) effects(read, write, alloc, io, state, trap)
   0
 
 // Run a job on every worker and wait: a reference to a `fn (w: Worker, arg)`,
-// which claims its tasks. Small jobs pass solo=1 and skip the wake-up.
+// which claims its tasks. Small jobs pass solo=1 and skip the wake-up. Does not
+// return when memory runs out.
 fn par_run (p: Pool, job, arg, solo) effects(read, write, alloc, io, state, trap)
+  par_start(p, job, arg, solo)
+  if stopped(p); out_of_memory(); end
+  0
+
+fn par_start (p: Pool, job, arg, solo) effects(read, write, alloc, io, state, trap)
   if solo == 0 && p.started == 0 && p.nw > 1; pool_start(p); end
   atomic_store_i64(p, offsetof(Pool, next), 0)
   if solo || p.nw == 1
@@ -219,9 +240,13 @@ fn par_run (p: Pool, job, arg, solo) effects(read, write, alloc, io, state, trap
   end
   0
 
+// More tasks than any job has.
+const NO_TASK = 1 << 40
+
 // Claim the next task index of the current job.
 fn claim (w: Worker) -> i64 effects(read, write, io)
   p = w.pool
+  if stopped(p); return NO_TASK; end
   atomic_fetch_add_i64(p, offsetof(Pool, next), 1)
 
 // Forget what the workers learned about the n columns of a source.

@@ -116,7 +116,9 @@ format, function, sink or kind of join.
    layouts of both versions before believing in a gain.
 
 Conventions: names are `module_verb`; `_new` allocates; a job is `fn job_x (w: Worker, arg)` and claims its tasks with
-`claim(w)`. A failing function returns 0 after `fail(c, msg)`. Comments say what the code cannot: why, units, who owns
+`claim(w)`. A failing function returns 0 after `fail(c, msg)`. Running out of memory is
+not something to check for: the allocator does not return, see `guarded` in `base/heap` and `run_try` in `core/run`. But a loop
+that waits for another worker must look at `stopped(p)`, and what is not memory (files, locks) has to be found by `run_end`. Comments say what the code cannot: why, units, who owns
 the memory. State that a worker keeps for one module hangs off an untyped slot of `Worker`, is made on first use on the
 worker's own thread, and is 0 for a worker that never ran.
 

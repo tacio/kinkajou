@@ -13,6 +13,10 @@
 //   - One that was made while none was active grows in whatever heap is active at
 //     that moment, and is broken once that is dropped. So whatever outlives a
 //     heap, and grows, has to be made in another heap.
+//
+// When there is no memory left, for the system or for the Quota of the heap, nobody
+// in the middle of a query could go on without it. So the allocator does not return:
+// it quits the innermost call made with `guarded` on this thread.
 
 // The first chunk, and the largest. Each is twice as large as the one before.
 const HEAP_MIN = 1 << 18
@@ -23,6 +27,18 @@ const HEAP_OWN = 1 << 20
 const PAGE = 4096
 // Loops that take eight bytes at a time read past the end of what they are given.
 const SLACK = 64
+
+// What the heaps that share it may hold together, in bytes; 0 for no limit.
+struct Quota
+  limit: i64
+  held: i64
+  // Whether memory was refused because of the limit.
+  over: i64
+end
+
+// What `guarded` returns when memory ran out: not an address, a count or a cell, so
+// that no function returns it for any other reason.
+const OOM = 0x6B6A206F6F6D2121
 
 struct Heap
   // What the runtime looks at, see alloc_set. These five have to come first.
@@ -41,6 +57,7 @@ struct Heap
   held: i64
   // How many blocks have a mapping of their own.
   own: i64
+  quota: Quota
 end
 
 // At the start of every mapping.
@@ -52,8 +69,10 @@ struct Mapping
   self: i64
 end
 
-fn heap_new () -> Heap effects(read, write, alloc, io, trap)
-  m = mapping_new(HEAP_MIN)
+// Without a quota, that is with 0, only the system sets a limit.
+fn heap_new (q: Quota) -> Heap effects(read, write, alloc, io, trap)
+  m = mapping_new(q, HEAP_MIN)
+  if m == 0; out_of_memory(); end
   p = m.self + size_of(Mapping)
   h = ptr_cast(Heap, p)
   h.alloc_fn = fn_ref(heap_take)
@@ -64,14 +83,41 @@ fn heap_new () -> Heap effects(read, write, alloc, io, trap)
   h.cur = (p + size_of(Heap) + 63) & -64
   h.lim = m.self + HEAP_MIN - SLACK
   h.chunk = HEAP_MIN * 2
+  h.quota = q
   h
 
-fn mapping_new (size) -> Mapping effects(read, write, alloc, io, trap)
+// Call f(a, b, c) and return what it returns, or OOM if it ran out of memory. What it
+// was working on is then left half done. The active allocator stays what it was.
+fn guarded (f, a, b, c) -> i64 effects(read, write, alloc, io, state, trap)
+  old = alloc_get
+  r = call_ind(try_ref, f, a, b, c)
+  alloc_set(old)
+  r
+
+// Does not return. The caller must not hold a lock that others wait for.
+fn out_of_memory () effects(read, io, trap)
+  try_quit(OOM)
+  // Nobody is there to deal with it.
+  io_write(2, "kj: out of memory\n")
+  exit(1)
+  0
+
+// Count n more bytes, or n fewer. Returns 0 if they would be too many.
+fn quota_add (q: Quota, n) -> i64 effects(read, write, io)
+  if q == 0; return 1; end
+  now = atomic_fetch_add_i64(q, offsetof(Quota, held), n) + n
+  if n <= 0 || q.limit == 0 || now <= q.limit; return 1; end
+  atomic_fetch_add_i64(q, offsetof(Quota, held), -n)
+  q.over = 1
+  0
+
+// Returns 0 when there is no memory left.
+fn mapping_new (q: Quota, size) -> Mapping effects(read, write, alloc, io)
+  if quota_add(q, size) == 0; return 0; end
   m: Mapping = mem_map(size)
   if m == 0
-    // Whoever asked for this has no way to go on without it.
-    io_write(2, "kj: out of memory\n")
-    exit(1)
+    quota_add(q, -size)
+    return 0
   end
   m.size = size
   m.self = m
@@ -97,9 +143,18 @@ fn heap_take (h: Heap, n, align) -> i64 effects(read, write, alloc, io, trap)
     // side must not all compete for the same lines of the cache.
     h.own = h.own + 1
     at = 64 + ((h.own * 320) & (PAGE / 2 - 1))
-    size = (at + n + SLACK + PAGE - 1) & -PAGE
-    if n < HEAP_OWN; size = max(size, h.chunk); end
-    m = mapping_new(size)
+    least = (at + n + SLACK + PAGE - 1) & -PAGE
+    size = if n < HEAP_OWN then max(least, h.chunk) else least end
+    m = mapping_new(h.quota, size)
+    // Most of a large chunk may never be used, so try smaller ones before giving up.
+    while m == 0 && size > least
+      size = max(least, (size / 2) & -PAGE)
+      m = mapping_new(h.quota, size)
+    end
+    if m == 0
+      heap_unlock(h)
+      out_of_memory()
+    end
     old: Mapping = h.maps
     m.next = old
     old.prev = m
@@ -128,11 +183,13 @@ fn heap_give (h: Heap, p, n) -> i64 effects(read, write, alloc, io, trap)
   size = m.size
   h.held = h.held - size
   heap_unlock(h)
+  quota_add(h.quota, -size)
   mem_unmap(m, size)
 
 // Give everything back, the heap itself included.
 fn heap_drop (h: Heap) effects(read, write, alloc, io, trap)
   if h == 0; return 0; end
+  quota_add(h.quota, -h.held)
   m: Mapping = h.maps
   while m != 0
     // The heap lives in its first mapping, which is the last one here.

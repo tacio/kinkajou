@@ -2,7 +2,7 @@
 use kinkajou
 
 fn usage () effects(read, io)
-  io_write(1, "kinkajou - a small columnar dataframe engine\n\nusage: kj [options] 'FILE | verb ... | verb ...'\n\nFILE is CSV, Parquet, Arrow (file or stream) or GeoJSON, told apart by content;\n- is standard input.\n\nverbs\n  filter EXPR                      keep rows where EXPR is true\n  with NAME = EXPR, ...            add or replace columns\n  select COL, NAME = EXPR, ...     keep only these columns\n  drop COL, ...    rename NEW = OLD, ...\n  group KEY, ... agg NAME = AGG    aggregate per group\n  agg NAME = AGG, ...              aggregate everything\n  distinct [COL, ...]              unique rows\n  sort COL [desc], ...    head N    tail N\n  join [left|semi|anti] FILE on KEY [== KEY], ...\n  join [left|semi|anti] FILE on within|contains|intersects(LEFT, RIGHT)\n  join [left|semi|anti] FILE on near(LEFT, RIGHT, METRES)\n                                   FILE may also be a query in parentheses\n\naggregates  count sum mean min max first last n_unique median\nnumbers     abs round floor ceil sqrt int dec float\ntext        str len lower upper trim contains starts_with ends_with slice\ntime        date timestamp utc year month day hour\nother       coalesce if\ngeometry    point(x, y) geom(text) x y xmin ymin xmax ymax geom_type n_points\n            centroid area length distance within contains intersects\n            area_m2 length_m distance_m near geohash (all of degrees)\n\noptions\n  -o FILE            write to FILE; the format follows from its name:\n                     .parquet .arrow .feather .arrows (stream) .geojson\n                     .geojsonl .json .jsonl .ndjson, anything else is CSV\n  --csv, --json      print CSV or JSON lines instead of a table\n  --arrow            print an Arrow stream\n  -f FILE            read the query from FILE\n  -n ROWS            rows to show in a table (default 20, 0 for all)\n  --sep C            field separator of CSV (default: detected)\n  --null TEXT        also treat TEXT as a missing value in CSV\n  --threads N        worker threads (default: one per CPU)\n  --explain          print the optimized plan instead of running it\n  --time             report elapsed time on stderr\n")
+  io_write(1, "kinkajou - a small columnar dataframe engine\n\nusage: kj [options] 'FILE | verb ... | verb ...'\n\nFILE is CSV, Parquet, Arrow (file or stream) or GeoJSON, told apart by content;\n- is standard input.\n\nverbs\n  filter EXPR                      keep rows where EXPR is true\n  with NAME = EXPR, ...            add or replace columns\n  select COL, NAME = EXPR, ...     keep only these columns\n  drop COL, ...    rename NEW = OLD, ...\n  group KEY, ... agg NAME = AGG    aggregate per group\n  agg NAME = AGG, ...              aggregate everything\n  distinct [COL, ...]              unique rows\n  sort COL [desc], ...    head N    tail N\n  join [left|semi|anti] FILE on KEY [== KEY], ...\n  join [left|semi|anti] FILE on within|contains|intersects(LEFT, RIGHT)\n  join [left|semi|anti] FILE on near(LEFT, RIGHT, METRES)\n                                   FILE may also be a query in parentheses\n\naggregates  count sum mean min max first last n_unique median\nnumbers     abs round floor ceil sqrt int dec float\ntext        str len lower upper trim contains starts_with ends_with slice\ntime        date timestamp utc year month day hour\nother       coalesce if\ngeometry    point(x, y) geom(text) x y xmin ymin xmax ymax geom_type n_points\n            centroid area length distance within contains intersects\n            area_m2 length_m distance_m near geohash (all of degrees)\n\noptions\n  -o FILE            write to FILE; the format follows from its name:\n                     .parquet .arrow .feather .arrows (stream) .geojson\n                     .geojsonl .json .jsonl .ndjson, anything else is CSV\n  --csv, --json      print CSV or JSON lines instead of a table\n  --arrow            print an Arrow stream\n  -f FILE            read the query from FILE\n  -n ROWS            rows to show in a table (default 20, 0 for all)\n  --sep C            field separator of CSV (default: detected)\n  --null TEXT        also treat TEXT as a missing value in CSV\n  --threads N        worker threads (default: one per CPU)\n  --memory SIZE      fail when a query needs more, such as 512M or 2G\n  --explain          print the optimized plan instead of running it\n  --time             report elapsed time on stderr\n")
   0
 
 fn die (msg: bytes, code) effects(read, write, alloc, io, trap)
@@ -20,11 +20,26 @@ fn need_int (i) -> i64 effects(read, write, alloc, io, trap)
   if num_scan(bytes_ptr(s), s.len, o) != Ty.Int || o.mant < 0; die(fmt "expected a number, got {s:s}", 2); end
   num_at(o, 0)
 
+// A number with a unit, in bytes.
+fn need_size (i) -> i64 effects(read, write, alloc, io, trap)
+  s = need_arg(i)
+  n = 0
+  k = 0
+  while k < s.len && s[k] >= '0' && s[k] <= '9' && n < 1 << 30
+    n = n * 10 + s[k] - '0'
+    k += 1
+  end
+  unit = s[k] | 32
+  up = if unit == 'k' then 10 elif unit == 'm' then 20 elif unit == 'g' then 30 else 0 end
+  if n == 0 || up == 0 || k + 1 != s.len; die(fmt "expected a size such as 512M or 2G, got {s:s}", 2); end
+  n << up
+
 fn main () effects(read, write, alloc, io, state, trap)
   q: bytes = 0
   sep = 0
   null_tok: bytes = 0
   threads = 0
+  memory = 0
   block = 0
   rows = 20
   mode = 0
@@ -60,6 +75,9 @@ fn main () effects(read, write, alloc, io, state, trap)
       "--threads" =>
         i += 1
         threads = need_int(i)
+      "--memory" =>
+        i += 1
+        memory = need_size(i)
       "--block" =>
         // Testing aid, see kj_stress.
         i += 1
@@ -86,6 +104,7 @@ fn main () effects(read, write, alloc, io, state, trap)
   t0 = clock_ns
   c = kj_new(threads)
   c.sep = sep
+  if memory > 0; kj_limit(c, memory); end
   if block > 0; kj_stress(c, block); end
   if null_tok != 0; c.null_tok = null_tok; end
   if explain

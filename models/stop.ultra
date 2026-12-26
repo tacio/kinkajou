@@ -1,0 +1,101 @@
+// What happens when a worker runs out of memory in the middle of a job
+// (lib/kinkajou/core/pool.ultra, csv_next in format/csv.ultra): two workers, A and B, take
+// turns reading a file under a lock, and may quit at any point, also with the lock.
+//
+//   ultra check models/stop.ultra
+//
+// explores every interleaving. This checks the protocol's design; it is not a proof
+// about the compiled code.
+
+// a / b: 0 wants the lock, 1 has it, 2 works on its block, 3 has quit but not told
+// anyone yet, 4 is done.  left: blocks to read.  quits: how many workers have quit.
+state Stop
+reg a 0..4 0
+reg b 0..4 0
+reg lock 0..1 0
+reg stop 0..1 0
+reg left 0..3 3
+reg quits 0..2 0
+reg done 0..2 0
+
+// Whoever waits for the lock gets it, or learns that nobody will give it back.
+inv nobody_waits_forever expr lock == 0 || a == 1 || b == 1 || a == 3 || b == 3 || stop == 1
+// Once all are done, the coordinator can tell half a result from a whole one.
+inv the_coordinator_knows expr done < 2 || quits == 0 || stop == 1
+inv whole_unless_stopped expr done < 2 || stop == 1 || left == 0
+inv one_at_a_time expr a != 1 || b != 1
+
+tx A_TAKE () effects(state)
+  guard a == 0 && lock == 0
+  lock = 1
+  a = 1
+
+tx A_READ () effects(state)
+  guard a == 1 && left > 0 && stop == 0
+  left -= 1
+  lock = 0
+  a = 2
+
+tx A_WORK () effects(state)
+  guard a == 2
+  a = 0
+
+tx A_END () effects(state)
+  guard a == 1 && (left == 0 || stop == 1)
+  lock = 0
+  a = 4
+  done += 1
+
+tx A_QUIT () effects(state)
+  guard a == 1 || a == 2
+  a = 3
+  quits += 1
+
+tx A_TELL () effects(state)
+  guard a == 3
+  stop = 1
+  a = 4
+  done += 1
+
+tx A_LEAVE () effects(state)
+  guard a == 0 && lock == 1 && stop == 1
+  a = 4
+  done += 1
+
+tx B_TAKE () effects(state)
+  guard b == 0 && lock == 0
+  lock = 1
+  b = 1
+
+tx B_READ () effects(state)
+  guard b == 1 && left > 0 && stop == 0
+  left -= 1
+  lock = 0
+  b = 2
+
+tx B_WORK () effects(state)
+  guard b == 2
+  b = 0
+
+tx B_END () effects(state)
+  guard b == 1 && (left == 0 || stop == 1)
+  lock = 0
+  b = 4
+  done += 1
+
+tx B_QUIT () effects(state)
+  guard b == 1 || b == 2
+  b = 3
+  quits += 1
+
+tx B_TELL () effects(state)
+  guard b == 3
+  stop = 1
+  b = 4
+  done += 1
+
+tx B_LEAVE () effects(state)
+  guard b == 0 && lock == 1 && stop == 1
+  b = 4
+  done += 1
+end

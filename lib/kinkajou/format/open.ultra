@@ -48,16 +48,9 @@ fn src_open (c: Ctx, w: Worker, nd: Node) -> i64 effects(read, write, alloc, io,
   kind = sniff(s)
   if kind == Fk.Parquet; return pq_open(c, s); end
   if kind == Fk.Arrow || kind == Fk.ArrowStream; return ar_open(c, s, kind == Fk.Arrow); end
-  // The others do not read by position.
-  if piped == 0
-    io_close(s.fd)
-    s.fd = -1
-  end
   if kind == Fk.GeoJson
-    if piped == 0
-      s.mem = file_read(s.path)
-      if s.mem == 0; return fail(c, fmt "cannot read {s.path:s}"); end
-    end
+    // Not with file_read: it would leave the file open when memory runs out.
+    if piped == 0; s.mem = io_read_all(s.fd); end
     if gj_sniff(bytes_ptr(s.mem), s.mem.len)
       nd.src = 0
       nd.frame = gj_open(c, w, s)
@@ -65,6 +58,11 @@ fn src_open (c: Ctx, w: Worker, nd: Node) -> i64 effects(read, write, alloc, io,
     end
     // Just a brace after all.
     if piped == 0; s.mem = 0; end
+  end
+  // CSV is not read by position.
+  if piped == 0
+    io_close(s.fd)
+    s.fd = -1
   end
   csv_open(c, w, s)
   failed(c) == 0
