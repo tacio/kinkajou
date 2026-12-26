@@ -44,6 +44,13 @@ looks like any other, whichever way it ends, so nothing else in the compiler has
 dropped as it is: locks stay locked and files open. [base/heap](../lib/kinkajou/base/heap.ultra) has the only use of it.
 `tests/lang/kj_try.ultra` tests it.
 
+### System calls
+
+`0004-system-calls.patch` adds `sys_call(nr, a, b, c, d, e)`: any system call of Linux, with up to five arguments, and what it
+answers. An error is a negative number, so unlike with `io_write` one can say what went wrong. It needs all six effects,
+because it may do anything, and passes addresses on unseen. kinkajou does not use it yet.
+`tests/lang/kj_sys_call.ultra` tests it.
+
 ### A test that fails
 
 One of Ultra's own tests, `fn_ref_effect_bounds_and_stored_handler_rejection`, asserts the rule that this patch changes,
@@ -62,7 +69,7 @@ a new register allocator and optimizer, a day old, with several fixes for wrong 
 - `mod`, `sel`, `str_eq`, `vec_len x` and `#` comments are gone. `ultra tidy` rewrites most of that.
 - A variable or a parameter that is declared `i64` no longer takes a struct. Without a type it does, and so does a field,
   which is what kinkajou mostly uses to hand things through layers that must not know their type.
-- `0001` and `0002` have to be redone by hand. All three are still needed.
+- `0001` and `0002` have to be redone by hand. All four are still needed.
 
 Worth it for ranges that are checked, effects that are all reported at once, `==` for text, and floats that print.
 **Move with the next release, and before milestone 0.5.**

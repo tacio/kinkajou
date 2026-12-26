@@ -6,7 +6,8 @@ express, not to save a few lines.
 ## Where a builtin lives
 
 Everything is in the source tree under `lib/compiler`. The patches in `toolchain/` are the best examples:
-`0001` adds plain built-ins, `0002` changes how effects are checked, `0003` adds a non-local return.
+`0001` adds plain built-ins, `0002` changes how effects are checked, `0003` adds a non-local return,
+`0004` a raw system call.
 
 | file | what to add |
 |---|---|
@@ -15,7 +16,7 @@ Everything is in the source tree under `lib/compiler`. The patches in `toolchain
 | `targets.ultra` | the new id in `native_target_supports`, so that other targets refuse it. Without that they silently yield 0 |
 | `tests/lang/*.ultra` | a test; `toolchain/build.sh` has to run it |
 
-Our ids are 199, 217 to 219, 228, 229, 248 and 249. Search for the next one before taking it; upstream took several of our old
+Our ids are 198, 199, 217 to 219, 228, 229, 248 and 249. Search for the next one before taking it; upstream took several of our old
 ones. A new builtin also needs its effects in `__u_builtin_effects`; without that it asks for all six.
 
 The compiler's own source is compiled by the published seed, which has none of our builtins. So the compiler must not use
@@ -32,7 +33,7 @@ mkdir $W/src && git -C $C/src.git archive $(sed -n 's/^COMMIT=//p' toolchain/bui
 cd $W/src && git init -q && git add -A && git -c user.name=x -c user.email=x@x commit -qm base
 for p in $R/toolchain/*.patch; do git apply $p; git add -A; git -c user.name=x -c user.email=x@x commit -qm "$(basename $p)"; done
 # ... edit, then
-git diff > $R/toolchain/0004-what-it-adds.patch    # tests included: git add -N them first
+git diff > $R/toolchain/0005-what-it-adds.patch    # tests included: git add -N them first
 cd $R && toolchain/build.sh      # seed -> stage 1 -> 2 -> 3; stages 2 and 3 must be identical
 ```
 

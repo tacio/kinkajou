@@ -36,7 +36,7 @@ about it is in [docs/ultra-notes.md](docs/ultra-notes.md).
 
 ### 0.3 Solid ground
 
-- [x] Move to a current UltraLang: v0.89, with native floats, function references and a license. Three small
+- [x] Move to a current UltraLang: v0.89, with native floats, function references and a license. Four small
       [patches](toolchain/README.md) are left.
 - [x] Give memory back after every query, and close its files. A session stays as large as the frames it keeps.
 - [x] Running out of memory fails the query, and a limit can be set: `kj --memory 2G`, or `kj_limit` in the library. The

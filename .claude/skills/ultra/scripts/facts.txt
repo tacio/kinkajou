@@ -528,6 +528,46 @@ fn main ()
   println "{fd} {c:s}"
   exit(0)
 
+=== fd_open_passes_flags_on
+out 0 3 -1
+fn main ()
+  f = fd_open("w.tmp", 0x241)
+  a = path_stat("w.tmp")
+  io_write(f, "abc")
+  io_close(f)
+  b = path_stat("w.tmp")
+  // Only if it is new: it is not.
+  c = fd_open("w.tmp", 0xC1)
+  _ = path_remove("w.tmp")
+  println "{a} {b} {c}"
+  exit(0)
+
+=== path_stat_does_not_follow_links
+out -2 -3 -3 -1
+fn main ()
+  _ = file_write("w.tmp", "")
+  // symlink("w.tmp", "l.tmp")
+  p = buf_alloc(16)
+  mem_copy(p, "w.tmp", 5)
+  mem_copy(p + 8, "l.tmp", 5)
+  sys_call(88, p, p + 8, 0, 0, 0)
+  a = path_stat("/")
+  b = path_stat("l.tmp")
+  c = path_stat("/dev/null")
+  _ = path_remove("l.tmp")
+  _ = path_remove("w.tmp")
+  d = path_stat("w.tmp")
+  println "{a} {b} {c} {d}"
+  exit(0)
+
+=== a_system_call_returns_its_error
+out -9 1
+fn main ()
+  a = sys_call(3, 9999, 0, 0, 0, 0)
+  b = sys_call(39, 0, 0, 0, 0, 0) > 1
+  println "{a} {b}"
+  exit(0)
+
 === sleep_us
 error undefined identifier
 fn main ()

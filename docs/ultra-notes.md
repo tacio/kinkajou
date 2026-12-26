@@ -5,7 +5,7 @@ anyone who builds something with it. Each entry says what we saw, how to see it,
 language; that is why this is long.
 
 Checked on 2026-12-25 on Linux x86-64 with v0.89, commit `553ab6b`, which kinkajou uses with
-[three patches](../toolchain/README.md). Ultra changes by the hour, so check again before quoting anything: `facts.py` of the
+[four patches](../toolchain/README.md). Ultra changes by the hour, so check again before quoting anything: `facts.py` of the
 skill can run against another compiler, see [Keeping this up to date](#keeping-this-up-to-date).
 
 ## What works well
@@ -28,7 +28,7 @@ We moved from a commit of 2026-12-24 to v0.89 of the next day. Better for us:
 
 - **Mistakes are now errors** that cost us hours before: a literal or a slice passed as `bytes`, an unknown type, a function
   named like a built-in, quotes inside the hole of a string, an index out of range in a `vec`.
-- **Native floats, `call_ind`, `bswap`.** Our patches went from 300 lines to 130, before we added the third.
+- **Native floats, `call_ind`, `bswap`.** Our patches went from 300 lines to 130, before we added two more.
 - **The binary shrank** from 751 to 473 KB, at the same speed.
 - **`ultra tidy --only legacy-syntax`** rewrote 70 files without a mistake.
 - **`alloc_set`** made it possible to give memory back, see [below](#allocators).
@@ -131,6 +131,7 @@ prove that it is the one that was checked.*
 | high half of a product, `clz`, `ctz` | exact decimals, decompression | our patch |
 | memory from the system, and back | allocators, see above | our patch |
 | a way out of a deep call | running out of memory in a library, see above | our patch |
+| any other system call | replacing a file safely: flush it, keep its permissions, follow a link. And the reason of an error, which `io_write` and `path_rename` keep to themselves | our patch: `sys_call(nr, a, b, c, d, e)`, eleven lines for x86-64. With it, we could do without `io_pread`, `mem_map` and `mem_unmap` |
 | a futex, or a sleep | idle threads wait on an empty poll. `sleep_us` is in the specification, but does not compile | no |
 | fast search for short text | separators, `contains` | `mem_find` with two bytes is 16 times slower than `mem_find_u8` |
 | printing an `f64` | `"{x}"` shows the bits as a whole number, and there is no hint for floats | no |

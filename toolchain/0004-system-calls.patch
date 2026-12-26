@@ -1,0 +1,128 @@
+diff --git a/lib/compiler/ir.ultra b/lib/compiler/ir.ultra
+index 3a1d18a..2d86e12 100644
+--- a/lib/compiler/ir.ultra
++++ b/lib/compiler/ir.ultra
+@@ -4706,7 +4706,8 @@ fn __u_apply_postfix (c:__UComp, cur_s, cur_k, cur_sid, end_pos, require_adj) ef
+ // are 64. `mem_map n` is n zeroed bytes of whole pages, or 0; `mem_unmap p n`
+ // gives them back to the system. `call_ind(try_ref, f, a, b, c)` is `f(a, b, c)`, or
+ // v as soon as something in it calls `try_quit v`, which returns 0 when nothing on
+-// this thread is being tried.
++// this thread is being tried. `sys_call nr a b c d e` asks the system, and returns what
++// it answers: an error is a negative number.
+ fn __u_kj_builtin (c:__UComp, idx) effects(read)
+   if (__u_tok_eq c idx "umulh" 5) != 0; return (2 << 8) | 217; end
+   if (__u_tok_eq c idx "clz" 3) != 0; return (1 << 8) | 218; end
+@@ -4716,6 +4717,7 @@ fn __u_kj_builtin (c:__UComp, idx) effects(read)
+   if (__u_tok_eq c idx "mem_unmap" 9) != 0; return (2 << 8) | 248; end
+   if (__u_tok_eq c idx "try_ref" 7) != 0; return 249; end
+   if (__u_tok_eq c idx "try_quit" 8) != 0; return (1 << 8) | 199; end
++  if (__u_tok_eq c idx "sys_call" 8) != 0; return (6 << 8) | 198; end
+   return 0
+ 
+ fn __u_fixed_builtin (c:__UComp, idx) effects(read)
+@@ -17066,6 +17068,8 @@ fn __u_builtin_effects (bid) effects(pure)
+   if bid == 248; return 6; end
+   if bid == 249; return 0; end
+   if bid == 199; return 32; end
++  // It may do anything, so it needs every effect.
++  if bid == 198; return 63; end
+   if bid == 230; return 4; end
+   if bid == 231 || bid == 246; return 7; end
+   if bid == 232 || bid == 233 || bid == 235 || bid == 237 || bid == 239 || bid == 241; return 3; end
+diff --git a/lib/compiler/targets.ultra b/lib/compiler/targets.ultra
+index 4d86019..6382371 100644
+--- a/lib/compiler/targets.ultra
++++ b/lib/compiler/targets.ultra
+@@ -71,7 +71,7 @@ fn _lacks_kj_builtins (u:UltraEnv, id) effects(read)
+   while pc + 3 < (vec_len cv)
+     if cv[pc] == 45
+       bid = cv[pc + 2]
+-      if (bid >= 217 && bid <= 219) || bid == 228 || bid == 229 || bid == 248 || bid == 249 || bid == 199; return 1; end
++      if (bid >= 217 && bid <= 219) || bid == 228 || bid == 229 || bid == 248 || bid == 249 || bid == 199 || bid == 198; return 1; end
+     end
+     pc += 4
+   end
+@@ -79,7 +79,7 @@ fn _lacks_kj_builtins (u:UltraEnv, id) effects(read)
+ 
+ fn native_target_emit_profile_ex (u:UltraEnv, id, profile_id, strip_capsule) effects(read,write,alloc,trap)
+   if (_lacks_kj_builtins u id) != 0
+-    bytes_push u.err_buf "this program uses built-ins (umulh, clz, ctz, io_pread, mem_map, mem_unmap, try_ref, try_quit) that this target lacks"
++    bytes_push u.err_buf "this program uses built-ins (umulh, clz, ctz, io_pread, mem_map, mem_unmap, try_ref, try_quit, sys_call) that this target lacks"
+     return 0
+   end
+   if id == 0; return ultra_emit_native_arm64_os_profile u 0 profile_id; end
+diff --git a/lib/compiler/x86_64.ultra b/lib/compiler/x86_64.ultra
+index 6d5149d..cccdb70 100644
+--- a/lib/compiler/x86_64.ultra
++++ b/lib/compiler/x86_64.ultra
+@@ -10800,6 +10800,17 @@ fn __nx_emit_builtin (nx:__UX64, bid, argc, need_res_flags, arg_slots:i64[], cac
+     x64_cmovcc code (X64_CC_L) (X64_RAX) (X64_RCX)
+     return 0
+   end
++  if bid == 198
++    // The number comes first here, and the system wants its fourth argument in R10.
++    x64_mov_rr code (X64_RAX) (X64_RDI)
++    x64_mov_rr code (X64_RDI) (X64_RSI)
++    x64_mov_rr code (X64_RSI) (X64_RDX)
++    x64_mov_rr code (X64_RDX) (X64_RCX)
++    x64_mov_rr code (X64_R10) (X64_R8)
++    x64_mov_rr code (X64_R8) (X64_R9)
++    x64_syscall code
++    return 0
++  end
+   if bid == 249
+     // The address of a function (f, a, b, c) that calls f(a, b, c). It leaves its
+     // stack pointer in the thread's slot after active_alloc, for try_quit; the one
+diff --git a/tests/lang/kj_sys_call.ultra b/tests/lang/kj_sys_call.ultra
+new file mode 100644
+index 0000000..dba3911
+--- /dev/null
++++ b/tests/lang/kj_sys_call.ultra
+@@ -0,0 +1,47 @@
++// System calls (linux-x86_64).
++//   ultra test tests/lang/kj_sys_call.ultra
++
++fn zero_ended (s: bytes) -> i64 effects(read, write, alloc)
++  b = bytes_new(s.len + 1)
++  bytes_push(b, s)
++  bytes_push_u8(b, 0)
++  bytes_ptr(b)
++
++test an_answer_and_an_error
++  // getpid, and close of a file that is not open: EBADF.
++  a = sys_call(39, 0, 0, 0, 0, 0)
++  assert(a > 0)
++  assert_eq(sys_call(39, 0, 0, 0, 0, 0), a)
++  assert_eq(sys_call(3, 9999, 0, 0, 0, 0), -9)
++end
++
++test five_arguments_arrive_in_their_places
++  // linkat(AT_FDCWD, old, AT_FDCWD, new, 0), then lstat of both.
++  old = fmt "/tmp/ultra_kj_sys_{clock_ns}"
++  new = fmt "{old:s}_new"
++  assert_eq(file_write(old, fmt "hello"), 0)
++  assert_eq(sys_call(265, -100, zero_ended(old), -100, zero_ended(new), 0), 0)
++  assert_eq(sys_call(265, -100, zero_ended(old), -100, zero_ended(new), 0), -17)
++  // An unknown flag, the fifth argument, is refused.
++  assert_eq(sys_call(265, -100, zero_ended(old), -100, zero_ended(fmt "{new:s}2"), 1), -22)
++  p = buf_alloc(144)
++  q = buf_alloc(144)
++  assert_eq(sys_call(6, zero_ended(old), p, 0, 0, 0), 0)
++  assert_eq(sys_call(6, zero_ended(new), q, 0, 0, 0), 0)
++  assert_eq(ptr_read_i64(p, 8), ptr_read_i64(q, 8))
++  assert_eq(ptr_read_i64(p, 48), 5)
++  _ = path_remove(old)
++  _ = path_remove(new)
++end
++
++test what_is_in_registers_survives
++  s = 0
++  a = 3
++  b = 5
++  for i in 0..1000
++    c = i * a + b
++    r = sys_call(3, 9999, i, c, a, b)
++    s += c + r * a + i * b
++  end
++  assert_eq(s, 499500 * 8 + 1000 * 5 - 27 * 1000)
++end

@@ -61,6 +61,7 @@ cmp "$work/s2" "$work/s3" || { echo "bootstrap did not reach a fixed point" >&2;
 "$work/ultra" test tests/lang/kj_builtins.ultra --lib-dir lib >/dev/null
 "$work/ultra" test tests/lang/fn_refs_any_effect.ultra --lib-dir lib >/dev/null
 "$work/ultra" test tests/lang/kj_try.ultra --lib-dir lib >/dev/null
+"$work/ultra" test tests/lang/kj_sys_call.ultra --lib-dir lib >/dev/null
 mv -f "$work/ultra" "$tc/ultra"
 rm -f "$tc/commit"
 echo "$version" > "$tc/version"

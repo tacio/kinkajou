@@ -36,7 +36,7 @@ Cacilhas  null
 ## Build
 
 Linux x86-64. kinkajou needs a few things that Ultra does not offer, such as reading a file at a
-position, so it comes with three [small compiler patches](toolchain/README.md). `make` first bootstraps a
+position, so it comes with four [small compiler patches](toolchain/README.md). `make` first bootstraps a
 pinned and patched compiler into `.toolchain/` (it needs `curl` and `git`, checks the seed's SHA-256
 and that the bootstrap reaches a fixed point).
 
