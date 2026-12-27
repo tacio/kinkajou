@@ -57,7 +57,7 @@ may do.
 | | | |
 |---|---|---|
 | [#14](https://github.com/leostera/ultralang/issues/14) | kinkajou, and this page | closed with thanks |
-| [#167](https://github.com/leostera/ultralang/issues/167) | `thread_join` on Linux x86-64 leaves memory behind | open, with a fix on [our fork](https://github.com/tacio/ultralang/tree/x86-thread-join-leak) |
+| [#167](https://github.com/leostera/ultralang/issues/167) | `thread_join` on Linux x86-64 leaves memory behind | fixed on 2026-12-27 in [`08f5e9e`](https://github.com/leostera/ultralang/commit/08f5e9e993037f30ffd77ff38af2dc87a6d58d5e), for macOS x86-64 too; not in a release yet |
 | [#168](https://github.com/leostera/ultralang/issues/168) | let `ultra check` try a pure function on every input | open |
 
 Pull requests are off there. A change goes in as an issue that links to a branch on a fork.
@@ -159,7 +159,8 @@ prove that it is the one that was checked.*
 - `thread_spawn` asks for all six effects, "a worker can perform arbitrary effects". But it names the function, so it could
   ask for the effects of that one. As it is, `state` spreads to about 50 of our functions, up to `main`, and none has any.
 - `thread_join` on Linux x86-64 unmaps only the first 4 MB of what a thread used. After 40 threads with 8 MB each, 336 MB are
-  still there. ARM had the same until #148. Our workers never end, so kinkajou does not notice. Sent as #167.
+  still there. ARM had the same until #148. Our workers never end, so kinkajou does not notice. Sent as #167, and fixed
+  upstream after v0.89.
 - `path_stat` stops at a link, and says -3 for a link, a pipe and a device alike. For an open file there is nothing to ask.
   We took -3 for "no size", and so read everything behind a link as CSV, until we asked the open file with `sys_call`. A
   built-in such as `fd_stat`, or another number for links, would have shown us sooner.
