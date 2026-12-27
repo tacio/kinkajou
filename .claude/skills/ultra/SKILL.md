@@ -74,7 +74,8 @@ fn main () effects(read, write, alloc, io, trap)
   `call_ind` what all functions need whose address is taken. More than needed is allowed. Do not work them out by hand:
   write `effects(pure)` and run `tools/effects.py`, which asks the compiler and also updates the callers.
 - Ranges such as `fn rate (tier: 0..3) -> 0..12` are documentation: nothing enforces them, and `ultra check` accepts a
-  function that leaves its range. It only finds a division by zero. To rely on a range, test it yourself.
+  function that leaves its range. It only finds a division by zero. To rely on a range, test it yourself. After
+  v0.89 they are an error, except for registers and transactions, so do not add any outside `experiments/rules`.
 - There is one runtime type, the 64-bit integer. A struct, `vec`, `map` or `bytes` is a handle, so assignment shares
   and `==` compares addresses. Types tell the compiler what `.field` and `[i]` mean. It rejects one struct where
   another is expected, but an `i64` passes for anything, and anything for an `i64`. That is how kinkajou stores what a module

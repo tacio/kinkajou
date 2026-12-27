@@ -53,6 +53,18 @@ Unpack the source as above, without the patches, and build with `--lib-dir $W/sr
   `.toolchain/cache/seed`, and end with 127 when they find none, or 2 when they get our `ultra`, which takes other arguments.
 - What a README or a comment promises may not be there. Read the function: see `storage/wal` in `docs/ultra-notes.md`.
 
+## Sending something upstream
+
+Only when the user asks for it. `docs/ultra-notes.md` lists what was sent. Pull requests are off: push a branch to the fork
+`tacio/ultralang` and open an issue with a link to the diff and the lines to cherry-pick it.
+
+1. Work on a clone of the newest `main`, not on ours, and see that nobody has reported or fixed it.
+2. Add a test that fails without the change. Tests for one system ask for `native_image_target`: 4 is Linux on x86-64.
+3. Build stages 1 to 3 with and without the change. Then run the tests of `lib`, `tests/lang` and `tests/compiler` with both, and
+   compare. Use `ultra test`: `ultrac test` goes through C unless it gets `--native`, and so tests nothing of ours. Set
+   `ULTRA_ULTRAC` and `ULTRA_TEST_COMPILER` as above. One file per process, ten at a time, takes about two minutes.
+4. Say what was not run. The author works on macOS, so what we can add is Linux.
+
 ## Moving to a newer commit
 
 We are on v0.89, commit `553ab6b`, and moved there on 2026-12-25. `toolchain/README.md` says what we found when we last looked at

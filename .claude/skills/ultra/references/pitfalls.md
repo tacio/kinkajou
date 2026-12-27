@@ -39,7 +39,7 @@ kept. Every `fmt` makes a new `bytes`. `{{` and `}}` print braces.
 | overflow | wraps |
 | `1 << 64` | 1: only the low six bits of the count are used |
 | `>>` | keeps the sign; `ushr(a, n)` does not. `ult ule ugt uge` compare without sign |
-| `fn f (x: 0..10) -> 0..5` | neither range is enforced, and `ultra check` does not notice a result outside |
+| `fn f (x: 0..10) -> 0..5` | neither range is enforced, and `ultra check` does not notice a result outside. An error after v0.89 |
 | `"{x}"` for an `f64` | silent: prints its bits as a whole number |
 | `i64_from_f64(x)` | cuts off, stops at the largest and smallest `i64`, and gives 0 for NaN |
 
@@ -92,7 +92,8 @@ except `exit`, `end`, `if`, `match` and `use`.
   a query: it opens the file before it asks for memory.
 - Memory from `mem_map` is untouched. A page that is read before it is written costs two page faults, which made
   grouping by a hash table 20 % slower: touch such memory at once, as `slots_new` does.
-- `thread_join` returns the result of the thread and unmaps its heap: `bytes`, structs and vectors made there are gone.
+- `thread_join` returns the result of the thread and unmaps its heap: `bytes`, structs and vectors made there are gone. But only
+  the first 4 MB go back to the system. What a thread used beyond that stays, so do not start threads in a loop.
 
 ## Files, time, tools
 

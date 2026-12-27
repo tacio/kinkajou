@@ -542,6 +542,28 @@ fn main ()
   println "{a} {b} {c}"
   exit(0)
 
+=== a_joined_thread_leaves_memory_behind
+out 7 1
+fn work (size)
+  data = buf_alloc(size)
+  mem_set(data, 7, size)
+  ptr_read_u8(data, 300)
+fn pages () -> i64
+  t = file_read("/proc/self/statm")
+  n = 0
+  i = 0
+  while t[i] >= '0' && t[i] <= '9'
+    n = n * 10 + t[i] - '0'
+    i += 1
+  end
+  n
+fn main ()
+  a = thread_join(thread_spawn(work, 8 << 20))
+  before = pages()
+  for i in 0..10; a = thread_join(thread_spawn(work, 8 << 20)); end
+  println "{a} {pages() - before >= 10 * 2048}"
+  exit(0)
+
 === path_stat_does_not_follow_links
 out -2 -3 -3 -1
 fn main ()

@@ -67,6 +67,7 @@ end
 - `effects(pure)` is checked by Ultra: the rule depends on its inputs and nothing else. A rule that divides needs
   `effects(trap)`.
 - One to three parameters. They need ranges, and the check tries all combinations, so two large amounts are too many.
+- This needs the pinned UltraLang, v0.89. Later versions refuse ranges in a function, see the [roadmap](../../ROADMAP.md).
 
 ## What it showed
 

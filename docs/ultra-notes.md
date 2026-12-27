@@ -36,17 +36,31 @@ We moved from a commit of 2026-12-24 to v0.89 of the next day. Better for us:
 
 ### And since then
 
-We looked at `8aa3749` of 2026-12-26, 312 commits later, without moving to it. Some of what this page asks for is there:
+We looked at `0297c2b` of 2026-12-27, 387 commits later, without moving to it. Much of what this page asks for is there:
 
-- **The declared range of a result is checked when compiling.** Our commission rule passes, and with a rate of 151 instead of
-  150 it is refused: "return interval outside declared range [50,151]". So is a constant argument out of range. The
-  analysis looks at intervals only, so it also refuses `fn f (x: 0..100) -> 0..2500` with `x * (100 - x)`, which is correct.
-  An argument that is known only at run time is not checked.
-- One error names every function whose effects have to change, and what to write there. That settles the second point under
-  [Declaring effects](#declaring-effects).
+- One error names every function whose effects have to change, and what to write there. Effects also have an order, so
+  `effects(io)` includes reading, writing and allocating. That settles most of [Declaring effects](#declaring-effects).
 - `"{x}"` prints an `f64`, `==` compares text, and a struct is refused where an `i64` is declared.
+- Two structs can name each other, and `sleep_us` is gone from the specification.
 
-Still as below: `call_ind` with too few arguments, `b[i]` out of range, `sleep_us`, and what references may do.
+One thing went the other way. **A range on a function is an error now.** For a day the compiler checked the declared range of a
+result, by intervals, and refused our commission rule with a rate of 151 instead of 150. Then ranges were taken out of
+everything but registers and transactions, since no program used them
+([RFD 0064](https://github.com/leostera/ultralang/blob/main/docs/rfds/RFD0064-ranges-belong-to-the-model.md)). We do, see
+[below](#a-direction-to-suggest).
+
+Still as below: `call_ind` with too few arguments, `b[i]` out of range, what `path_stat` says of links, and what references
+may do.
+
+### What we sent
+
+| | | |
+|---|---|---|
+| [#14](https://github.com/leostera/ultralang/issues/14) | kinkajou, and this page | closed with thanks |
+| [#167](https://github.com/leostera/ultralang/issues/167) | `thread_join` on Linux x86-64 leaves memory behind | open, with a fix on [our fork](https://github.com/tacio/ultralang/tree/x86-thread-join-leak) |
+| [#168](https://github.com/leostera/ultralang/issues/168) | let `ultra check` try a pure function on every input | open |
+
+Pull requests are off there. A change goes in as an issue that links to a branch on a fork.
 
 ## Mistakes that pass in silence
 
@@ -64,7 +78,7 @@ these cost us time because nothing was said.
 | using memory of a thread after `thread_join` | a crash, far from the cause |
 | `b[i]` out of range, for `bytes` | 0, while a `vec` ends the program |
 
-For ranges, see the next section. For the rest a warning, or a `--strict` mode, would do.
+For ranges, see [below](#a-direction-to-suggest). For the rest a warning, or a `--strict` mode, would do.
 
 ## Allocators
 
@@ -91,9 +105,9 @@ of Ultra, and next to nothing in the engine itself, speaks for the design. What 
 
 ## A direction to suggest
 
-**Let `ultra check` prove what a `fn` says about itself.** The syntax is there: `fn rate (tier: 0..3, cents: 0..1000000)
+**Let `ultra check` prove what a `fn` says about itself.** v0.89 has the syntax: `fn rate (tier: 0..3, cents: 0..1000000)
 -> 0..150 effects(pure)` is a complete claim over a finite set of inputs. The effects are checked, and so is a division by
-zero, but not the range. Our [prototype](../experiments/rules/README.md) tries every input with the compiled function and
+zero, but not the range. Newer versions refuse the syntax, as said above. Our [prototype](../experiments/rules/README.md) tries every input with the compiled function and
 reports the first that breaks the range, or a promise:
 
 ```
@@ -110,10 +124,14 @@ end
 | small changes to a rule | 17 of 40 found by promises, 40 of 40 with five worked examples as well |
 | a real surprise | a "raise" from 8 to 9 % between 700 and 900 paid less from 800 on |
 
-The compiler could do better than we can: its new range analysis might settle many cases without trying them, which is
-what rules with two large amounts would need. Three parts would make it whole:
+The model checker, where ranges still are, does not do this. It stops after 256 combinations of the arguments of a transaction,
+whatever `--max-param-domain` says, and tries six values of each without that option. It does say `exhaustive:false` then.
 
-- `ultra check` tries, or proves, the declared range of every pure function, and says how much it covered;
+Three parts would make it whole. The first is [#168](https://github.com/leostera/ultralang/issues/168):
+
+- a type can have a range, which its constructor checks, and `ultra check` tries every input of a pure function over such
+  types, and says how much it covered. The nominal types of
+  [RFD 0069](https://github.com/leostera/ultralang/blob/main/docs/rfds/RFD0069-zero-cost-nominal-types.md) would be a good place;
 - promises and examples have a place in the language, not in comments as in our prototype;
 - **`ultra verify BINARY`**: pull, rebuild, compare. One command for something we have not seen anywhere else.
 
@@ -140,6 +158,8 @@ prove that it is the one that was checked.*
 
 - `thread_spawn` asks for all six effects, "a worker can perform arbitrary effects". But it names the function, so it could
   ask for the effects of that one. As it is, `state` spreads to about 50 of our functions, up to `main`, and none has any.
+- `thread_join` on Linux x86-64 unmaps only the first 4 MB of what a thread used. After 40 threads with 8 MB each, 336 MB are
+  still there. ARM had the same until #148. Our workers never end, so kinkajou does not notice. Sent as #167.
 - `path_stat` stops at a link, and says -3 for a link, a pipe and a device alike. For an open file there is nothing to ask.
   We took -3 for "no size", and so read everything behind a link as CSV, until we asked the open file with `sys_call`. A
   built-in such as `fd_stat`, or another number for links, would have shown us sooner.

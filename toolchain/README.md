@@ -61,18 +61,23 @@ and fails with it (`0002`).
 
 Upstream changes by the hour. [references/compiler.md](../.claude/skills/ultra/references/compiler.md) of the `ultra`
 skill says how to try a newer version. The commits we tried from `1fb31ad` to `17bf75b`, both of 2026-12-24, could not build
-themselves on Linux x86-64. v0.88.2, v0.89, `4d2d91f` of 2026-12-25 and `8aa3749` of 2026-12-26 can.
+themselves on Linux x86-64. v0.88.2, v0.89, `4d2d91f` of 2026-12-25, `8aa3749` of 2026-12-26 and `0297c2b` of 2026-12-27 can.
 
-On 2026-12-26 we looked at `8aa3749`, 312 commits after v0.89, and stayed. There was no release since; the code generator had
-a new register allocator and optimizer, a day old, with several fixes for wrong code right after it; patches `0001` and
-`0002` conflict; and 13 of the 77 facts about the language had changed. What the move will take:
+On 2026-12-27 we looked at `0297c2b`, 387 commits after v0.89, and stayed. There was no release since; the code generator had
+a new register allocator and optimizer, two days old, with several fixes for wrong code right after it; all four patches
+conflict; and 24 of 87 facts about the language had changed. What the move will take:
 
-- `mod`, `sel`, `str_eq`, `vec_len x` and `#` comments are gone. `ultra tidy` rewrites most of that.
+- `mod`, `sel`, `str_eq`, `sizeof`, `offsetof`, `vec_len x` and `#` comments are gone. `ultra tidy` rewrites most of that.
+- A range on a function is an error. The engine has none, but the rules of the [prototype](../experiments/rules/README.md) do.
 - A variable or a parameter that is declared `i64` no longer takes a struct. Without a type it does, and so does a field,
   which is what kinkajou mostly uses to hand things through layers that must not know their type.
-- `0001` and `0002` have to be redone by hand. All four are still needed.
+  [#160](https://github.com/leostera/ultralang/issues/160) wants to end that for fields too, except through `ptr_cast`.
+- A plain `vec` holds only numbers. What holds text or structs has to say so, as `Vec<T>`.
+- All four patches have to be redone by hand, and all are still needed.
+- Look at [#147](https://github.com/leostera/ultralang/issues/147) first: a division by zero, which gives 0 today, may end the
+  program instead. Nobody has checked whether kinkajou relies on the 0.
 
-Worth it for ranges that are checked, effects that are all reported at once, `==` for text, and floats that print.
+Worth it for effects that are all reported at once, `==` for text, structs that name each other, and floats that print.
 **Move with the next release, and before milestone 0.5.**
 
 [docs/ultra-notes.md](../docs/ultra-notes.md) has what we would like to show the author.

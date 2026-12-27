@@ -54,9 +54,10 @@ about it is in [docs/ultra-notes.md](docs/ultra-notes.md).
 
 ### 0.5 Rules
 
-- [ ] First move to the next release of UltraLang. Since v0.89 its compiler refuses a function whose result may leave its
-      declared range, without trying any input. That is a part of what this milestone needs, see the
-      [notes](docs/ultra-notes.md#a-direction-to-suggest).
+- [ ] First move to the next release of UltraLang, because what a rule can look like depends on it. The prototype writes
+      `tier: 0..2` in a function, which is an error since 2026-12-27: only the model checker still has ranges. We have asked for
+      them, and for a check on every input, in [#168](https://github.com/leostera/ultralang/issues/168). Without them `kj` reads
+      the ranges itself, as the prototype already does, and has to take them out before it compiles a rule.
 - [ ] A rule is a pure Ultra function in a file of its own. The same compiled code is checked and run on the data.
 - [ ] `kj check` tries every allowed input against the promises in the file, such as *a larger sale never earns less*, and
       the worked examples, such as *gold, 800.00 gives 120*. It reports the smallest input that breaks one.
