@@ -10,7 +10,7 @@ skill can run against another compiler, see [Keeping this up to date](#keeping-t
 
 ## What works well
 
-- **A whole query engine in Ultra.** 16,000 lines, 64 modules, no dependencies: decompression, Parquet, Arrow,
+- **A whole query engine in Ultra.** 16,500 lines, 65 modules, no dependencies: decompression, Parquet, Arrow,
   geometry, a thread pool, a query language. It builds in half a second to 480 KB, and queries that stream over CSV are
   about level with Polars.
 - **A binary that proves where it came from.** `ultra pull`, build, compare: byte-identical, with nothing but the
@@ -131,7 +131,7 @@ prove that it is the one that was checked.*
 | high half of a product, `clz`, `ctz` | exact decimals, decompression | our patch |
 | memory from the system, and back | allocators, see above | our patch |
 | a way out of a deep call | running out of memory in a library, see above | our patch |
-| any other system call | replacing a file safely: flush it, keep its permissions, follow a link. And the reason of an error, which `io_write` and `path_rename` keep to themselves | our patch: `sys_call(nr, a, b, c, d, e)`, eleven lines for x86-64. With it, we could do without `io_pread`, `mem_map` and `mem_unmap` |
+| any other system call | replacing a file safely: flush it, keep its permissions, follow a link. Asking an open file for its size. And the reason of an error, which `io_write` and `path_rename` keep to themselves | our patch: `sys_call(nr, a, b, c, d, e)`, eleven lines for x86-64. With it, we could do without `io_pread`, `mem_map` and `mem_unmap` |
 | a futex, or a sleep | idle threads wait on an empty poll. `sleep_us` is in the specification, but does not compile | no |
 | fast search for short text | separators, `contains` | `mem_find` with two bytes is 16 times slower than `mem_find_u8` |
 | printing an `f64` | `"{x}"` shows the bits as a whole number, and there is no hint for floats | no |
@@ -140,6 +140,12 @@ prove that it is the one that was checked.*
 
 - `thread_spawn` asks for all six effects, "a worker can perform arbitrary effects". But it names the function, so it could
   ask for the effects of that one. As it is, `state` spreads to about 50 of our functions, up to `main`, and none has any.
+- `path_stat` stops at a link, and says -3 for a link, a pipe and a device alike. For an open file there is nothing to ask.
+  We took -3 for "no size", and so read everything behind a link as CSV, until we asked the open file with `sys_call`. A
+  built-in such as `fd_stat`, or another number for links, would have shown us sooner.
+- `storage/wal` calls itself crash-safe, but `wal_save_file` uses `file_write`, which empties the old file and does not flush
+  the new one. If the program dies in between, the whole log is gone. Appending, or a new file that is flushed and then
+  renamed, would keep the promise. Still so in `e806cf4` of 2026-12-27.
 - Two structs cannot name each other, because a type has to be declared before it is used. A pool that knows its workers,
   who know their pool, has to leave one side untyped.
 - `ultra build` refuses to replace a file. We delete the old one first; `--force` would be nicer.

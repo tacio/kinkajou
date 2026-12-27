@@ -111,7 +111,7 @@ Neither is decided, and neither comes before what it builds on.
 - **Rules on a stream**, after 0.5 and real pipes: one process that keeps running totals and saves its state, so that the
   rule that was checked runs on live events and on history alike, and a replay of March gives the number of March. One
   process per partition; spreading the work is left to Kafka or whatever feeds it. It also needs a more mature Ultra: in
-  v0.89, saved state is limited to plain numbers, its write-ahead log is written whole every time, and there is no sleep.
+  v0.89, saved state is limited to plain numbers, and saving its write-ahead log empties the old one first, without a flush.
 - **Reading [Vortex](https://github.com/vortex-data/vortex)**, after 0.7. Much of its appeal is working on data that is
   still compressed, and kinkajou turns every value into eight bytes first. The oldest stable edition of the format has 23
   encodings of arrays, and its C library would be our first dependency. Until then, convert to Arrow or Parquet.

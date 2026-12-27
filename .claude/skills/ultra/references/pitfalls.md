@@ -99,12 +99,17 @@ except `exit`, `end`, `if`, `match` and `use`.
 - `fd_open(path, 1)` neither creates the file nor empties it. The second argument goes to the system as it is, so
   `0x241` does both, with permissions 0644.
 - A file that somebody may need complete is written with `base/draft`, not in its place.
-- `path_stat` does not follow links: a link is -3, like a pipe or a device. A folder is -2, and nothing there is -1.
+- `path_stat` does not follow links: a link is -3, like a pipe or a device. A folder is -2, and nothing there is -1. To learn
+  what a file is that will be read, open it and ask `fd_size` in `base/draft`.
+- A pipe can have a name, such as `/dev/stdin` or `<(...)` of the shell, and be opened again, but what was read is gone. So
+  `src_open` reads whatever has no size whole, once.
 - `io_write`, `fd_open` and the `path_*` functions do not say why they failed. `sys_call(nr, a, b, c, d, e)`, which is ours, returns
   the error as a negative number. It wants paths with a zero at the end: `path_z` in `base/draft`.
 - `arg_ptr(0)` is the first argument, not the program.
-- `sleep_us` is in the spec and does not compile. There is no futex. kinkajou sleeps in an empty poll, see `idle` in
-  `lib/kinkajou/core/pool.ultra`.
+- `sleep_us` is in the spec and does not compile. There is no futex. `net_poll_wait(net_poll_new(), fds, evs, ms)` waits;
+  kinkajou does that in `idle` in `lib/kinkajou/core/pool.ultra`.
+- A fiber is made without parentheses, `f = fiber_new gen 5`; `fiber_new(gen, 5)` is an error. `tcp_listen`, `tcp_accept` and
+  `net_poll_*` compile, `tcp_port` does not.
 - `ultra test` finds `./lib` of a parent directory, or set `ULTRA_LIB_PATH`.
 - A binary contains its source (`ultra pull`) without the comments, and builds again from it to the same bytes. Changing the
   text of a comment changes nothing; adding or removing a line does.

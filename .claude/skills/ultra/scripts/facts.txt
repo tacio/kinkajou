@@ -574,6 +574,67 @@ fn main ()
   sleep_us(10)
   exit(0)
 
+=== a_poll_with_a_timeout_waits
+out 0 1
+fn main ()
+  t = clock_ns()
+  r = net_poll_wait(net_poll_new(), buf_alloc(64), buf_alloc(64), 30)
+  println "{r} {clock_ns() - t >= 29000000}"
+  exit(0)
+
+=== a_fiber_is_made_without_parentheses
+out 1 1 0
+fiber gen (n) effects(read, write)
+  yield n
+  yield n + 1
+  n + 2
+end
+fn main ()
+  f = fiber_new gen 5
+  a = fiber_step(f)
+  b = fiber_step(f)
+  c = fiber_step(f)
+  println "{a} {b} {c}"
+  exit(0)
+
+=== fiber_new_as_a_call
+error fiber_new expects
+fiber gen (n) effects(read, write)
+  yield n
+  n + 2
+end
+fn main ()
+  f = fiber_new(gen, 5)
+  println "{f}"
+  exit(0)
+
+=== tcp_port_is_missing
+error undefined identifier
+fn main ()
+  s = tcp_listen(0)
+  p = tcp_port(s)
+  println "{p}"
+  exit(0)
+
+=== a_pipe_opened_again_goes_on
+out 2 3 0
+fn main ()
+  e = buf_alloc(8)
+  // pipe(e)
+  sys_call(22, e, 0, 0, 0, 0)
+  _ = io_write(ptr_read_i32(e, 4), "abcde")
+  io_close(ptr_read_i32(e, 4))
+  path = fmt "/dev/fd/{ptr_read_i32(e, 0)}"
+  b = buf_alloc(8)
+  f = fd_open(path, 0)
+  x = io_read(f, b, 2)
+  io_close(f)
+  g = fd_open(path, 0)
+  y = io_read(g, b, 8)
+  z = io_read(g, b, 8)
+  println "{x} {y} {z}"
+  exit(0)
+
 === directory_module
 out 42 42
 use ./sub

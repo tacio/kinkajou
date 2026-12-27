@@ -49,7 +49,8 @@ dropped as it is: locks stay locked and files open. [base/heap](../lib/kinkajou/
 `0004-system-calls.patch` adds `sys_call(nr, a, b, c, d, e)`: any system call of Linux, with up to five arguments, and what it
 answers. An error is a negative number, so unlike with `io_write` one can say what went wrong. It needs all six effects,
 because it may do anything, and passes addresses on unseen. [base/draft](../lib/kinkajou/base/draft.ultra) uses it to
-replace files safely, which takes a flush, permissions and links. `tests/lang/kj_sys_call.ultra` tests it.
+replace files safely, which takes a flush, permissions and links, and to ask an open file what it is.
+`tests/lang/kj_sys_call.ultra` tests it.
 
 ### A test that fails
 

@@ -44,6 +44,15 @@ its fixed point and the tests pass. Then:
 2. `make -j test`. A patch that only adds something must leave `./kj` identical: compare `sha256sum kj` before and after.
 3. Document the addition in `toolchain/README.md`.
 
+## Trying what else Ultra has
+
+The library of Ultra (`actor`, `fiber`, `storage`, `net`, `std/dst` and more) is not in `.toolchain`, so `use actor` is not found.
+Unpack the source as above, without the patches, and build with `--lib-dir $W/src/lib`. Before calling something broken:
+
+- Some of its tests start a compiler, named by `ULTRA_ULTRAC` and `ULTRA_TEST_COMPILER`. They want `ultrac`, which is
+  `.toolchain/cache/seed`, and end with 127 when they find none, or 2 when they get our `ultra`, which takes other arguments.
+- What a README or a comment promises may not be there. Read the function: see `storage/wal` in `docs/ultra-notes.md`.
+
 ## Moving to a newer commit
 
 We are on v0.89, commit `553ab6b`, and moved there on 2026-12-25. `toolchain/README.md` says what we found when we last looked at

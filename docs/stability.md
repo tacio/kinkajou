@@ -29,7 +29,7 @@ If something has to go, it works for one more minor version, with a note that sa
 
 | needed | today |
 |---|---|
-| **Right.** One million fuzz cases against the reference without a mismatch, on the commit that is released | 16,780, and 2,912 more that ran out of memory on purpose |
+| **Right.** One million fuzz cases against the reference without a mismatch, on the commit that is released | 16,741, and 2,931 more that ran out of memory on purpose |
 | **Right.** The same answer on any number of threads, sums of floats included | the last digit of a sum of floats may differ in rare cases |
 | **Robust.** One million damaged files of each format give an error or a result, never a crash | about 15,000 for all formats together |
 | **Robust.** A fuzzer guided by coverage has run on every decoder, so that hostile files can be allowed | no; do not feed it files from people you do not trust |

@@ -9,7 +9,7 @@ struct Src
   // `tys` may start out as a guess; set once every row has been looked at.
   known: i64
   size: i64
-  // A file is read through `fd`, standard input from memory. `fd` is closed when the
+  // A file is read through `fd`, a pipe or standard input from memory. `fd` is closed when the
   // query is done, and -1 while there is none.
   fd: i64
   mem: bytes

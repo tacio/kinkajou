@@ -42,7 +42,7 @@ and that the bootstrap reaches a fixed point).
 
 ```console
 $ make               # toolchain + ./kj
-$ make -j test       # module structure, unit tests, protocol model, 300 fuzz cases
+$ make -j test       # modules, unit tests, protocol models, output files, 300 fuzz cases
 $ make -j formats    # files and geometry against Arrow, Polars, DuckDB and GEOS (needs uv)
 $ make -j fuzz       # 20,000 fuzz cases
 ```
@@ -275,7 +275,7 @@ a 16-bit length, pointing into the read buffer until something has to keep them.
 
 - `tests/fuzz.py` generates random CSVs and pipelines and compares kinkajou byte for byte with a naive
   reference interpreter in Python, with block sizes down to one byte and 1 to 12 threads. A third of the cases have a
-  limit on memory. In the last full run 16,780 cases gave a result, without a mismatch, and 2,912 ran out of memory.
+  limit on memory. In the last full run 16,741 cases gave a result, without a mismatch, and 2,931 ran out of memory.
 - `tests/format_fuzz.py` writes random tables with PyArrow, Polars and DuckDB in random encodings, codecs and page
   layouts and compares what kinkajou reads; then the other way round, with kinkajou writing and the others reading.
   Filters on Parquet, where row groups are skipped, are compared with the same filters on Arrow, where none are.
