@@ -40,10 +40,11 @@ $(SHARDS:%=fuzz-%): kj
 	tests/fuzz.py ./kj --cases 2000
 
 # Against Arrow, Polars, DuckDB and GEOS, which uv fetches on the first run.
+# The same cases every time, or others with SEED=N.
 formats: format-fuzz geo-fuzz
 format-fuzz geo-fuzz: kj
 	@command -v uv >/dev/null || { echo "make formats needs uv (https://docs.astral.sh/uv/)"; exit 1; }
-	tests/$(subst -,_,$@).py ./kj
+	tests/$(subst -,_,$@).py ./kj $(if $(SEED),--seed $(SEED))
 
 bench: kj
 	bench/run.py ./kj

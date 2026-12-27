@@ -292,6 +292,10 @@ a 16-bit length, pointing into the read buffer until something has to keep them.
 - `models` has the protocol by which the thread pool hands out jobs, and the one by which it stops when a worker runs out of
   memory. `ultra check` goes through every interleaving. It checks the design, not the compiled code.
 
+GitHub runs `make test` for [every change](.github/workflows/test.yml), and `make fuzz` and `make formats`
+[every night](.github/workflows/nightly.yml) with new random cases. A failure prints its seed. `make formats` takes one as
+`SEED=N`, and without it tries the same cases every time.
+
 ## Benchmarks
 
 CSV, 5 million rows, 232 MB:
