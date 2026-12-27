@@ -54,7 +54,7 @@ fn main () effects(read, write, alloc, io, state, trap)
         usage()
         exit(0)
       "--version" =>
-        io_write(1, "kinkajou 0.2.0\n")
+        io_write(1, "kinkajou 0.4.0\n")
         exit(0)
       "--csv" => mode = Of.Csv
       "--json" => mode = Of.Json

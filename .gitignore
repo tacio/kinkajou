@@ -3,3 +3,4 @@
 /kj.new
 __pycache__/
 bench/data/
+dist/
