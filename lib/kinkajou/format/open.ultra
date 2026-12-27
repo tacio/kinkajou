@@ -11,12 +11,17 @@ use ./csv
 use ./geojson
 use ./parquet
 
-enum Fk { Csv, Parquet, Arrow, ArrowStream, GeoJson }
+// JsonList and JsonMark are JSON that kinkajou cannot read yet: an array of objects,
+// and any JSON after a byte order mark.
+enum Fk { Csv, Parquet, Arrow, ArrowStream, GeoJson, JsonList, JsonMark }
+
+// How much of a file `sniff` looks at.
+const HEAD = 4096
 
 // The first bytes tell the formats apart, whatever the file is called.
 fn sniff (s: Src) -> i64 effects(read, write, alloc, io)
-  h = buf_alloc(16)
-  n = min(s.size, 8)
+  h = buf_alloc(HEAD)
+  n = min(s.size, HEAD)
   src_pread(s, h, n, 0)
   x = ptr_read_i64(h, 0)
   y = x & 0xFFFFFFFF
@@ -25,9 +30,18 @@ fn sniff (s: Src) -> i64 effects(read, write, alloc, io)
   if x == 0x31574F525241 && s.size > 8; return Fk.Arrow; end
   // A stream has no magic number, only the marker before the schema.
   if y == 0xFFFFFFFF && x >> 32 > 0; return Fk.ArrowStream; end
+  if (x & 0xFFFFFF) == 0xBFBBEF
+    return if json_starts(h + 3, n - 3) then Fk.JsonMark else Fk.Csv end
+  end
   // Nothing else that kinkajou reads starts with a brace.
-  if js_peek(js_new(h, n)) == '{'; return Fk.GeoJson; end
+  c = js_peek(js_new(h, n))
+  if c == '{'; return Fk.GeoJson; end
+  // A log may start with a bracket, and be too large to read whole just to find out.
+  if c == '[' && json_starts(h, n); return Fk.JsonList; end
   Fk.Csv
+
+fn json_later (c: Ctx, s: Src) -> i64 effects(read, write, alloc)
+  fail(c, fmt "{s.path:s} is JSON, which is not supported yet, except for GeoJSON")
 
 // Open the file of a scan and find out its columns: as a source to stream, or as a
 // frame when the format has to be read whole. Returns 0 on error.
@@ -48,6 +62,9 @@ fn src_open (c: Ctx, w: Worker, nd: Node) -> i64 effects(read, write, alloc, io,
   kind = sniff(s)
   if kind == Fk.Parquet; return pq_open(c, s); end
   if kind == Fk.Arrow || kind == Fk.ArrowStream; return ar_open(c, s, kind == Fk.Arrow); end
+  // As CSV these would give odd columns, and no error.
+  if kind == Fk.JsonList; return json_later(c, s); end
+  if kind == Fk.JsonMark; return fail(c, fmt "{s.path:s} is JSON with a byte order mark, which is not supported yet"); end
   if kind == Fk.GeoJson
     // Not with file_read: it would leave the file open when memory runs out.
     if piped == 0; s.mem = io_read_all(s.fd); end
@@ -56,6 +73,7 @@ fn src_open (c: Ctx, w: Worker, nd: Node) -> i64 effects(read, write, alloc, io,
       nd.frame = gj_open(c, w, s)
       return nd.frame != 0
     end
+    if json_starts(bytes_ptr(s.mem), s.mem.len); return json_later(c, s); end
     // Just a brace after all.
     if piped == 0; s.mem = 0; end
   end

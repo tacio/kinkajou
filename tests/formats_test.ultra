@@ -114,6 +114,30 @@ test geojson_in_and_out
   assert_eq(refuses(fmt "{{\"type\":\"Feature\",\"properties\":{{}},\"geometry\":{{\"type\":\"Point\",\"coordinates\":[1]}}}}", "feature 1 has an invalid geometry"), 1)
 end
 
+test other_json_is_refused_and_not_taken_for_csv
+  assert_eq(refuses(fmt "{{\"a\":1}}\n{{\"a\":2}}\n", "is JSON, which is not supported yet"), 1)
+  assert_eq(refuses(fmt "\n{{\n  \"a b\" : [1, 2]\n}}\n", "is JSON, which is not supported yet"), 1)
+  assert_eq(refuses(fmt "{{\"type\":\"Order\",\"a\":1}}\n", "is JSON, which is not supported yet"), 1)
+  assert_eq(refuses(fmt "{{}}\n{{\"a\":1}}\n", "is JSON, which is not supported yet"), 1)
+  // An array of objects.
+  assert_eq(refuses(fmt "[{{\"a\":1}},{{\"a\":2}}]", "is JSON, which is not supported yet"), 1)
+  assert_eq(refuses(fmt "[\n  {{\"a\": 1}},\n  {{\"a\": 2}}\n]\n", "is JSON, which is not supported yet"), 1)
+  assert_eq(refuses(fmt "[{{}}, {{\"a\":1}}]", "is JSON, which is not supported yet"), 1)
+  assert_eq(refuses(fmt "[]\n", "is JSON, which is not supported yet"), 1)
+  // After a byte order mark, GeoJSON as well.
+  mark = fmt "\xEF\xBB\xBF"
+  assert_eq(mark.len, 3)
+  assert_eq(refuses(fmt "{mark:s}{{\"a\":1}}\n", "is JSON with a byte order mark"), 1)
+  assert_eq(refuses(fmt "{mark:s}[{{\"a\":1}}]", "is JSON with a byte order mark"), 1)
+  assert_eq(refuses(fmt "{mark:s}{{\"type\":\"Feature\",\"properties\":{{}},\"geometry\":null}}", "is JSON with a byte order mark"), 1)
+  assert_eq(same(ask(fmt "{mark:s}{{id}},b\n1,2\n", fmt "head 5"), fmt "{{id}},b\n1,2\n"), 1)
+  // A brace or a bracket alone does not make it JSON.
+  assert_eq(same(ask(fmt "[id],b\n1,2\n", fmt "head 5"), fmt "[id],b\n1,2\n"), 1)
+  assert_eq(same(ask(fmt "[],b\n1,2\n", fmt "head 5"), fmt "[],b\n1,2\n"), 1)
+  assert_eq(same(ask(fmt "{{id}},b\n1,2\n", fmt "head 5"), fmt "{{id}},b\n1,2\n"), 1)
+  assert_eq(same(ask(fmt "{{}},b\n1,2\n", fmt "head 5"), fmt "{{}},b\n1,2\n"), 1)
+end
+
 test coordinate_systems_are_kept_and_compared
   c = kj_new(1)
   path = temp(fmt "{{\"type\":\"FeatureCollection\",\"crs\":{{\"type\":\"name\",\"properties\":{{\"name\":\"urn:ogc:def:crs:EPSG::31983\"}}}},\"features\":[{{\"type\":\"Feature\",\"properties\":{{}},\"geometry\":{{\"type\":\"Point\",\"coordinates\":[1,2]}}}}]}}", fmt ".geojson")

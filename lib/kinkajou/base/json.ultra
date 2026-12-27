@@ -151,6 +151,23 @@ fn js_unescape (b: bytes, p, n) effects(read, write, alloc)
   end
   0
 
+// Does p[0..n] start with a JSON object, or an array of them? A header of CSV may
+// begin with a brace or a bracket as well, but hardly with a quoted key and a colon
+// after it. The beginning of a file is enough, if the first key fits in it.
+fn json_starts (p, n) -> i64 effects(read, write, alloc)
+  j = js_new(p, n)
+  list = js_eat(j, '[')
+  if list && js_eat(j, ']'); return js_peek(j) == 0; end
+  if js_eat(j, '{') == 0; return 0; end
+  if js_eat(j, '}')
+    c = js_peek(j)
+    if list; return c == ',' || c == ']'; end
+    return c == 0 || c == '{'
+  end
+  if js_peek(j) != '"'; return 0; end
+  js_skip_str(j)
+  js_eat(j, ':')
+
 // The raw text of member `key`, a literal, of the object in p[0..n] as a view; 0
 // when there is none.
 fn json_get (p, n, key) -> i64 effects(read, write, alloc)

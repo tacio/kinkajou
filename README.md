@@ -110,6 +110,8 @@ What a file is follows from its content, not its name, also on standard input.
 - Types that kinkajou does not have are read as the nearest one: durations as seconds, times of day and UUIDs as
   text, enums and dictionaries as their values. Decimals keep 9 digits after the point. A column of integers that need more than 63 bits becomes text.
 - GeoJSON is read whole, by one thread. Nested properties become JSON text.
+- Of JSON only GeoJSON can be read yet. JSON lines, an array of objects, and any JSON after a byte order mark, GeoJSON
+  too, are an error.
 - Written Parquet and Arrow store decimals as decimals, times in milli-, micro- or nanoseconds, and geometry as WKB
   marked the way GeoParquet 1.1 and GeoArrow ask for.
 
