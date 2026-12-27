@@ -2,6 +2,8 @@
 
 *Named after the honey bear: small, quick, and strictly speaking not a bear.*
 
+![A kinkajou hangs from a branch by its tail and lifts one glowing cell out of a column of honeycomb.](docs/banner.jpg)
+
 [![test](https://github.com/tacio/kinkajou/actions/workflows/test.yml/badge.svg)](https://github.com/tacio/kinkajou/actions/workflows/test.yml)
 [![nightly](https://github.com/tacio/kinkajou/actions/workflows/nightly.yml/badge.svg)](https://github.com/tacio/kinkajou/actions/workflows/nightly.yml)
 

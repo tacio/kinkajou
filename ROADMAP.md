@@ -48,8 +48,8 @@ about it is in [docs/ultra-notes.md](docs/ultra-notes.md).
 
 - [x] The files that contributors expect; see [below](#open-to-others).
 - [x] CI: `make -j test` for every change, the full fuzz and format checks every night.
-- [ ] A release with checksums, which anyone can rebuild to the same bytes. All of it is ready, and
-      [docs/releasing.md](docs/releasing.md) says how; what is left is to publish 0.4.0.
+- [x] A [release](https://github.com/tacio/kinkajou/releases) with checksums, which anyone can
+      [rebuild to the same bytes](docs/releasing.md).
 - [x] The README is a front page. The language reference and the internals are in `docs/`.
 
 ### 0.5 Rules
