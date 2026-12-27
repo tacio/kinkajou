@@ -1,7 +1,7 @@
 # Stable, and ready for production
 
 These are two different things. **Stable** is a promise: what works today will work the same way tomorrow. **Ready for
-production** is evidence: it has been seen to hold up when things go wrong. Version 1.0 needs both. Version 0.2 is
+production** is evidence: it has been seen to hold up when things go wrong. Version 1.0 needs both. Version 0.4 is
 neither, and the tables say how far it is.
 
 ## Stable
@@ -21,9 +21,9 @@ If something has to go, it works for one more minor version, with a note that sa
 | needed | today |
 |---|---|
 | A collection of queries with their exact results. A change to one of them is a change of major version | the tests are close to it, but nothing marks them as promises |
-| Every sentence under "Semantics worth knowing" in the README has a test that fails without it | not checked |
-| A written proposal for each change to the language | no |
-| A changelog | no |
+| Every sentence under [Semantics worth knowing](language.md#semantics-worth-knowing) has a test that fails without it | not checked |
+| A written proposal for each change to the language | from 0.4 on; see [proposals](proposals/README.md) |
+| A changelog | [yes](../CHANGELOG.md) |
 
 ## Ready for production
 
@@ -38,7 +38,7 @@ If something has to go, it works for one more minor version, with a note that sa
 | **Killed halfway**, a query leaves the old output file or a complete new one | yes: `make test` stops it at chosen bytes of the output in every format, and 60 times at random. Where the file system has no files without a name, such as NFS and some overlays, a hidden `.kj-*.tmp` may stay behind. Flushed before it is renamed, so a power cut should do no harm either, but that is not tested |
 | **Long-lived.** One session runs queries for 24 hours without growing | 8,800 queries in one session, over all formats and with errors among them: 1.5 MB before and after, and no file left open. `make test` repeats a part of it. Not yet run for 24 hours |
 | **Fast enough to rely on.** No query is slower than in the release before, in several code layouts | measured by hand |
-| **Repeatable.** Anyone can build the released files and get the same bytes | yes, from any folder; there is no release yet |
+| **Repeatable.** Anyone can build the released files and get the same bytes | yes, from any folder: see [releasing](releasing.md). `make test` rebuilds `kj` from the source it carries |
 | **Free to use.** A license for kinkajou, and a compiler with one | yes: kinkajou is under Apache 2.0, UltraLang under MIT |
 | **Used.** Three people outside the project rely on it for something that matters to them | no |
 

@@ -8,7 +8,7 @@
 //     for i in 0..df.n; println "{kj_text(kj, df, i, 0):s} {kj_int(df, i, 1)}"; end
 //     kj_free(df)
 //
-// See README.md for the query language.
+// See docs/language.md for the query language.
 //
 // This module is the public API. The layers below it, each of which only knows the
 // ones before:

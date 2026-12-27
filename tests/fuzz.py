@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Differential fuzzer: random CSVs and random pipelines, kinkajou vs. a reference.
 
-The reference interpreter below follows README.md, not kinkajou's source: it works
+The reference interpreter below follows docs/language.md, not kinkajou's source: it works
 on rows of exact Fractions instead of columns of scaled integers, and on Python's
 floats and dates. Output must match byte for byte, at random block sizes and
 thread counts. A third of the cases run under a limit on memory, and may fail for that

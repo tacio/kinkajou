@@ -1,7 +1,7 @@
 # Roadmap
 
 Where kinkajou is going, and in what order. A milestone is finished when what it says is true, so there are no dates.
-Today it is version 0.2: it works and is well tested, but it is **not** ready for production. What that would take is
+Today it is version 0.4: it works and is well tested, but it is **not** ready for production. What that would take is
 in [docs/stability.md](docs/stability.md).
 
 ## What it is for
@@ -46,11 +46,11 @@ about it is in [docs/ultra-notes.md](docs/ultra-notes.md).
 
 ### 0.4 Public
 
-- [ ] The files that contributors expect; see [below](#open-to-others).
+- [x] The files that contributors expect; see [below](#open-to-others).
 - [x] CI: `make -j test` for every change, the full fuzz and format checks every night.
-- [ ] A release with checksums, which anyone can rebuild to the same bytes. The build already repeats exactly, from any
-      folder, as long as the compiler is given relative paths; `make` does that.
-- [ ] The README becomes a front page. The language reference and the internals move to `docs/`.
+- [ ] A release with checksums, which anyone can rebuild to the same bytes. All of it is ready, and
+      [docs/releasing.md](docs/releasing.md) says how; what is left is to publish 0.4.0.
+- [x] The README is a front page. The language reference and the internals are in `docs/`.
 
 ### 0.5 Rules
 
@@ -139,7 +139,7 @@ For developers:
 
 ## Benchmarks
 
-The ones in the README are ours: one machine, one data set. To add, with raw results and the script that made them:
+The [ones we have](docs/benchmarks.md) are ours: one machine, one data set. To add, with raw results and the script that made them:
 
 - [ ] TPC-H and ClickBench, always with the number of queries that kinkajou can express at all. That number is a
       better measure of progress than the times.
@@ -153,11 +153,12 @@ The ones in the README are ours: one machine, one data set. To add, with raw res
 The source is on GitHub. Before we invite anyone:
 
 - [x] A license: [Apache 2.0](LICENSE).
-- [ ] `CONTRIBUTING`: how to build and test, and what a change needs. `SECURITY`: today, do not feed it hostile files.
-      A changelog, and templates for issues.
-- [ ] A short written proposal for every change to the query language, since those are promises that last.
-- [ ] First tasks for newcomers. The table under "Adding to it" in the README names the places: a function, a format,
-      a kind of join.
+- [x] [CONTRIBUTING](CONTRIBUTING.md): how to build and test, and what a change needs. [SECURITY](SECURITY.md): today, do not
+      feed it hostile files. A [changelog](CHANGELOG.md), and templates for issues.
+- [x] A short written [proposal](docs/proposals/README.md) for every change to the query language, since those are promises
+      that last.
+- [x] [First tasks](CONTRIBUTING.md#first-tasks) for newcomers. The [table](docs/internals.md#adding-to-it) in the internals names the
+      places: a function, a format, a kind of join.
 
 ## Essays
 

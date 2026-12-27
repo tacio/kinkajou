@@ -1,0 +1,38 @@
+name: Something is wrong
+description: A wrong result, a crash, or an error that should not be one
+labels: [bug]
+body:
+  - type: textarea
+    id: query
+    attributes:
+      label: The query
+      description: The whole command, with its options.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: input
+    attributes:
+      label: The input
+      description: The fewest rows that still show it, or how to make them. Leave out anything private, since this is public.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What came out, and what you expected
+      description: With the messages. If another tool gives the right answer, say which.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: What `kj --version` prints, and the commit if you built it yourself.
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System
+      description: What `uname -srm` prints. Only needed for a crash or a problem with files.

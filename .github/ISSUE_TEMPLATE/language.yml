@@ -1,0 +1,25 @@
+name: Change to the language
+description: A verb, function, type or option, or a different result
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: >-
+        This is the start of a [proposal](https://github.com/tacio/kinkajou/blob/main/docs/proposals/README.md).
+        A real question about real data helps more than a finished design.
+  - type: textarea
+    id: need
+    attributes:
+      label: What do you want to ask of your data?
+    validations:
+      required: true
+  - type: textarea
+    id: today
+    attributes:
+      label: The best you can do today
+      description: With kj, or with another tool.
+  - type: textarea
+    id: change
+    attributes:
+      label: What could it look like?
+      description: The query, a small input and the output.

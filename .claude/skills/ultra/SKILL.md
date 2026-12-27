@@ -102,7 +102,7 @@ fn main () effects(read, write, alloc, io, trap)
 
 ## Working on kinkajou
 
-Read "How it works" in [README.md](../../../README.md) first: it has the layers, and a table of where to hook in a new
+Read [docs/internals.md](../../../docs/internals.md) first: it has the layers, and a table of where to hook in a new
 format, function, sink or kind of join.
 
 1. Put code in the lowest layer that can hold it. A lower layer never imports a higher one. When it has to call one, the

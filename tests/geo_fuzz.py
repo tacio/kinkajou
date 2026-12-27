@@ -261,7 +261,7 @@ def relations(kj, tmp, rnd, rows, scale, digits):
             a.within(b), a.contains(b), a.intersects(b), a.distance(b)
         except shapely.errors.GEOSException:
             continue  # GEOS gives up on a few nearly flat shapes
-        # Members of a collection are looked at one by one, see the README.
+        # Members of a collection are looked at one by one, see docs/language.md.
         if not many:
             agree(r["w"], a.within(b), lambda: exact_within(a, b), "within", *info)
             agree(r["c"], a.contains(b), lambda: exact_within(b, a), "contains", *info)
