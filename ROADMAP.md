@@ -76,9 +76,17 @@ What the [prototype](experiments/rules/README.md) taught us:
 
 ### 0.6 Expressive
 
-- [ ] First what comparing data needs: full and right joins, `union`, and the difference between two files.
+- [ ] First reading JSON lines, since orders and events often come that way. Nested objects become columns `a.b`, as in
+      Parquet; lists wait for 0.8.
+- [ ] And the rest of JSON that is refused today, so that it is not mistaken for CSV: an array of objects,
+      `[{"a": 1}, ...]`, as most web services answer, and JSON after a byte order mark, as some Windows programs write it,
+      GeoJSON included. `other_json_is_refused_and_not_taken_for_csv` in `tests/formats_test.ultra` has every case.
+- [ ] Then what comparing data needs: full and right joins, `union`, and the difference between two files.
+- [ ] Real pipes. Today standard input is read to its end before a query starts, and a result is complete before any of it
+      is written. With column types that are declared instead of guessed, a scan never has to start again, and rows can
+      come out as they come in.
 - [ ] Then regular expressions, standard deviation and quantiles, window functions, pivots, several files as one source,
-      reading JSON lines, and upper and lower case beyond ASCII.
+      and upper and lower case beyond ASCII.
 
 ### 0.7 Fast, and larger than memory
 
@@ -95,6 +103,18 @@ What the [prototype](experiments/rules/README.md) taught us:
 ### 1.0
 
 - [ ] Everything in [docs/stability.md](docs/stability.md) holds.
+
+### Later, maybe
+
+Neither is decided, and neither comes before what it builds on.
+
+- **Rules on a stream**, after 0.5 and real pipes: one process that keeps running totals and saves its state, so that the
+  rule that was checked runs on live events and on history alike, and a replay of March gives the number of March. One
+  process per partition; spreading the work is left to Kafka or whatever feeds it. It also needs a more mature Ultra: in
+  v0.89, saved state is limited to plain numbers, its write-ahead log is written whole every time, and there is no sleep.
+- **Reading [Vortex](https://github.com/vortex-data/vortex)**, after 0.7. Much of its appeal is working on data that is
+  still compressed, and kinkajou turns every value into eight bytes first. The oldest stable edition of the format has 23
+  encodings of arrays, and its C library would be our first dependency. Until then, convert to Arrow or Parquet.
 
 **Not planned:** a server, a cluster, transactions, a dialect of SQL.
 
