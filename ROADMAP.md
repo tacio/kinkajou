@@ -94,6 +94,12 @@ What the [prototype](experiments/rules/README.md) taught us:
 - [ ] Narrower cells and dictionary codes. On Parquet, grouping and sorting take about 3 times as long as in DuckDB, and
       eight bytes for every cell are the likely reason.
 - [ ] Sorts, groups and joins that spill to disk.
+- [ ] Win back what exact midpoints cost `within` and `contains`: about 21 % for polygons within areas of 200 corners, and
+      10 % for lines; points and `intersects` lost nothing. `locate_mid` in `geo/relate` compares exactly for every edge that
+      its first, rounded test cannot rule out. The idea: try the rounded midpoint first, and go exact only when it is
+      closer to an edge than the rounding could have moved it, which should be rare. Not tried yet, so profile first. The
+      answers must stay the same: the test `borders_that_all_but_coincide_are_told_apart`, and `make geo-fuzz` with
+      several seeds.
 
 ### 0.8 Reach
 

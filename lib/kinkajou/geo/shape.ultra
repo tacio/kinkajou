@@ -127,6 +127,33 @@ fn orient (g: Geo, ax, ay, bx, by, cx, cy) -> i64 effects(read, write)
   if k == 0; return 0; end
   if ptr_read_i64(e, (k - 1) << 3) < 0 then -1 else 1 end
 
+// The same for the point halfway between (x, y) and (u, v), which need not be a float. The determinant is
+// linear in that point, so the sum of those at both ends has its sign.
+fn orient_mid (g: Geo, ax, ay, bx, by, x, y, u, v) -> i64 effects(read, write)
+  l = fmul(fsub(ax, x), fsub(by, y))
+  r = fmul(fsub(ay, y), fsub(bx, x))
+  l2 = fmul(fsub(ax, u), fsub(by, v))
+  r2 = fmul(fsub(ay, v), fsub(bx, u))
+  d = fadd(fsub(l, r), fsub(l2, r2))
+  size = fadd(fadd(l & F_ABS, r & F_ABS), fadd(l2 & F_ABS, r2 & F_ABS))
+  // Twice the bound leaves room for the additions here.
+  if flt(fmul(fadd(ORIENT_ERR, ORIENT_ERR), size), d & F_ABS); return if d < 0 then -1 else 1 end; end
+  e = g.ex
+  m = NUL
+  k = 0
+  for i in 0..2
+    cx = if i then u else x end
+    cy = if i then v else y end
+    k = ex_mul(e, k, ax, by)
+    k = ex_mul(e, k, ax ^ m, cy)
+    k = ex_mul(e, k, cx ^ m, by)
+    k = ex_mul(e, k, ay ^ m, bx)
+    k = ex_mul(e, k, ay, cx)
+    k = ex_mul(e, k, cy, bx)
+  end
+  if k == 0; return 0; end
+  if ptr_read_i64(e, (k - 1) << 3) < 0 then -1 else 1 end
+
 // ---- decoding -------------------------------------------------------------
 
 fn shape_reset (s: Shape) effects(write)

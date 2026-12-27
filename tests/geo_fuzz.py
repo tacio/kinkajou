@@ -100,7 +100,7 @@ def edges(g):
     for p in shapely.get_parts(g):
         for r in ([p.exterior, *p.interiors] if p.geom_type == "Polygon" else [p]):
             c = [(Fraction(x), Fraction(y)) for x, y in r.coords]
-            out += list(zip(c, c[1:])) if len(c) > 1 else [(c[0], c[0])]
+            out += [(p, q) for p, q in zip(c, c[1:]) if p != q] or [(c[0], c[0])]
     return out
 
 

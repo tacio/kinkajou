@@ -77,10 +77,25 @@ test geometry_functions
   assert_eq(same(ask(p, fmt "select w = within(point(x, y), {g:s}), i = intersects({g:s}, point(x, y))"), fmt "w,i\ntrue,true\nfalse,false\nfalse,true\nfalse,true\nfalse,false\n"), 1)
 end
 
+test borders_that_all_but_coincide_are_told_apart
+  // Halfway along the first three, the nearest float is on the wrong side of the border. The fourth is a sliver
+  // in itself, and the last fills a hole.
+  t = fmt "a,b\n\"LINESTRING (1.3333333333333333 2.0, 0.6666666666666666 1.3333333333333333)\",\"POLYGON ((0.6666666666666666 1.6666666666666665, 0.0 0.6666666666666666, 2.0 2.6666666666666665, 0.6666666666666666 1.6666666666666665))\"\n\"LINESTRING (1.6666666666666665 0.6666666666666666, 2.0 1.0)\",\"POLYGON ((2.0 1.0, 1.0 2.0, 2.333333333333333 2.333333333333333, 2.6666666666666665 1.0, 1.3333333333333333 0.3333333333333333, 2.0 1.0))\"\n\"POLYGON ((0.3333333333333333 1.0, 0.0 1.3333333333333333, 1.6666666666666665 1.6666666666666665, 0.3333333333333333 1.0))\",\"POLYGON ((0.6666666666666666 0.6666666666666666, 0.0 1.3333333333333333, 0.3333333333333333 2.333333333333333, 2.0 1.6666666666666665, 0.6666666666666666 0.6666666666666666))\"\n\"POLYGON ((2.0 1.3333333333333333, 1.6666666666666665 1.0, 1.3333333333333333 0.6666666666666666, 2.0 1.3333333333333333))\",\"POLYGON ((2.0 1.3333333333333333, 1.6666666666666665 1.0, 1.3333333333333333 0.6666666666666666, 2.0 1.3333333333333333))\"\n\"POLYGON ((1 1, 2 1, 2 2, 1 2, 1 1))\",\"POLYGON ((0 0, 4 0, 4 3, 0 3, 0 0), (1 1, 2 1, 2 2, 1 2, 1 1))\"\n"
+  assert_eq(same(ask(t, fmt "select w = within(geom(a), geom(b)), c = contains(geom(b), geom(a))"), fmt "w,c\ntrue,true\nfalse,false\ntrue,true\ntrue,true\nfalse,false\n"), 1)
+end
+
 test distances_on_the_globe
   // A degree along the equator, and across the date line.
   assert_eq(same(ask(fmt "a,b\n0,1\n179.5,-179.5\n", fmt "select d = round(distance_m(point(a, 0), point(b, 0))), n = near(point(a, 0), point(b, 0), 111200)"), fmt "d,n\n111195,true\n111195,true\n"), 1)
   assert_eq(same(ask(fmt "x\n-9.14\n", fmt "select h = geohash(point(x, 38.72), 6)"), fmt "h\neycs20\n"), 1)
+end
+
+test a_line_may_change_parts_where_they_touch
+  // The box has a corner at (2, 6), halfway along an edge of the triangle.
+  m = fmt "geom(\"MULTIPOLYGON (((7 1, 1 5, 1 7, 7 1)), ((7 6, 7 8, 2 8, 2 6, 7 6)))\")"
+  t = fmt "w\n\"LINESTRING (5 6, 1 6)\"\n\"LINESTRING (5 6, 1 6, 4 3)\"\n\"LINESTRING (1 6, 3 7)\"\n\"LINESTRING (5 6, 0 6)\"\n\"POLYGON ((1 6, 4 6, 4 7, 1 6))\"\n"
+  // The third misses the corner, the fourth goes on too far, and an area does not fit through a point.
+  assert_eq(same(ask(t, fmt "select w = within(geom(w), {m:s}), c = contains({m:s}, geom(w))"), fmt "w,c\ntrue,true\ntrue,true\nfalse,false\nfalse,false\nfalse,false\n"), 1)
 end
 
 test a_spatial_join_finds_the_area_around_each_point

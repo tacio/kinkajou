@@ -1,7 +1,6 @@
 // geo/relate: how shapes relate: where a point is, whether they meet, whether one
 // covers the other. All of it comes down to `orient`, which is exact.
 
-use ../base/cell
 use ../base/flt
 use ./shape
 
@@ -51,7 +50,69 @@ fn locate (g: Geo, s: Shape, x, y) -> i64 effects(read, write)
   end
   if odd & 1 then 1 else -1 end
 
-// The same for points and lines, whose border is the ends of open lines.
+// Is the middle of a and b below c, at it or above it? -1, 0 or 1. s is a + b rounded, and r what that lost.
+fn mid_cmp (s, r, c) -> i64 effects(pure)
+  c = fadd(c, c)
+  if flt(s, c); return -1; end
+  if flt(c, s); return 1; end
+  flt(0, r) - flt(r, 0)
+
+// What a + b loses when it is rounded to s.
+fn sum_rest (a, b, s) -> i64 effects(pure)
+  z = fsub(s, a)
+  fadd(fsub(a, fsub(s, z)), fsub(b, z))
+
+// `locate` for the point halfway between (x, y) and (u, v) and an area. Rounding that point could put it on
+// the other side of a border close by. With `beside`, the point is on an edge that is not level, and the
+// question is whether the area lies to the right of it (1) or not (-1).
+fn locate_mid (g: Geo, s: Shape, x, y, u, v, beside) -> i64 effects(read, write)
+  sx = fadd(x, u)
+  sy = fadd(y, v)
+  rx = sum_rest(x, u, sx)
+  ry = sum_rest(y, v, sy)
+  mx = fmul(sx, F_HALF)
+  my = fmul(sy, F_HALF)
+  lo = 0
+  hi = s.n
+  if s.ns > 0
+    // An edge that spans the point also spans its rounded height.
+    k = shape_slab(s, s.ns, my)
+    lo = ptr_read_i64(s.off, k << 3)
+    hi = ptr_read_i64(s.off, (k + 1) << 3)
+  end
+  odd = 0
+  for j in lo..hi
+    q = s.ed + ((if s.ns > 0 then ptr_read_i64(s.idx, j << 3) else j end) << 5)
+    ax = ptr_read_i64(q, 0)
+    ay = ptr_read_i64(q, 8)
+    bx = ptr_read_i64(q, 16)
+    by = ptr_read_i64(q, 24)
+    // Most edges are clearly above, below or to the left. Rounding can make things equal, but never swaps them.
+    if feq(my, ay) == 0 && feq(my, by) == 0
+      if flt(my, ay) == flt(my, by) || flt(ax, mx) && flt(bx, mx); continue; end
+    end
+    // As in `edge_hit`.
+    ya = mid_cmp(sy, ry, ay)
+    yb = mid_cmp(sy, ry, by)
+    if ya == yb && ya != 0; continue; end
+    xa = mid_cmp(sx, rx, ax)
+    xb = mid_cmp(sx, rx, bx)
+    if (ya < 0) == (yb < 0)
+      on = xa == 0 && ya == 0 || xb == 0 && yb == 0 || ya == yb && (xa > 0) != (xb > 0)
+      if on && beside == 0; return 0; end
+      continue
+    end
+    if xa > 0 && xb > 0; continue; end
+    o = orient_mid(g, ax, ay, bx, by, x, y, u, v)
+    if o == 0
+      if beside; continue; end
+      return 0
+    end
+    odd += if ya < 0 then o < 0 else o > 0 end
+  end
+  if odd & 1 then 1 else -1 end
+
+// `locate` for points and lines, whose border is the ends of open lines.
 fn on_edges (g: Geo, s: Shape, x, y) -> i64 effects(read, write)
   hit = 0
   ends = 0
@@ -166,8 +227,8 @@ fn cut_add (g: Geo, x, y) effects(read, write, alloc)
     q = g.cuts + ((i - 1) << 4)
     px = ptr_read_i64(q, 0)
     py = ptr_read_i64(q, 8)
-    // On one line, further along means further away in both coordinates.
-    far = flt(fsub(x, ax) & F_ABS, fsub(px, ax) & F_ABS) || flt(fsub(y, ay) & F_ABS, fsub(py, ay) & F_ABS)
+    // Both are on the same side of the start: the nearer one lies between it and the other.
+    far = fle(ax, x) && flt(x, px) || fle(x, ax) && flt(px, x) || fle(ay, y) && flt(y, py) || fle(y, ay) && flt(py, y)
     if far == 0; break; end
     ptr_write_i64(q, 16, px)
     ptr_write_i64(q, 24, py)
@@ -176,6 +237,18 @@ fn cut_add (g: Geo, x, y) effects(read, write, alloc)
   ptr_write_i64(g.cuts, i << 4, x)
   ptr_write_i64(g.cuts, (i << 4) + 8, y)
   g.ncut = g.ncut + 1
+  0
+
+// Is there a corner of b where the edges at p and q cross? Then another part of b touches q there, and p may
+// go from one part straight into the other. lo..hi are the edges of b near p.
+fn corner_at (g: Geo, p, q, b: Shape, lo, hi) -> i64 effects(read, write)
+  for j in lo..hi
+    e = b.ed + ((if b.ns > 0 then ptr_read_i64(b.idx, j << 3) else j end) << 5)
+    x = ptr_read_i64(e, 0)
+    y = ptr_read_i64(e, 8)
+    if point_on(g, ptr_read_i64(p, 0), ptr_read_i64(p, 8), ptr_read_i64(p, 16), ptr_read_i64(p, 24), x, y) == 0; continue; end
+    if point_on(g, ptr_read_i64(q, 0), ptr_read_i64(q, 8), ptr_read_i64(q, 16), ptr_read_i64(q, 24), x, y); return 1; end
+  end
   0
 
 // How edge p runs through area b: -1 when some of it is outside, 1 when some of
@@ -202,7 +275,10 @@ fn edge_in (g: Geo, p, b: Shape, any) -> i64 effects(read, write, alloc)
   for j in lo..hi
     q = b.ed + ((if b.ns > 0 then ptr_read_i64(b.idx, j << 3) else j end) << 5)
     c = cross(g, p, q)
-    if c == 2; return if any then 1 else -1 end; end
+    if c == 2
+      if any; return 1; end
+      if corner_at(g, p, q, b, lo, hi) == 0; return -1; end
+    end
     if c == 1
       cx = ptr_read_i64(q, 0)
       cy = ptr_read_i64(q, 8)
@@ -233,7 +309,7 @@ fn edge_in (g: Geo, p, b: Shape, any) -> i64 effects(read, write, alloc)
       end
     end
     if along; continue; end
-    r = locate(g, b, fmul(fadd(x, u), F_HALF), fmul(fadd(y, v), F_HALF))
+    r = locate_mid(g, b, x, y, u, v, 0)
     if r > 0
       inside = 1
       if any; return 1; end
@@ -279,62 +355,23 @@ fn edge_on_lines (g: Geo, p, b: Shape) -> i64 effects(read, write)
   end
   0
 
-// A point strictly inside polygon path range lo..hi of a: halfway across the
-// widest gap on a horizontal line that avoids the corners.
-fn inner_point (g: Geo, a: Shape, lo, hi) -> i64 effects(read, write)
-  e0 = ptr_read_i64(a.ps, lo << 3)
-  e1 = if hi < a.np then ptr_read_i64(a.ps, hi << 3) else a.n end
-  y0 = F_INF
-  y1 = F_INF ^ NUL
+// The border of a polygon, edges e0..e1 of a, lies wholly on that of b. Do both have their inside on the same side of it?
+fn same_side (g: Geo, a: Shape, e0, e1, b: Shape) -> i64 effects(read, write, alloc)
   for i in e0..e1
-    y0 = f_min(y0, ptr_read_i64(a.ed, (i << 5) + 8))
-    y1 = f_max(y1, ptr_read_i64(a.ed, (i << 5) + 8))
-  end
-  mid = fmul(fadd(y0, y1), F_HALF)
-  // The corners just below and above the middle.
-  lowy = y0
-  high = y1
-  for i in e0..e1
-    y = ptr_read_i64(a.ed, (i << 5) + 8)
-    if fle(y, mid); lowy = f_max(lowy, y); else high = f_min(high, y); end
-  end
-  y = fmul(fadd(lowy, high), F_HALF)
-  g.ncut = 0
-  best = 0
-  // Crossings in ascending order, by repeated selection: inner points are only
-  // needed for polygons whose whole border lies on another's.
-  prev = F_INF ^ NUL
-  left = 0
-  open = 0
-  while 1
-    nx = F_INF
-    times = 0
-    for i in e0..e1
-      q = a.ed + (i << 5)
-      ay = ptr_read_i64(q, 8)
-      by = ptr_read_i64(q, 24)
-      if flt(y, ay) == flt(y, by); continue; end
-      ax = ptr_read_i64(q, 0)
-      x = fadd(ax, fmul(fsub(ptr_read_i64(q, 16), ax), fdiv(fsub(y, ay), fsub(by, ay))))
-      if flt(prev, x)
-        if feq(x, nx); times += 1
-        elif flt(x, nx)
-          nx = x
-          times = 1
-        end
-      end
+    p = a.ed + (i << 5)
+    if feq(ptr_read_i64(p, 8), ptr_read_i64(p, 24)); continue; end
+    edge_in(g, p, b, 0)
+    for j in 0..g.ncut - 1
+      c = g.cuts + (j << 4)
+      x = ptr_read_i64(c, 0)
+      y = ptr_read_i64(c, 8)
+      u = ptr_read_i64(c, 16)
+      v = ptr_read_i64(c, 24)
+      if feq(x, u) && feq(y, v); continue; end
+      return locate_mid(g, a, x, y, u, v, 1) == locate_mid(g, b, x, y, u, v, 1)
     end
-    if nx == F_INF; break; end
-    if open && flt(best, fsub(nx, left))
-      best = fsub(nx, left)
-      g.bx = fmul(fadd(left, nx), F_HALF)
-    end
-    if times & 1; open = 1 - open; end
-    left = nx
-    prev = nx
   end
-  g.by = y
-  flt(0, best)
+  1
 
 // -1 when part of a is outside b; 1 when a is within b; 0 when a is covered by b
 // but only touches its border, which does not count as within.
@@ -374,9 +411,7 @@ fn covered (g: Geo, a: Shape, b: Shape) -> i64 effects(read, write, alloc)
     end
     if a.dim == 2 && inside == 0
       // The border of this polygon lies wholly on b's: it may be a hole of b.
-      if inner_point(g, a, k, m)
-        if locate(g, b, g.bx, g.by) < 0; return -1; end
-      end
+      if same_side(g, a, e0, e1, b) == 0; return -1; end
       inside = 1
     end
     any |= inside

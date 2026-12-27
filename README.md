@@ -280,7 +280,9 @@ a 16-bit length, pointing into the read buffer until something has to keep them.
   layouts and compares what kinkajou reads; then the other way round, with kinkajou writing and the others reading.
   Filters on Parquet, where row groups are skipped, are compared with the same filters on Arrow, where none are.
 - `tests/geo_fuzz.py` compares predicates, measures and spatial joins with GEOS on shapes that like to touch,
-  overlap and degenerate. Where the two disagree, exact rational arithmetic decides; so far always for kinkajou.
+  overlap and degenerate. Where the two disagree, exact rational arithmetic decides. It found
+  `within` and `contains` wrong twice: for a line that changes parts of a multipolygon where they touch, and for borders less
+  than a rounding error apart. Both are fixed, and no case is known where kinkajou is wrong.
 - About 15,000 files with random damage gave an error or a result, never a crash. That is a test of robustness, not a
   security audit: do not feed kinkajou hostile files where that matters.
 - `tests/*.ultra` are unit and end-to-end tests. `memory_test` raises the limit on memory in small steps until a query
