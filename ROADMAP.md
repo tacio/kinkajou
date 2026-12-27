@@ -47,7 +47,7 @@ about it is in [docs/ultra-notes.md](docs/ultra-notes.md).
 ### 0.4 Public
 
 - [ ] The files that contributors expect; see [below](#open-to-others).
-- [ ] CI: `make -j test` for every change, the full fuzz and format checks every night.
+- [x] CI: `make -j test` for every change, the full fuzz and format checks every night.
 - [ ] A release with checksums, which anyone can rebuild to the same bytes. The build already repeats exactly, from any
       folder, as long as the compiler is given relative paths; `make` does that.
 - [ ] The README becomes a front page. The language reference and the internals move to `docs/`.
