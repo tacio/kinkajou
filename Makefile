@@ -11,7 +11,7 @@ $(ULTRA): toolchain/build.sh $(wildcard toolchain/*.patch)
 	@touch $@
 
 # The parts of `test`, `fuzz` and `formats` do not depend on each other: use make -j.
-UNIT := num_test heap_test draft_test kinkajou_test formats_test session_test memory_test
+UNIT := num_test heap_test draft_test kinkajou_test formats_test source_test session_test memory_test
 SHARDS := 1 2 3 4 5 6 7 8 9 10
 
 .PHONY: test modules model $(UNIT) fuzz-quick fuzz $(SHARDS:%=fuzz-%) save-test formats format-fuzz geo-fuzz bench clean

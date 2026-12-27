@@ -1,5 +1,6 @@
 // format/open: which reader a file is for.
 
+use ../base/draft
 use ../base/json
 use ../base/mem
 use ../core/ctx
@@ -45,20 +46,26 @@ fn json_later (c: Ctx, s: Src) -> i64 effects(read, write, alloc)
 
 // Open the file of a scan and find out its columns: as a source to stream, or as a
 // frame when the format has to be read whole. Returns 0 on error.
-fn src_open (c: Ctx, w: Worker, nd: Node) -> i64 effects(read, write, alloc, io, trap)
+fn src_open (c: Ctx, w: Worker, nd: Node) -> i64 effects(read, write, alloc, io, state, trap)
   s = src_new(nd.path)
   nd.src = s
   vec_push(c.srcs, s)
   piped = str_eq(s.path, "-")
   if piped
     s.mem = io_read_all(0)
-    s.size = s.mem.len
   else
-    s.size = path_stat(s.path)
-    if s.size == -2; return fail(c, fmt "{s.path:s} is a directory"); end
     s.fd = fd_open(s.path, 0)
     if s.fd < 0; return fail(c, fmt "cannot open {s.path:s}"); end
+    s.size = fd_size(s.fd)
+    if s.size == -2; return fail(c, fmt "{s.path:s} is a directory"); end
+    // Pipes have names too, such as /dev/stdin or what `<(...)` stands for. They can be
+    // read only once, so not first a sample and then again from the start.
+    if s.size == -3
+      s.mem = io_read_all(s.fd)
+      piped = 1
+    end
   end
+  if piped; s.size = s.mem.len; end
   kind = sniff(s)
   if kind == Fk.Parquet; return pq_open(c, s); end
   if kind == Fk.Arrow || kind == Fk.ArrowStream; return ar_open(c, s, kind == Fk.Arrow); end
@@ -86,7 +93,7 @@ fn src_open (c: Ctx, w: Worker, nd: Node) -> i64 effects(read, write, alloc, io,
   failed(c) == 0
 
 // Open the sources a plan reads, so their schemas are known before binding.
-fn plan_open (c: Ctx, w: Worker, pl: Plan) -> i64 effects(read, write, alloc, io, trap)
+fn plan_open (c: Ctx, w: Worker, pl: Plan) -> i64 effects(read, write, alloc, io, state, trap)
   for i in 0..pl.nodes.len
     nd = pl.nodes[i]
     if nd.kind == Pk.Scan && nd.src == 0 && nd.frame == 0

@@ -94,7 +94,8 @@ group zone agg s = sum(t)
 
 ## Files
 
-What a file is follows from its content, not its name, also on standard input.
+What a file is follows from its content, not its name, also on standard input, behind links, and for pipes with a name
+such as `<(...)`. Pipes are read whole before the query starts.
 
 | | read | write |
 |---|---|---|

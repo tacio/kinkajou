@@ -161,6 +161,17 @@ fn path_z (path: bytes) -> i64 effects(read, write, alloc)
 fn sys_open (path: bytes, flags) -> i64 effects(read, write, alloc, io, state, trap)
   sys_call(Sys.Open, path_z(path), flags, 0x1A4, 0, 0)
 
+// What `path_stat` says of a path, for an open file, so that links do not matter: how many
+// bytes it has, -2 for a folder, and -3 for what has no size, such as a pipe.
+fn fd_size (fd) -> i64 effects(read, write, alloc, io, state, trap)
+  b = buf_alloc(STAT_SIZE)
+  if sys_call(Sys.Stat, fd, b, 0, 0, 0) < 0; return -3; end
+  match ptr_read_i32(b, 24) & 0xF000
+    0x8000 => ptr_read_i64(b, 48)
+    0x4000 => -2
+    _ => -3
+  end
+
 fn sys_error (e) -> bytes effects(read, write, alloc)
   match -e
     1 | 13 => fmt "permission denied"

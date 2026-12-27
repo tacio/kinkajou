@@ -1,0 +1,87 @@
+// Where a file comes from makes no difference: by its name, behind links, or through a pipe.
+//   ultra test tests/source_test.ultra
+use kinkajou
+use kinkajou/base/draft
+use ./common/session
+
+// The answers to a query that needs every row, and to one that reads only some columns.
+fn answers (c: Ctx, path: bytes) -> bytes effects(read, write, alloc, io, state, trap)
+  a = run(c, fmt "{path:s} | sort id desc | select id, name, x")
+  b = run(c, fmt "{path:s} | group name agg s = sum(x), n = count()")
+  x = kj_csv(c, a)
+  y = kj_csv(c, b)
+  kj_free(a)
+  kj_free(b)
+  fmt "{x:s}{y:s}"
+
+fn link (to: bytes, from: bytes) effects(read, write, alloc, io, state, trap)
+  assert_eq(sys_call(88, path_z(to), path_z(from), 0, 0, 0), 0)
+  0
+
+test links_lead_to_every_format
+  c = kj_new(2)
+  dir = files(c, 300)
+  fds = open_files()
+  for i in 0..dir.len
+    p = dir[i]
+    want = answers(c, p)
+    assert(want.len > 5000)
+    // A link to the file, and a link to that link.
+    one = fmt "{p:s}.one"
+    two = fmt "{p:s}.two"
+    link(p, one)
+    link(one, two)
+    assert(str_eq(answers(c, one), want))
+    assert(str_eq(answers(c, two), want))
+    _ = path_remove(one)
+    _ = path_remove(two)
+    _ = path_remove(p)
+  end
+  assert_eq(open_files(), fds)
+end
+
+test pipes_with_a_name_are_read_once
+  c = kj_new(2)
+  dir = files(c, 300)
+  fds = open_files()
+  for i in 0..dir.len
+    want = kj_csv(c, run(c, fmt "{dir[i]:s} | select id, name, x"))
+    data = file_read(dir[i])
+    ends = buf_alloc(8)
+    assert_eq(sys_call(22, ends, 0, 0, 0, 0), 0)
+    from = ptr_read_i32(ends, 0)
+    to = ptr_read_i32(ends, 4)
+    // It has to fit, since nobody reads yet.
+    assert_eq(io_write(to, data), data.len)
+    io_close(to)
+    got = kj_csv(c, run(c, fmt "/dev/fd/{from} | select id, name, x"))
+    io_close(from)
+    assert(want.len > 3000)
+    assert(str_eq(got, want))
+    _ = path_remove(dir[i])
+  end
+  assert_eq(open_files(), fds)
+end
+
+test links_to_what_cannot_be_read
+  c = kj_new(1)
+  fds = open_files()
+  p = temp(fmt ".jsonl")
+  l = temp(fmt ".link")
+  assert_eq(file_write(p, fmt "{{\"a\":1}}\n"), 0)
+  link(p, l)
+  assert_eq(kj_query(c, l), 0)
+  assert(str_eq(c.err, fmt "{l:s} is JSON, which is not supported yet, except for GeoJSON"))
+  // Now it leads nowhere.
+  _ = path_remove(p)
+  assert_eq(kj_query(c, l), 0)
+  assert(str_eq(c.err, fmt "cannot open {l:s}"))
+  _ = path_remove(l)
+  link(fmt "/tmp", l)
+  assert_eq(kj_query(c, l), 0)
+  assert(str_eq(c.err, fmt "{l:s} is a directory"))
+  _ = path_remove(l)
+  assert_eq(kj_query(c, fmt "/dev/null"), 0)
+  assert(str_eq(c.err, "/dev/null is empty"))
+  assert_eq(open_files(), fds)
+end
