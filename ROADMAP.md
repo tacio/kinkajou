@@ -61,6 +61,11 @@ about it is in [docs/ultra-notes.md](docs/ultra-notes.md).
 - [ ] A rule is a pure Ultra function in a file of its own. The same compiled code is checked and run on the data.
 - [ ] `kj check` tries every allowed input against the promises in the file, such as *a larger sale never earns less*, and
       the worked examples, such as *gold, 800.00 gives 120*. It reports the smallest input that breaks one.
+- [ ] A page that checks a rule in the browser: paste a rule, see the first input that breaks it. Nothing to install, and the
+      rule never leaves the machine, so it is also the cheapest way to find the people this milestone needs. A first trial:
+      `commission`, with its ranges taken out by hand, became 3 KB of WebAssembly and tried 300 million inputs in about 4
+      seconds on one thread, under Node. Ultra's site already runs the compiler in the browser. It needs only the rules, not
+      the engine, whose compiler patches are for Linux on x86-64.
 - [ ] Data outside the range that a rule was checked for is an error, never a guess.
 - [ ] `kj build` makes a program out of a query and its rules, and refuses if a check fails. `kj verify` rebuilds such a
       program from its own source and compares the bytes.

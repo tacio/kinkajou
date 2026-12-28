@@ -58,7 +58,7 @@ may do.
 |---|---|---|
 | [#14](https://github.com/leostera/ultralang/issues/14) | kinkajou, and this page | closed with thanks |
 | [#167](https://github.com/leostera/ultralang/issues/167) | `thread_join` on Linux x86-64 leaves memory behind | fixed on 2026-12-27 in [`08f5e9e`](https://github.com/leostera/ultralang/commit/08f5e9e993037f30ffd77ff38af2dc87a6d58d5e), for macOS x86-64 too; not in a release yet |
-| [#168](https://github.com/leostera/ultralang/issues/168) | let `ultra check` try a pure function on every input | open |
+| [#168](https://github.com/leostera/ultralang/issues/168) | let `ultra check` try a pure function on every input | open, but a library for it is there since 2026-12-27: `std/property`, see [below](#a-direction-to-suggest) |
 
 Pull requests are off there. A change goes in as an issue that links to a branch on a fork.
 
@@ -77,6 +77,7 @@ these cost us time because nothing was said.
 | a missing `use`, when another module has it | compiles until that module changes |
 | using memory of a thread after `thread_join` | a crash, far from the cause |
 | `b[i]` out of range, for `bytes` | 0, while a `vec` ends the program |
+| a transaction whose guard fails, called from a program | it returns 0 and changes nothing |
 
 For ranges, see [below](#a-direction-to-suggest). For the rest a warning, or a `--strict` mode, would do.
 
@@ -127,6 +128,18 @@ end
 The model checker, where ranges still are, does not do this. It stops after 256 combinations of the arguments of a transaction,
 whatever `--max-param-domain` says, and tries six values of each without that option. It does say `exhaustive:false` then.
 
+Since [`87ecf24`](https://github.com/leostera/ultralang/commit/87ecf24856e99bf16adc5b41efed05671b803841) of 2026-12-27 there is
+`std/property`, whose benchmark is a commission rule too. `check_pairs<P> (finite 0 2) (finite 0 1000000) budget` tries a predicate on
+every pair. We gave it the raise above, and it found the same input. What we think of it:
+
+- **Its four answers are the right ones**: `Verified`, `Counterexample`, `Incomplete` and `Invalid`. That a budget which runs out
+  is not a success is what we want `kj check` to say as well.
+- It takes one or two parameters, where our prototype takes three, and uses one thread. The predicate has to be `pure`, so a rule
+  that divides by a variable is refused.
+- The ranges stand in the call, not in the rule, so nothing refuses data outside of them later.
+- Its loop on 12 threads of our own did about 370 million cases a second, and our prototype 240 to 270 million, but that one
+  checks ranges as well. So trying everything stays out of reach for two large amounts, however simple the loop.
+
 Three parts would make it whole. The first is [#168](https://github.com/leostera/ultralang/issues/168):
 
 - a type can have a range, which its constructor checks, and `ultra check` tries every input of a pure function over such
@@ -166,7 +179,8 @@ prove that it is the one that was checked.*
   built-in such as `fd_stat`, or another number for links, would have shown us sooner.
 - `storage/wal` calls itself crash-safe, but `wal_save_file` uses `file_write`, which empties the old file and does not flush
   the new one. If the program dies in between, the whole log is gone. Appending, or a new file that is flushed and then
-  renamed, would keep the promise. Still so in `e806cf4` of 2026-12-27.
+  renamed, would keep the promise. Still so in `b79662c` of 2026-12-27, and since reported by someone else as
+  [#212](https://github.com/leostera/ultralang/issues/212). The example `ultradb` repairs a damaged log the same way.
 - Two structs cannot name each other, because a type has to be declared before it is used. A pool that knows its workers,
   who know their pool, has to leave one side untyped.
 - `ultra build` refuses to replace a file. We delete the old one first; `--force` would be nicer.
@@ -175,6 +189,28 @@ prove that it is the one that was checked.*
   build stops being repeatable elsewhere. Paths relative to the project would fix both.
 - "2x less tokens" does not match the table in Ultra's README, where Python needs 1,731 tokens and Ultra 1,717. Against
   C, with 4,146, it holds. A reader who checks will trust the other numbers less.
+
+## What the examples offer us
+
+On 2026-12-28 we read the [examples](https://ultra.leostera.dev/examples/) at `b79662c` for ideas. None of this is decided, except
+where the [roadmap](../ROADMAP.md) says so.
+
+- **All of them run in the browser**, next to their source. The roadmap has a page that checks rules that way.
+- **`ultrareplay`** runs two versions on the same input and jumps to the first step where they differ. The same would suit an old
+  and a new rule on real history: the first row where they differ, then the totals.
+- **Packages.** The public [catalog](https://ultra.leostera.dev/packages/) is empty so far. The engine cannot be a package while
+  it needs a patched compiler, but checking rules needs no patch and could be one.
+- **`mcp`**, a package for tools that AI models can call, over standard input and output. A way to offer `kj` to them, after 0.6.
+- **[#20](https://github.com/leostera/ultralang/issues/20)** proposes a library that records each decision with the version of the
+  rule that made it, and replays them. That is close to our "defend it later", for programs that keep state.
+
+Looked at and left alone:
+
+- `ultrasql` and `ultradb` work on one row or key at a time, on one thread, and flush nothing to disk.
+- `mem_find_class`, which `ultracsv` uses, was at best twice as fast as a loop over bytes with v0.89 on x86-64, and hardly faster
+  for fields of six bytes.
+- `std/oracle` compares a program with another one on random input. Our reference in Python is written from the documentation, not
+  from the engine, and we would not give that up.
 
 ## Declaring effects
 

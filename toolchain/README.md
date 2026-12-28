@@ -74,10 +74,16 @@ conflict; and 24 of 87 facts about the language had changed. What the move will 
   [#160](https://github.com/leostera/ultralang/issues/160) wants to end that for fields too, except through `ptr_cast`.
 - A plain `vec` holds only numbers. What holds text or structs has to say so, as `Vec<T>`.
 - All four patches have to be redone by hand, and all are still needed.
-- Look at [#147](https://github.com/leostera/ultralang/issues/147) first: a division by zero, which gives 0 today, may end the
-  program instead. Nobody has checked whether kinkajou relies on the 0.
+- A division by zero, which gives 0 today, ends the program
+  ([RFD 0073](https://github.com/leostera/ultralang/blob/main/docs/rfds/RFD0073-division-by-zero.md)). On 2026-12-28 we read the
+  divisions in `lib/kinkajou` whose divisor comes from data, a file or a query, and found none that relies on the 0. That was
+  reading, not running: watch for "division by zero at line N" in the tests after the move.
 
 Worth it for effects that are all reported at once, `==` for text, structs that name each other, and floats that print.
 **Move with the next release, and before milestone 0.5.**
+
+On 2026-12-28 we looked at `b79662c`, 592 commits after v0.89. It bootstraps here in 8 seconds without our patches. There is still
+no release, so we stayed. New since `0297c2b`: the division by zero above, and `std/property`, which tries a pure function on every
+input; see [docs/ultra-notes.md](../docs/ultra-notes.md#a-direction-to-suggest). We did not try the patches or the facts again.
 
 [docs/ultra-notes.md](../docs/ultra-notes.md) has what we would like to show the author.
